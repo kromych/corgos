@@ -18,6 +18,19 @@ import test_linux_kernel as linux
 
 
 class BuildTools(unittest.TestCase):
+    def test_linux_diffutils_pins_and_legacy_fixture(self):
+        pins = linux.PINS.copy()
+        manifest = {"revision": linux.REVISION, "apks": pins}
+        self.assertTrue(linux.check_manifest(manifest))
+        pins[linux.DIFFUTILS] = "0" * 64
+        with self.assertRaises(ValueError):
+            linux.check_manifest(manifest)
+        del pins[linux.DIFFUTILS]
+        self.assertFalse(linux.check_manifest(manifest))
+        pins.popitem()
+        with self.assertRaises(ValueError):
+            linux.check_manifest(manifest)
+
     def test_linux_qemu_uses_live_inspections_for_long_builds(self):
         now = 0
         commands = []

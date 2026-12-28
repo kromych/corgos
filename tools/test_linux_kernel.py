@@ -31,10 +31,11 @@ REVISION = "a10a019dd4c7c57bef6b8dda962c8881ad220af2"
 TREE = "ca38941ef5ee0b8fcb483e2e71fa8b4fe35ada7d446851339a6017a17d26aab5"
 MIRROR = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/"
 PINS = json.loads((HERE / "linux-kbuild-apks.json").read_text())
+DIFFUTILS = "diffutils-3.12-r0.apk"
 APPLETS = """
 sh ash cat cp mkdir uname pwd sed grep awk cut head tail sort printf tr od echo touch
 dirname basename expr rm mv which find xargs readlink test true false sleep env ls ln
-date chmod install sha256sum tar gzip dd wc uniq cmp truncate yes realpath diff sync
+date chmod install sha256sum tar gzip dd wc uniq cmp truncate yes realpath sync
 chown chgrp hexdump du df free timeout hostname id whoami stat tee nproc seq ps rev
 xxd md5sum rmdir cksum sha1sum comm patch egrep fgrep kill zcat strings fold paste split
 """.split()
@@ -121,6 +122,8 @@ def tools(root: Path, cache: Path, fetch: bool) -> None:
                 n = member.name
                 if member.isdir() or not n.startswith(("bin/", "lib/", "usr/", "sbin/")):
                     continue
+                if name == DIFFUTILS and n != "usr/bin/diff":
+                    continue
                 if name.startswith("coreutils-") and n not in (
                     "bin/coreutils", "bin/mktemp", "usr/bin/readlink", "usr/bin/realpath"
                 ):
@@ -151,6 +154,7 @@ def tools(root: Path, cache: Path, fetch: bool) -> None:
         if not link.exists():
             link.symlink_to("busybox")
     (root / "usr/bin/env").symlink_to("../../bin/busybox")
+    (root / "bin/diff").symlink_to("../usr/bin/diff")
     for folder in ("etc", "tmp", "dev", "proc", "root"):
         (root / folder).mkdir(exist_ok=True)
     (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
@@ -262,13 +266,16 @@ def inspect(send, jail: str) -> dict[str, int]:
 
 
 def exercise(send, jail: str, stage: str, expected_bytes: int | None = None,
-             *, poll_timeout: int | None = None) -> None:
+             *, poll_timeout: int | None = None, check_diff: bool = False) -> None:
     before = inspect(send, jail)
     require(not before["procs"] and not before["mem"], "build jail is busy")
     if expected_bytes is not None:
         require(before["disk"] == expected_bytes, f"disk usage {before['disk']}, expected {expected_bytes}")
     started = time.monotonic()
     try:
+        if check_diff:
+            # objtool runs diff through the shell with -I to ignore marked lines.
+            step(send, jail, "/bin/sh -c 'diff -I ^. /etc/build /etc/passwd'")
         build(send, jail, stage, poll_timeout=poll_timeout)
     finally:
         elapsed = time.monotonic() - started
@@ -367,9 +374,16 @@ def build(send, jail: str, stage: str, *, poll_timeout: int | None = None) -> No
     artifact(run, "/src/vmlinux", "EXEC|DYN")
 
 
+def check_manifest(manifest: dict) -> bool:
+    """Accept the exact previous fixture as well as the updated GNU diff fixture."""
+    previous = {name: digest for name, digest in PINS.items() if name != DIFFUTILS}
+    require(manifest["revision"] == REVISION and manifest["apks"] in (PINS, previous), "unexpected fixture")
+    return DIFFUTILS in manifest["apks"]
+
+
 def execute(args) -> None:
     manifest = json.loads((args.fixture / "manifest.json").read_text())
-    require(manifest["revision"] == REVISION and manifest["apks"] == PINS, "unexpected fixture")
+    check_diff = check_manifest(manifest)
     require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,30}", args.jail), "invalid jail name")
     require(args.timeout > 0, "timeout must be positive")
     if args.remote:
@@ -381,7 +395,7 @@ def execute(args) -> None:
             result.check_returncode()
             return result.stdout
 
-        exercise(send, args.jail, args.stage)
+        exercise(send, args.jail, args.stage, check_diff=check_diff)
         return
 
     from test_jails import Jail, run
@@ -398,7 +412,8 @@ def execute(args) -> None:
                                    "&& echo LINUX_READY", timeout=args.timeout)
             require("LINUX_READY" in output.splitlines(), "could not register Linux build jail")
             exercise(lambda cmd: guest.command(cmd, timeout=args.timeout), args.jail,
-                     args.stage, manifest["regular_bytes"] + len(REVISION) + 1, poll_timeout=args.timeout)
+                     args.stage, manifest["regular_bytes"] + len(REVISION) + 1,
+                     poll_timeout=args.timeout, check_diff=check_diff)
         finally:
             guest.stop()
 

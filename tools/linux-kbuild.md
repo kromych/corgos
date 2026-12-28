@@ -13,7 +13,9 @@ python3 tools/test_linux_kernel.py --source "$LINUX_SOURCE" --prepare "$fixture"
 
 The harness validates every APK against `tools/linux-kbuild-apks.json`. It checks the pinned Git tree and each working-tree blob, copies the tracked files into `root/src`, and preserves executable modes and symlinks. It omits Git object databases, packfiles, and untracked output. It extracts the selected tools without running package scripts. All guest binaries stay inside the guest.
 
-The resulting `root/` is about 1.8 GB across 106,083 inodes. `manifest.json` records the precise counts and package digests. `register.tar` contains the commit identifier used to register this preloaded root. Treat these as local test assets and keep them outside version control.
+The resulting `root/` is about 1.8 GB across 106,084 inodes. `manifest.json` records the precise counts and package digests. `register.tar` contains the commit identifier used to register this preloaded root. Treat these as local test assets and keep them outside version control.
+
+New fixtures include GNU diff for the `diff -I` comparisons in objtool. The harness checks that option through the guest shell. It also accepts the previous pinned fixture, whose BusyBox diff can produce spurious header mismatch warnings during objtool builds.
 
 ## Run in QEMU
 
