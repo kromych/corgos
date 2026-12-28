@@ -340,6 +340,7 @@ corgos_pkg.workspace = true
 ini_file.workspace = true
 libcorgo = { path = "../libcorgo" }
 libposix = { path = "../libposix" }
+spin.workspace = true
 
 [[bin]]
 name = "nano"

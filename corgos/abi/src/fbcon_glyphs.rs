@@ -106,6 +106,29 @@ impl FbCell {
         self.glyph() == 0 && (self.0 & CELL_BG_SET_BIT) == 0 && (self.0 & CELL_REV_BIT) == 0
     }
 
+    /// Original SGR foreground, background, bold, dim and reverse attributes.
+    /// An unset color uses the terminal default, distinct from palette index 0.
+    #[inline]
+    pub const fn ansi_style(self) -> (Option<u8>, Option<u8>, bool, bool, bool) {
+        let fg = if self.0 & CELL_FG_SET_BIT != 0 {
+            Some((self.0 >> CELL_FG_SHIFT) as u8)
+        } else {
+            None
+        };
+        let bg = if self.0 & CELL_BG_SET_BIT != 0 {
+            Some((self.0 >> CELL_BG_SHIFT) as u8)
+        } else {
+            None
+        };
+        (
+            fg,
+            bg,
+            self.0 & CELL_BOLD_BIT != 0,
+            self.0 & CELL_DIM_BIT != 0,
+            self.0 & CELL_REV_BIT != 0,
+        )
+    }
+
     /// Resolve effective `(fg_rgb, bg_rgb_opt)` for painting this cell.
     /// `bg_rgb_opt == None` preserves the underlying background/watermark pixel.
     #[inline]
@@ -113,12 +136,9 @@ impl FbCell {
         if self.is_panic() {
             return (FB_PANIC_RGB, None);
         }
-        let bold = (self.0 & CELL_BOLD_BIT) != 0;
-        let dim = (self.0 & CELL_DIM_BIT) != 0;
-        let rev = (self.0 & CELL_REV_BIT) != 0;
+        let (fg, bg, bold, dim, rev) = self.ansi_style();
 
-        let mut fg = if (self.0 & CELL_FG_SET_BIT) != 0 {
-            let mut idx = ((self.0 >> CELL_FG_SHIFT) & 0xFF) as u8;
+        let mut fg = if let Some(mut idx) = fg {
             if bold && idx < 8 {
                 idx += 8;
             }
@@ -130,8 +150,8 @@ impl FbCell {
             fg = ((fg.0 as u16 * 165 / 256) as u8, (fg.1 as u16 * 165 / 256) as u8, (fg.2 as u16 * 165 / 256) as u8);
         }
 
-        let bg = if (self.0 & CELL_BG_SET_BIT) != 0 {
-            Some(xterm256_rgb(((self.0 >> CELL_BG_SHIFT) & 0xFF) as u8))
+        let bg = if let Some(idx) = bg {
+            Some(xterm256_rgb(idx))
         } else {
             None
         };
@@ -614,6 +634,46 @@ pub const fn unicode_to_glyph(cp: u32) -> u16 {
     GLYPH_EXTRA_BASE + extra
 }
 
+// Invert the terminal's supported ranges once at compile time. Prefer the
+// first spelling of each glyph: printable ASCII before Latin fallbacks,
+// box drawing before punctuation, and half-width Katakana for one cell.
+const GLYPH_COUNT: usize = GLYPH_GREEK_BASE as usize + GREEK_GLYPHS.len();
+static GLYPH_CHARS: [char; GLYPH_COUNT] = {
+    let mut chars = [char::REPLACEMENT_CHARACTER; GLYPH_COUNT];
+    let ranges = [
+        (0x20, 0x7E),
+        (0xA0, 0x017F),
+        (0x0391, 0x0491),
+        (0x2500, 0x28FF),
+        (0x2000, 0x24FF),
+        (0xFF71, 0xFF9D),
+    ];
+    let mut i = 0;
+    while i < ranges.len() {
+        let (mut cp, end) = ranges[i];
+        while cp <= end {
+            let glyph = unicode_to_glyph(cp);
+            if glyph != GLYPH_REPLACEMENT && chars[glyph as usize] == char::REPLACEMENT_CHARACTER {
+                chars[glyph as usize] = char::from_u32(cp).unwrap();
+            }
+            cp += 1;
+        }
+        i += 1;
+    }
+    chars
+};
+
+/// Printable representative for a terminal cell. Unassigned glyphs never
+/// produce control bytes, even when replaying untrusted terminal output.
+#[inline]
+pub const fn glyph_to_unicode(glyph: u16) -> char {
+    if (glyph as usize) < GLYPH_COUNT {
+        GLYPH_CHARS[glyph as usize]
+    } else {
+        char::REPLACEMENT_CHARACTER
+    }
+}
+
 /// Produce an 8x8 bitmap plus `(extend_right_col, extend_bottom_row)` for `glyph_id`.
 #[inline]
 pub const fn glyph_bitmap(glyph_id: u16) -> ([u8; 8], bool, bool) {
@@ -658,4 +718,43 @@ pub const fn glyph_bitmap(glyph_id: u16) -> ([u8; 8], bool, bool) {
         return (GREEK_GLYPHS[(glyph_id - GLYPH_GREEK_BASE) as usize], false, false);
     }
     SYM_GLYPHS[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_style_preserves_palette_indices_and_independent_flags() {
+        assert_eq!(FbCell::BLANK.ansi_style(), (None, None, false, false, false));
+        for flags in 0..8 {
+            let (bold, dim, reverse) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            for (fg, bg) in [(Some(0), None), (None, Some(0)), (Some(3), Some(255))] {
+                let cell = FbCell::new(0x3FF, fg, bg, bold, dim, reverse, true);
+                assert_eq!(cell.ansi_style(), (fg, bg, bold, dim, reverse));
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_replay_round_trips_all_mapped_glyphs_without_controls() {
+        for cp in 0..=0xFFFF {
+            let glyph = unicode_to_glyph(cp);
+            let ch = glyph_to_unicode(glyph);
+            assert_eq!(unicode_to_glyph(ch as u32), glyph, "U+{cp:04X}");
+        }
+        for glyph in 0..=u16::MAX {
+            assert!(!glyph_to_unicode(glyph).is_control());
+        }
+        assert_eq!(glyph_to_unicode(95), char::REPLACEMENT_CHARACTER);
+        assert_eq!(glyph_to_unicode(u16::MAX), char::REPLACEMENT_CHARACTER);
+    }
+
+    #[test]
+    fn terminal_replay_prefers_single_cell_spellings() {
+        for ch in " Aa4~┌─┐│╭╮╬▀▄█░⣿⠹éЁїҐΩπ✓".chars() {
+            assert_eq!(glyph_to_unicode(unicode_to_glyph(ch as u32)), ch);
+        }
+        assert_eq!(glyph_to_unicode(unicode_to_glyph('ア' as u32)), 'ｱ');
+    }
 }

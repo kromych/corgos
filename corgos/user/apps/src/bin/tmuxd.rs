@@ -5,15 +5,23 @@
 extern crate alloc;
 
 use alloc::format;
+use corgos_abi::fbcon::FbVtSet;
 use corgos_abi::posix::*;
 use libcorgo::sys;
 use libposix as posix;
 
 #[path = "tmuxd/session.rs"]
 mod session;
+#[path = "tmuxd/tiles.rs"]
+mod tiles;
 use session::{Action, History, Keys, WINDOWS};
+use tiles::Tiles;
 
 const RESIZE_NS: u64 = 250_000_000;
+const FRAME_NS: u64 = 33_333_333;
+// One daemon owns one session. Keep its large terminal bank in BSS,
+// off the userspace stack and out of the installed image.
+static TERMINALS: spin::Mutex<FbVtSet> = spin::Mutex::new(FbVtSet::const_unconfigured());
 
 struct Window {
     pid: i32,
@@ -102,10 +110,12 @@ struct Session<'a> {
     keys: Keys,
     cols: u16,
     rows: u16,
+    grid: bool,
+    tiles: Tiles<'a>,
 }
 
 impl<'a> Session<'a> {
-    fn start(name: &'a str) -> Result<Self, i32> {
+    fn start(name: &'a str, vt: &'a mut FbVtSet) -> Result<Self, i32> {
         let (input, output, _) = posix::tmux(TMUX_LISTEN, name)?;
         let mut windows = core::array::from_fn(|_| None);
         windows[0] = Some(Window::spawn(80, 24)?);
@@ -120,6 +130,8 @@ impl<'a> Session<'a> {
             keys: Keys::default(),
             cols: 80,
             rows: 24,
+            grid: false,
+            tiles: Tiles::new(vt),
         })
     }
 
@@ -145,8 +157,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn show(&self) -> bool {
+    fn show(&mut self) -> bool {
         if !self.attached {
+            return true;
+        }
+        if self.tiles.size().is_some() {
+            self.tiles.dirty = true;
             return true;
         }
         let line = format!(
@@ -177,6 +193,7 @@ impl<'a> Session<'a> {
     fn close(&mut self, index: usize) -> Result<(), i32> {
         if let Some(w) = self.windows[index].take() {
             w.close();
+            self.tiles.reset(index);
         }
         if index == self.current {
             if !self.cycle(true) {
@@ -191,6 +208,7 @@ impl<'a> Session<'a> {
 
     fn commands(&mut self, mut bytes: &[u8]) -> Result<(), i32> {
         while let Some(cmd) = self.keys.next(&mut bytes) {
+            self.tiles.notice(None);
             match cmd {
                 Action::Send(data) => {
                     if let Some(w) = &self.windows[self.current] {
@@ -201,14 +219,30 @@ impl<'a> Session<'a> {
                     continue;
                 }
                 Action::Create => {
+                    let (cols, rows) = self.pty_size();
                     let id = self.windows.iter().position(Option::is_none);
                     if let Some((i, window)) =
-                        id.and_then(|i| Window::spawn(self.cols, self.rows).ok().map(|w| (i, w)))
+                        id.and_then(|i| Window::spawn(cols, rows).ok().map(|w| (i, w)))
                     {
                         self.windows[i] = Some(window);
                         self.current = i;
                     } else {
-                        posix::write(self.output, b"\r\n[tmux: cannot create another window]\r\n");
+                        if self.tiles.size().is_some() {
+                            self.tiles.notice(Some("Cannot create another window"));
+                        } else {
+                            posix::write(
+                                self.output,
+                                b"\r\n[tmux: cannot create another window]\r\n",
+                            );
+                        }
+                        continue;
+                    }
+                }
+                Action::Grid => {
+                    self.grid = !self.grid;
+                    self.resize(self.cols, self.rows);
+                    if self.tiles.size().is_none() && self.grid {
+                        posix::write(self.output, b"\r\n[tmux: grid needs at least 66x16]\r\n");
                         continue;
                     }
                 }
@@ -226,7 +260,13 @@ impl<'a> Session<'a> {
                     continue;
                 }
                 Action::Help => {
-                    posix::write(self.output, b"\r\nCtrl-B: d detach, c new, n/p next/prev, 0..7 select, & close, Ctrl-B literal\r\n");
+                    if self.tiles.size().is_some() {
+                        self.tiles.notice(Some(
+                            "Ctrl-B  g grid  c new  d detach  n/p next/prev  0..7 select  & close",
+                        ));
+                    } else {
+                        posix::write(self.output, b"\r\nCtrl-B: d detach, c new, g grid, n/p next/prev, 0..7 select, & close, Ctrl-B literal\r\n");
+                    }
                     continue;
                 }
             }
@@ -237,18 +277,31 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    fn pty_size(&self) -> (u16, u16) {
+        self.tiles.size().unwrap_or((self.cols, self.rows))
+    }
+
     fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = cols;
         self.rows = rows;
-        for w in self.windows.iter().flatten() {
+        let replay = self.tiles.configure(self.grid, cols, rows);
+        let (cols, rows) = self.pty_size();
+        for (i, window) in self.windows.iter().enumerate() {
+            let Some(w) = window else { continue };
             posix::pty_set_size(w.input, cols, rows);
             posix::pty_set_size(w.output, cols, rows);
+            if replay {
+                let (a, b) = w.history.slices();
+                self.tiles.feed(i, a);
+                self.tiles.feed(i, b);
+            }
         }
     }
 
     fn run(&mut self) -> Result<(), i32> {
         let mut buf = [0; 8192];
         let mut next_resize: Option<u64> = None;
+        let mut next_frame = 0;
         loop {
             if self.input < 0 && sys::clock_ns() >= self.retry_ns {
                 self.detach()?;
@@ -266,7 +319,7 @@ impl<'a> Session<'a> {
             fds[WINDOWS].fd = self.input;
             // An idle window can still resize. Check on a deadline even
             // under continuous output, without replaying window history.
-            let timeout = if self.input < 0 {
+            let mut timeout = if self.input < 0 {
                 1000
             } else if let Some(deadline) = next_resize.as_mut().filter(|_| self.attached) {
                 let now = sys::clock_ns();
@@ -275,7 +328,12 @@ impl<'a> Session<'a> {
                     if let Some((cols, rows)) = posix::tty_size(self.input) {
                         let size = (cols as u16, rows as u16);
                         if size != (self.cols, self.rows) {
+                            let tiled = self.tiles.size().is_some();
                             self.resize(size.0, size.1);
+                            if tiled && self.tiles.size().is_none() && !self.show() {
+                                self.detach()?;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -283,6 +341,29 @@ impl<'a> Session<'a> {
             } else {
                 -1
             };
+            // Batch fragmented PTY writes into one set of cursor-addressed
+            // edits per frame. An idle grid needs no extra timer wakeups.
+            if self.attached && self.tiles.dirty {
+                let now = sys::clock_ns();
+                if now >= next_frame {
+                    let live = self.windows.each_ref().map(Option::is_some);
+                    let frame = self.tiles.render(self.name, self.current, live);
+                    if !frame
+                        .as_bytes()
+                        .chunks(8192)
+                        .all(|chunk| posix::write(self.output, chunk) == chunk.len() as isize)
+                    {
+                        self.detach()?;
+                        continue;
+                    }
+                    next_frame = now.saturating_add(FRAME_NS);
+                } else {
+                    let wait = (next_frame - now).div_ceil(1_000_000) as i32;
+                    if timeout < 0 || wait < timeout {
+                        timeout = wait;
+                    }
+                }
+            }
             if posix::poll_timeout(&mut fds, timeout) < 0 {
                 return Err(-EIO);
             }
@@ -301,7 +382,12 @@ impl<'a> Session<'a> {
                 if let Some(w) = &mut self.windows[i] {
                     w.history.record(bytes);
                 }
-                if self.attached && self.current == i && posix::write(self.output, bytes) != n {
+                if self.tiles.size().is_some() {
+                    self.tiles.feed(i, bytes);
+                } else if self.attached
+                    && self.current == i
+                    && posix::write(self.output, bytes) != n
+                {
                     self.detach()?;
                 }
             }
@@ -316,6 +402,7 @@ impl<'a> Session<'a> {
                 }
                 let size = u32::from_le_bytes(hello);
                 self.resize((size >> 16) as u16, size as u16);
+                self.tiles.invalidate();
                 // Clients with piped stdin or older clients send only the hello.
                 next_resize =
                     posix::tty_size(self.input).map(|_| sys::clock_ns().saturating_add(RESIZE_NS));
@@ -343,7 +430,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         libposix::pprintln!("Start a session with tmux new [-d] [-s NAME]");
         posix::exit(1);
     }
-    let session = Session::start(&args[2]);
+    let mut vt = TERMINALS.lock();
+    let session = Session::start(&args[2], &mut vt);
     let status = session.as_ref().err().copied().unwrap_or(0);
     let sent = posix::write(1, &status.to_le_bytes());
     if let Ok(mut session) = session {

@@ -249,7 +249,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("--no-clear", "Keep the last frame on exit")],
      "desktop(1), screenshot(1)"),
     ("1", "tmux", "keep a set of shell windows across disconnects", "tmux [new [-d] [-s NAME] | ls | attach [-t NAME] | kill-session [-t NAME]]",
-     "Run under your own account on the console or over SSH. Creates a private session with one active client. Use Ctrl-B followed by c to open a shell, p or n to switch, 0..7 to select a window, & to close it, d to detach or ? for help. Press Ctrl-B twice to pass it through. The default session name is 0.",
+     "Run under your own account on the console or over SSH. Creates a private session with one active client. Use Ctrl-B followed by c to open a shell, p or n to switch, 0..7 to select a window, & to close it, d to detach or ? for help. Ctrl-B g toggles a grid of up to four live windows. The highlighted window receives input. Selecting another page changes the visible group. Below 66 columns or 16 rows only the selected window is visible. Press Ctrl-B twice to pass it through. The default session name is 0.",
      [("-d", "Start detached. Use tmux attach -t NAME to reconnect"),
       ("ls", "List sessions for your user and jail"),
       ("kill-session -t NAME", "Stop a session and its shell windows")],

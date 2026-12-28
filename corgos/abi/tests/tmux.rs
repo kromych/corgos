@@ -4,6 +4,8 @@ use corgos_abi::perm::Credentials;
 use corgos_abi::posix::{same_tmux_owner, valid_tmux_name};
 #[path = "../../user/apps/src/bin/tmuxd/session.rs"]
 mod session;
+#[path = "../../user/apps/src/bin/tmuxd/tiles.rs"]
+mod tiles;
 use session::{Action, History, Keys, HISTORY, WINDOWS};
 
 #[test]
@@ -49,9 +51,10 @@ fn fragmented_prefixes_and_pasted_input_keep_their_order() {
     let mut data = &b"hello\x02"[..];
     assert_eq!(state.next(&mut data), Some(Action::Send(b"hello")));
     assert_eq!(state.next(&mut data), None);
-    let mut rest = &b"c\x02n\x02p\x027\x02\x02\x02&\x02d"[..];
+    let mut rest = &b"c\x02g\x02n\x02p\x027\x02\x02\x02&\x02d"[..];
     for expected in [
         Action::Create,
+        Action::Grid,
         Action::Cycle(true),
         Action::Cycle(false),
         Action::Select(WINDOWS - 1),

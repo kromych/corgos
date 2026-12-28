@@ -26,6 +26,7 @@ pub enum Action<'a> {
     Send(&'a [u8]),
     Detach,
     Create,
+    Grid,
     Close,
     Select(usize),
     Cycle(bool),
@@ -46,6 +47,7 @@ impl Keys {
                 return Some(match key[0] {
                     b'd' => Detach,
                     b'c' => Create,
+                    b'g' => Grid,
                     b'&' => Close,
                     b'n' => Cycle(true),
                     b'p' => Cycle(false),

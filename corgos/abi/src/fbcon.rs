@@ -549,6 +549,20 @@ pub struct FbVtSet {
 }
 
 impl FbVtSet {
+    /// Zero-initialized storage for a large static VT bank. Call reset()
+    /// before use to establish the viewport and initial cursor visibility.
+    pub const fn const_unconfigured() -> Self {
+        let mut bank = Self::const_empty();
+        bank.cols = 0;
+        bank.rows = 0;
+        let mut i = 0;
+        while i < MAX_FB_VTS {
+            bank.vts[i].cursor_visible = false;
+            i += 1;
+        }
+        bank
+    }
+
     pub const fn const_empty() -> Self {
         Self {
             cols: 80,
@@ -569,6 +583,13 @@ impl FbVtSet {
         }
         self.screen_row_len.fill(0);
         self.screen.fill(FbCell::BLANK);
+    }
+
+    /// Start a fresh terminal in a reused slot, including its parser state.
+    pub fn reset_vt(&mut self, vt: usize) {
+        if let Some(buf) = self.vts.get_mut(vt) {
+            buf.reset();
+        }
     }
 
     /// Resize the visible text viewport while preserving existing VT buffers and clamping cursors.

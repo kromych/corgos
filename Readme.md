@@ -2,10 +2,14 @@
 
 CorgOS is an upper-half Rust microkernel operating system with POSIX userspace and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
 
-![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
+![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
+
+Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
 
 <details>
-<summary>Hardware, console and game screenshots</summary>
+<summary>Desktop, hardware, console and game screenshots</summary>
+
+![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
 
 ![CorgOS 2D Desktop with Bark Music Player on Dell XPS 13 9370](docs/screenshots/desktop.png)
 
@@ -176,6 +180,8 @@ tmux kill-session -t build
 ```
 
 Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. `posixd` checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
+
+Press `Ctrl+B` then `g` to see four windows in a grid. Use `Ctrl+B` then `c` three times to fill an empty session. The highlighted window receives your keystrokes. Selecting a window on the next page brings its group into view. A terminal smaller than 66 columns or 16 rows shows only the selected window until you enlarge it. Press `Ctrl+B` then `g` again to return to one window.
 
 ### Desktop, Audio, and Games
 
