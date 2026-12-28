@@ -82,6 +82,7 @@ Use `--accel` only for a matching host CPU. Use `--skip-build` only after
 building the same revision and target in release mode. A passing run writes
 `host.json`, `x86_64.json` or `aarch64.json` under `target/element-fixture`.
 Secure guest runs use `x86_64-secure.json` and `aarch64-secure.json`.
+With `--login` the names end in `-secure-login.json`.
 Control runs write one report per case, for example
 `aarch64-controls-decline-secure.json`.
 These contain the versions, service digests, configuration hash, relative
