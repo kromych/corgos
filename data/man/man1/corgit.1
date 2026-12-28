@@ -26,6 +26,8 @@ OPTIONS
         List or configure remotes. Use -v to show fetch and push URLs
     fetch [SOURCE [REF]]
         Download the named history to FETCH_HEAD without changing your branch
+    fetch (--deepen N | --unshallow) [SOURCE [REF]]
+        Extend shallow history by N generations or get its remaining ancestry over HTTPS. Keep any existing blob filter
     pull [SOURCE [REF]]
         Fetch then fast-forward the current branch
     ls-remote URL

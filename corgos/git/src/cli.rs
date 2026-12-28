@@ -10,7 +10,7 @@ usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-colo
        corgit [-C DIR] clone [--bare] SOURCE DEST
        corgit [-C DIR] clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST
        corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
-       corgit [-C DIR] fetch [SOURCE [REF]]
+       corgit [-C DIR] fetch [--deepen N | --unshallow] [SOURCE [REF]]
        corgit [-C DIR] remote [-v | --verbose | add NAME URL | get-url NAME]
        corgit [-C DIR] config user.name|user.email [VALUE]
        corgit ls-remote URL
@@ -200,6 +200,9 @@ pub(crate) fn local<F: Fs>(
             let fetched = repo.fetch_local_tracking(&join(root, src), rev, remote)?;
             let id = repo.fast_forward(root, &format!("{fetched}"))?;
             output(format!("HEAD at {id}\n").as_bytes())
+        }
+        ["fetch", flag, ..] if flag.starts_with("--") => {
+            Err(Error::Unsupported("deepening requires HTTPS"))
         }
         ["fetch", src, ..] if args.len() <= 3 => {
             let rev = args.get(2).copied().unwrap_or("HEAD");

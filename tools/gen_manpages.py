@@ -406,6 +406,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("config user.name|user.email [VALUE]", "Show or set the local commit identity"),
       ("remote [-v | add NAME URL | get-url NAME]", "List or configure remotes. Use -v to show fetch and push URLs"),
       ("fetch [SOURCE [REF]]", "Download the named history to FETCH_HEAD without changing your branch"),
+      ("fetch (--deepen N | --unshallow) [SOURCE [REF]]", "Extend shallow history by N generations or get its remaining ancestry over HTTPS. Keep any existing blob filter"),
       ("pull [SOURCE [REF]]", "Fetch then fast-forward the current branch"),
       ("ls-remote URL", "List the advertised Git references"),
       ("--auth-file FILE", "Use an HTTPS credentials file. Place this option before -C. See docs/corgit.md for HTTPS and SSH"),

@@ -119,15 +119,23 @@ impl<'a, F: Fs> Repository<'a, F> {
 
     pub(crate) fn shallow_commits(&self) -> Result<&BTreeSet<Oid>> {
         if self.shallow.get().is_none() {
-            let mut roots = BTreeSet::new();
-            if let Some(data) = self.optional("shallow", 41 * super::index::MAX_NODES)? {
-                for line in text(&data)?.lines() {
-                    roots.insert(line.parse()?);
-                }
-            }
-            self.shallow.set(roots).map_err(|_| Error::Io)?;
+            self.load_shallow()?;
         }
         self.shallow.get().ok_or(Error::Io)
+    }
+
+    /// Keep the precise bytes used for negotiation so a concurrent
+    /// writer cannot change the boundaries between two separate reads.
+    pub(crate) fn load_shallow(&self) -> Result<Option<Vec<u8>>> {
+        let raw = self.optional("shallow", 41 * super::index::MAX_NODES)?;
+        let mut roots = BTreeSet::new();
+        if let Some(data) = &raw {
+            for line in text(data)?.lines() {
+                roots.insert(line.parse()?);
+            }
+        }
+        self.shallow.set(roots).map_err(|_| Error::Io)?;
+        Ok(raw)
     }
 
     pub(crate) fn current_tree(&self, id: Oid) -> Result<Oid> {

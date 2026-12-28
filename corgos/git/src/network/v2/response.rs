@@ -135,9 +135,20 @@ impl<'a> Decoder<'a> {
                 _ => return Err(BAD),
             },
             Section::Shallow => {
-                let id = oid(info.strip_prefix("shallow ").ok_or(BAD)?)?;
-                if !self.selection.shallow.borrow_mut().insert(id) {
-                    return Err(BAD);
+                if let Some(raw) = info.strip_prefix("unshallow ") {
+                    let id = oid(raw)?;
+                    if !self.selection.declared.contains(&id)
+                        || !self.selection.removed.borrow_mut().insert(id)
+                    {
+                        return Err(BAD);
+                    }
+                } else {
+                    let id = oid(info.strip_prefix("shallow ").ok_or(BAD)?)?;
+                    if self.selection.declared.contains(&id)
+                        || !self.selection.shallow.borrow_mut().insert(id)
+                    {
+                        return Err(BAD);
+                    }
                 }
             }
             Section::Uris => {

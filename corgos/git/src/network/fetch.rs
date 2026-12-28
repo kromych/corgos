@@ -1,3 +1,4 @@
+pub(crate) mod deepen;
 mod incoming;
 use super::{packet, v2, CloneOptions, Transport, UPLOAD};
 use crate::{
@@ -22,6 +23,8 @@ pub(crate) struct Selection {
     pub(crate) depth: Option<u32>,
     pub(crate) blobs_omitted: bool,
     pub(crate) shallow: RefCell<BTreeSet<Oid>>,
+    pub(crate) declared: BTreeSet<Oid>,
+    pub(crate) removed: RefCell<BTreeSet<Oid>>,
     pub(crate) packs: RefCell<Vec<(Oid, String)>>,
     checkout: Option<RefCell<Ready>>,
     tip_batch: bool,
@@ -34,17 +37,18 @@ fn is_branch(name: &str) -> bool {
     name == "HEAD" || name.starts_with("refs/heads/")
 }
 
-/// The server can omit objects reachable from the acknowledged commit.
+/// The server can omit objects reachable from an acknowledged commit
+/// or the shallow roots it was given during a relative fetch.
 /// Verify each boundary against that graph, not just the local object
 /// directory. In particular an unrelated local blob cannot satisfy a
 /// broken transfer. Search changed directories before the subtrees already
 /// proven to be shared. Usually just one commit and a few trees suffice.
 fn verify_boundary(
     repo: &Repository<'_, impl Fs>,
-    base: Oid,
+    bases: impl IntoIterator<Item = Oid>,
     mut missing: BTreeMap<Oid, Kind>,
 ) -> Result<()> {
-    let mut pending = alloc::vec![(base, Kind::Commit)];
+    let mut pending: Vec<_> = bases.into_iter().map(|id| (id, Kind::Commit)).collect();
     let mut deferred = Vec::new();
     let mut visited = BTreeSet::new();
     let mut bytes = 512usize * 1024 * 1024;
@@ -243,7 +247,7 @@ fn import(
         }
     }
     if let Some(id) = base {
-        verify_boundary(repo, id, missing)?;
+        verify_boundary(repo, [id], missing)?;
     }
     if let Some(cache) = &selection.checkout {
         cache.replace(ready);
@@ -469,6 +473,22 @@ pub(super) fn fetch(
     peer: &mut impl Transport,
     remote: Option<&str>,
 ) -> Result<Oid> {
+    let (key, id) = target(name, &ad)?;
+    let fetch = repo.begin_fetch(key, url, remote, true)?;
+    receive(
+        repo,
+        None,
+        fetch.base,
+        &BTreeMap::from([(key, id)]),
+        ad.caps,
+        url,
+        peer,
+    )?;
+    repo.finish_fetch(fetch, id)?;
+    Ok(id)
+}
+
+fn target<'a>(name: &str, ad: &Advertisement<'a>) -> Result<(&'a str, Oid)> {
     let head = format!("refs/heads/{name}");
     let tag = format!("refs/tags/{name}");
     let mut found = ad.refs.iter().copied().filter(|(key, _)| {
@@ -499,16 +519,5 @@ pub(super) fn fetch(
     } else {
         key
     };
-    let fetch = repo.begin_fetch(key, url, remote, true)?;
-    receive(
-        repo,
-        None,
-        fetch.base,
-        &BTreeMap::from([(key, id)]),
-        ad.caps,
-        url,
-        peer,
-    )?;
-    repo.finish_fetch(fetch, id)?;
-    Ok(id)
+    Ok((key, id))
 }

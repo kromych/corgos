@@ -8,6 +8,7 @@ struct Session {
     exchanges: Vec<String>,
     truncate: bool,
     cut_at: Option<usize>,
+    rewrite: Option<fn(&mut Vec<u8>)>,
 }
 
 struct Server(Peer, Session);
@@ -133,6 +134,9 @@ impl Transport for Server {
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
         let mut data = self.exchange(url, service, req, limit)?;
+        if let Some(rewrite) = self.1.rewrite {
+            rewrite(&mut data);
+        }
         if self.1.truncate || self.1.cut_at == Some(self.1.exchanges.len()) {
             data.pop();
         }
@@ -592,4 +596,223 @@ fn lazy_reads_do_not_use_authentication_or_follow_non_https_origins() {
         assert!(server.run_in("work", &["show", "HEAD^:file"], b"").is_err());
     }
     assert!(server.1.exchanges.is_empty());
+}
+
+#[test]
+fn relative_and_complete_fetch_verify_new_parents_and_preserve_promises() {
+    for filtered in [false, true] {
+        let mut server = Server::new();
+        let mut args = vec!["clone", "--depth=1"];
+        if filtered {
+            args.push("--filter=blob:none");
+        }
+        args.extend([HTTPS, "work"]);
+        server.run(&args).unwrap();
+        let tip = server.git("work", &["rev-parse", "HEAD"]);
+        let middle = server.git("server", &["rev-parse", "HEAD^"]);
+        let oldest = server.git("server", &["rev-parse", "HEAD~2"]);
+        let file = server.git("server", &["rev-parse", "HEAD^:file"]);
+        let root = server.0.path.join("work/.git");
+        server.1.exchanges.clear();
+        server
+            .run_in("work", &["fetch", "--deepen=1"], b"")
+            .unwrap();
+        assert_eq!(server.1.exchanges.len(), 2);
+        let request = &server.1.exchanges[1];
+        for line in [
+            &format!("shallow {tip}\n"),
+            "deepen 1\n",
+            "deepen-relative\n",
+        ] {
+            assert!(request.contains(line));
+        }
+        assert_eq!(request.contains("filter blob:none\n"), filtered);
+        assert_eq!(
+            fs::read_to_string(root.join("shallow")).unwrap(),
+            format!("{middle}\n")
+        );
+        assert_eq!(server.git("work", &["rev-list", "--count", "HEAD"]), "2");
+        assert_eq!(
+            server.run_in("work", &["rev-parse", "HEAD^"], b"").unwrap(),
+            format!("{middle}\n")
+        );
+        assert_eq!(
+            server.run_in("work", &["rev-parse", "HEAD~2"], b""),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            server
+                .git(
+                    "work",
+                    &["rev-list", "--objects", "--missing=print", "HEAD"]
+                )
+                .contains(&format!("?{file}")),
+            filtered
+        );
+        server.git("work", &["fsck", "--strict"]);
+        server
+            .run_in("work", &["checkout", "--detach", "HEAD^"], b"")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(server.0.path.join("work/file")).unwrap(),
+            server.git("server", &["show", "HEAD^:file"])
+        );
+        server.run_in("work", &["switch", "main"], b"").unwrap();
+        server
+            .run_in("work", &["fetch", "--unshallow", "origin", "main"], b"")
+            .unwrap();
+        let request = server.1.exchanges.last().unwrap();
+        assert!(request.contains("deepen 2147483647\n"));
+        assert!(!request.contains("deepen-relative\n"));
+        assert!(!root.join("shallow").exists());
+        assert!(!root.join("shallow.lock").exists());
+        assert_eq!(
+            server
+                .run_in("work", &["rev-parse", "HEAD~2"], b"")
+                .unwrap(),
+            format!("{oldest}\n")
+        );
+        assert_eq!(server.git("work", &["rev-list", "--count", "HEAD"]), "3");
+        server.git("work", &["fsck", "--strict"]);
+    }
+}
+
+#[test]
+fn failed_deepening_keeps_boundary_and_fetch_markers() {
+    let mut server = Server::new();
+    server.run(&["clone", "--depth=1", HTTPS, "work"]).unwrap();
+    let root = server.0.path.join("work/.git");
+    let tip = server.git("work", &["rev-parse", "HEAD"]);
+    let previous = fs::read(root.join("shallow")).unwrap();
+    fs::write(root.join("FETCH_HEAD"), b"previous").unwrap();
+    let args = ["fetch", "--deepen", "1", "origin", "main"];
+    server.1.exchanges.clear();
+    for invalid in [
+        vec!["fetch", "--deepen", "0"],
+        vec!["fetch", "--deepen=+2"],
+        vec!["fetch", "--deepen", "2147483647"],
+        vec!["fetch", "--deepen"],
+        vec!["fetch", "--deepen=1", "--unshallow"],
+        vec!["fetch", "--unshallow", SSH],
+    ] {
+        assert!(server.run_in("work", &invalid, b"").is_err());
+    }
+    assert!(server.1.exchanges.is_empty());
+    for failure in ["truncated", "unknown", "missing", "unrelated", "lock"] {
+        server.1.truncate = failure == "truncated";
+        server.1.rewrite = match failure {
+            "unknown" => Some(|data| {
+                replace_line(
+                    data,
+                    b"unshallow ",
+                    "0011223344556677889900112233445566778899",
+                )
+            }),
+            "missing" => Some(|data| {
+                // A valid empty pack cannot prove an omitted parent's tree.
+                let off = data
+                    .windows(13)
+                    .position(|x| x == b"000dpackfile\n")
+                    .unwrap()
+                    + 13;
+                data.truncate(off);
+                let mut pack = b"PACK\0\0\0\x02\0\0\0\0".to_vec();
+                pack.extend(corgos_sha1::sha1(&pack));
+                data.extend_from_slice(b"0025\x01");
+                data.extend(pack);
+                data.extend_from_slice(b"0000");
+            }),
+            "unrelated" => Some(|data| {
+                replace_line(
+                    data,
+                    b"shallow ",
+                    "0011223344556677889900112233445566778899",
+                )
+            }),
+            _ => None,
+        };
+        if failure == "lock" {
+            server.0.commit("new tip");
+            server
+                .0
+                .git(&["-C", "source", "push", "-q", "../server", "main"]);
+            fs::write(root.join("shallow.lock"), b"owner").unwrap();
+        }
+        // With no change to the advertised tip, unshallow must still
+        // verify the parent edges hidden by the current shallow file.
+        let command: &[&str] = if failure == "missing" {
+            &["fetch", "--unshallow", "origin", "main"]
+        } else {
+            &args
+        };
+        assert!(server.run_in("work", command, b"").is_err(), "{failure}");
+        if failure == "lock" {
+            assert_eq!(fs::read(root.join("shallow.lock")).unwrap(), b"owner");
+            fs::remove_file(root.join("shallow.lock")).unwrap();
+        }
+        assert_eq!(fs::read(root.join("shallow")).unwrap(), previous);
+        assert_eq!(fs::read(root.join("FETCH_HEAD")).unwrap(), b"previous");
+        assert_eq!(
+            server.git("work", &["rev-parse", "refs/remotes/origin/main"]),
+            tip
+        );
+        assert!(!root.join("objects/pack/corgit-incoming.lock").exists());
+        assert!(!root.join("shallow.lock").exists());
+    }
+    server.run_in("work", &args, b"").unwrap();
+    assert_eq!(server.git("work", &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(
+        server.git("work", &["rev-list", "--count", "refs/remotes/origin/main"]),
+        "3"
+    );
+    assert_eq!(server.git("work", &["rev-parse", "HEAD"]), tip);
+    server.git("work", &["fsck", "--strict"]);
+}
+
+fn replace_line(data: &mut [u8], field: &[u8], id: &str) {
+    let offset = data.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+    data[offset..offset + 40].copy_from_slice(id.as_bytes());
+}
+
+#[test]
+fn deepening_a_merge_exposes_both_parents_and_their_common_base() {
+    let mut server = Server::new();
+    server
+        .0
+        .git(&["-C", "source", "switch", "-qc", "side", "HEAD^"]);
+    fs::write(server.0.path.join("source/new"), b"side").unwrap();
+    server.0.git(&["-C", "source", "add", "new"]);
+    server.0.git(&["-C", "source", "commit", "-qm", "side"]);
+    server.0.git(&["-C", "source", "switch", "-q", "main"]);
+    server
+        .0
+        .git(&["-C", "source", "merge", "-qm", "merge", "side"]);
+    server
+        .0
+        .git(&["-C", "source", "push", "-q", "../server", "main"]);
+    server.run(&["clone", "--depth=1", HTTPS, "work"]).unwrap();
+    let args = ["fetch", "--deepen", "1", HTTPS, "main"];
+    for (count, boundaries) in [(3, 2), (4, 1)] {
+        server.run_in("work", &args, b"").unwrap();
+        assert_eq!(
+            server.git("work", &["rev-list", "HEAD"]).lines().count(),
+            count
+        );
+        assert_eq!(
+            fs::read_to_string(server.0.path.join("work/.git/shallow"))
+                .unwrap()
+                .lines()
+                .count(),
+            boundaries
+        );
+        server.git("work", &["fsck", "--strict"]);
+    }
+    server
+        .run_in("work", &["fetch", "--unshallow", HTTPS, "main"], b"")
+        .unwrap();
+    assert_eq!(
+        server.git("work", &["rev-list", "HEAD"]),
+        server.git("server", &["rev-list", "HEAD"])
+    );
+    server.git("work", &["fsck", "--strict"]);
 }

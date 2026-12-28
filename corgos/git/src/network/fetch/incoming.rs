@@ -344,6 +344,11 @@ pub(super) fn receive(
                 .map(|&id| (id, Some(Kind::Commit))),
         );
     }
+    if !selection.declared.is_empty() {
+        super::deepen::require_parents(repo, selection, &mut required).inspect_err(|_| {
+            let _ = repo.fs.remove_file(&path);
+        })?;
+    }
     let ready = pack::stream::install(
         repo,
         &path,
@@ -354,7 +359,9 @@ pub(super) fn receive(
             if split {
                 edges.add(missing)
             } else if let Some(id) = spool.base {
-                verify_boundary(repo, id, missing)
+                verify_boundary(repo, [id], missing)
+            } else if !selection.declared.is_empty() {
+                verify_boundary(repo, selection.declared.iter().copied(), missing)
             } else if missing.is_empty() {
                 Ok(())
             } else {
@@ -408,6 +415,13 @@ pub(super) fn receive(
     // additional pack privately, only if a path misses the decoded data.
     if !extra {
         repo.packs.take();
+    }
+    if storage == Storage::Fetch && selection.blobs_omitted {
+        let hash = ready.pack.ok_or(super::MISSING)?;
+        let marker = format!("objects/pack/pack-{hash}.promisor");
+        if repo.optional(&marker, 0)?.is_none() {
+            repo.publish(&marker, b"")?;
+        }
     }
     if storage == Storage::NewClone && !extra {
         repo.load_fresh_packs()

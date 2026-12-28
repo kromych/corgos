@@ -177,6 +177,15 @@ corgit -C recent checkout --detach HEAD~1
 
 Both options require an HTTPS server advertising the corresponding Git protocol v2 features. If the server lacks support, Corgit stops before downloading the history.
 
+To move a shallow boundary back by five generations, run `fetch --deepen 5`. To retrieve all remaining history, run `fetch --unshallow`. These operations leave the current branch and worktree in place. In a filtered repository they retain `blob:none`, so older file contents still download on demand.
+
+```sh
+corgit -C recent fetch --deepen 5 origin main
+corgit -C recent fetch --unshallow origin main
+```
+
+Use an explicit HTTPS URL with `--auth-file` when deepening. Corgit checks the newly exposed parent links and validates the replacement boundaries before changing `.git/shallow`. An interrupted transfer leaves the previous boundaries intact. A failed command can leave verified objects on disk for the next attempt.
+
 To publish a new branch and record its upstream, use `push -u NAME BRANCH`. Subsequent `fetch`, `pull` and `push` commands can use that upstream.
 
 Fetch requests one branch or tag. A named branch fetch updates both `FETCH_HEAD` and `refs/remotes/NAME/BRANCH`. An explicit URL or path updates only `FETCH_HEAD`. With a remote name and no ref, Corgit requests the current branch's upstream on that remote if configured, otherwise the remote `HEAD`. Use `refs/heads/NAME` or `refs/tags/NAME` to disambiguate. Pull then checks the worktree and attempts a fast-forward. If this step fails, the fetched tip remains available for inspection.
@@ -214,7 +223,7 @@ Corgit requests Git protocol v2 for HTTPS discovery and cloning. Ordinary clones
 
 For a full clone, servers can offer static packs through `packfile-uris`. Corgit requests these packs only for clones without an authorization file. It accepts fixed-length HTTPS downloads from the same origin and sends no credentials with those requests. The static downloads and their retries share one hour from the first request. If a transfer breaks after making progress, a strong ETag allows up to two retries with `Range` and `If-Range` during the same command. The server must return the exact remaining range with the original identity. Corgit checks each advertised pack ID, then validates links across the combined packs before writing refs. An ordinary upload-pack POST cannot resume this way.
 
-For an incremental fetch, Corgit can offer one previous commit with `have`. A shallow repository declares its shallow boundaries along with that offer. It uses a tracking ref for the requested branch or a matching earlier fetch from the same URL and branch. It does not list the user's private local branches to the server. If the server acknowledges that commit, every omitted object referenced by the incoming graph must be reachable from it. An unacknowledged transfer must supply the complete requested graph. The client does not request thin packs.
+For a v0 incremental fetch, Corgit can offer one previous commit with `have`. A shallow repository declares its shallow boundaries along with that offer. It uses a tracking ref for the requested branch or a matching earlier fetch from the same URL and branch. It does not list the user's private local branches to the server. If the server acknowledges that commit, every omitted object referenced by the incoming graph must be reachable from it. An unacknowledged transfer must supply the complete requested graph. The client does not request thin packs.
 
 Push compresses individual objects without deltas, omits advertised tips and reuses unchanged paths in a known base tree. A large initial push can exceed the size of a native Git pack. Corgit prepares a large request in `.git/objects/pack/corgit-outgoing.lock` before transmission. Allow enough quota for that whole file. A push can visit up to 100,000 objects and process up to 512 MiB of decoded content including comparison directories. These limits apply even if the compressed request would be much smaller. A successful push to a named remote also updates the local tracking branch. If another writer prevents that last update, the server may already have the new commit. Fetch again to check the result. The tracking branch and `FETCH_HEAD` use separate locks and renames. An interrupted fetch can leave the tracking branch ahead of `FETCH_HEAD`.
 

@@ -55,6 +55,14 @@ pub fn execute_with_color(
         );
     }
     dispatch(fs, args, |argv, remote| {
+        if auth
+            && remote.is_some()
+            && matches!(argv, ["-C", _, "fetch", flag, ..] if flag.starts_with("--"))
+        {
+            return Err(Error::Invalid(
+                "deepening with --auth-file requires an explicit HTTPS URL",
+            ));
+        }
         if let Some(result) = network::run_tracking(fs, argv, peer, output, remote) {
             return result;
         }
@@ -83,6 +91,11 @@ fn dispatch(
     let repo = Repository::open(fs, root)?;
     let mut flags = Vec::new();
     let mut upstream = false;
+    if command == "fetch" {
+        let (_, remaining) = network::deepen_options(rest)?;
+        flags.extend_from_slice(&rest[..rest.len() - remaining.len()]);
+        rest = remaining;
+    }
     if command == "push" {
         if let [flag, tail @ ..] = rest {
             if *flag == "-u" || *flag == "--set-upstream" {

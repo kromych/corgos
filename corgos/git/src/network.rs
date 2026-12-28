@@ -1,6 +1,7 @@
 //! Git protocol v2 over HTTPS, with v0 over HTTPS and SSH. No credentials appear in
 //! repository URLs, protocol messages or errors.
 mod fetch;
+pub(crate) use fetch::deepen::options as deepen_options;
 pub(crate) mod promisor;
 mod push;
 pub mod static_pack;
@@ -375,6 +376,18 @@ pub(crate) fn run_tracking(
         ["-C", path, rest @ ..] => (*path, rest),
         _ => (".", args),
     };
+    if let ["fetch", rest @ ..] = args {
+        let (depth, source) = match deepen_options(rest) {
+            Ok(parsed) => parsed,
+            Err(err) => return Some(Err(err)),
+        };
+        if let Some(depth) = depth {
+            return Some(
+                fetch::deepen::run(fs, root, source, remote, depth, peer)
+                    .and_then(|id| output(format!("{id} -> FETCH_HEAD\n").as_bytes())),
+            );
+        }
+    }
     let url = match args {
         ["ls-remote", url]
         | ["clone", .., url, _]

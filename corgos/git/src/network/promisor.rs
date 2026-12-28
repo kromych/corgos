@@ -1,6 +1,6 @@
 //! Fetch selected blobs promised by an HTTPS blob:none origin. Object
 //! lookup itself stays offline, including during import and verification.
-use super::{discover, fetch, v2, CloneOptions, Transport, UPLOAD};
+use super::{fetch, v2, CloneOptions, Transport};
 use crate::{
     checkout::MAX_BLOBS, index::Files, pack::wire::Storage, progress::Meter, Entry, Error, Fs,
     Kind, Oid, Repository, Result,
@@ -90,11 +90,7 @@ impl<'a, T: Transport> Source<'a, T> {
         }
         for batch in missing[..count].chunks(MAX_BLOBS) {
             if !self.discovered {
-                self.peer.protocol_v2(true);
-                let bytes = discover(self.peer, &self.url, UPLOAD, None);
-                self.peer.protocol_v2(false);
-                let features = v2::capabilities(&bytes?)?
-                    .ok_or(Error::Unsupported("promisor requires Git protocol v2"))?;
+                let features = v2::discover(self.peer, &self.url)?;
                 features.check(&CloneOptions {
                     blobs_omitted: true,
                     ..CloneOptions::default()
