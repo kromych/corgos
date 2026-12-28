@@ -316,6 +316,19 @@ A host build of Corgit at `3826dde` cloned a single-branch native Git pack of Co
 
 A separate host clone over HTTPS saw 32 advertised refs and checked out the public CorgOS repository in 145 seconds at `6ab1f87`. Native Git checked HEAD, status and object integrity. On both the XPS 9370 and the ThinkPad X1, the ordinary `corgi` account obtained the same HEAD over HTTPS using the system trust store.
 
+### Filtered Linux checkout
+
+On an XPS 9370 running Fedora, a loopback HTTPS peer replayed the same Git v2 responses for Linux `a10a019dd4`. Each release build ran `clone --depth=1 --filter=blob:none` twice into fresh directories on tmpfs. The baseline ran first and last. Each clone received 282.9 MiB of pack data. The timings exclude server pack generation, internet latency, SSD writes and verification after exit.
+
+| Corgit | Elapsed per run | Mean CPU time | Mean peak RSS | Highest RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `eee0d6b` | 10.22 s, 9.81 s | 14.83 s | 275.5 MiB | 277.6 MiB |
+| `b3c6392`, streaming checkout | 8.53 s, 8.24 s | 16.41 s | 275.7 MiB | 289.0 MiB |
+
+Overlapping checkout with the next fetch cut mean elapsed time by 16.3% and used 10.6% more CPU time. All four runs passed checks of the refs, index, modes and contents of 96,039 paths including 102 symbolic links, plus `git fsck --strict`. On macOS, three runs per build took 54.8–93.7 seconds before and 47.0–88.7 seconds after. Host load varied too much to establish a speedup there.
+
+The accelerated ARM64 CorgOS guest passed the `--checkout` test as `corgi` with a 768 MiB user memory limit for parallel checkout and 128 MiB for serial checkout. Both runs reported 4.1 MiB checked out across 8,193 paths. The 1 MiB file limit test confirmed cleanup and left the index and refs unpublished.
+
 ### Two parallel Linux checkouts
 
 Point the test at a local Git repository containing Linux's first upstream commit, `1da177e4` (v2.6.12-rc2). This revision has 17,291 files and no parent commits. For current Linux, use the [full-history tests](#two-full-linux-histories).
