@@ -323,7 +323,7 @@ On an XPS 9370 running Fedora, a loopback HTTPS peer replayed the same Git v2 re
 | Corgit | Elapsed per run | Mean CPU time | Mean peak RSS | Highest RSS |
 | --- | ---: | ---: | ---: | ---: |
 | `eee0d6b` | 10.22 s, 9.81 s | 14.83 s | 275.5 MiB | 277.6 MiB |
-| `b3c6392`, streaming checkout | 8.53 s, 8.24 s | 16.41 s | 275.7 MiB | 289.0 MiB |
+| Streaming checkout (change in `9dc39bf`) | 8.53 s, 8.24 s | 16.41 s | 275.7 MiB | 289.0 MiB |
 
 Overlapping checkout with the next fetch cut mean elapsed time by 16.3% and used 10.6% more CPU time. All four runs passed checks of the refs, index, modes and contents of 96,039 paths including 102 symbolic links, plus `git fsck --strict`. On macOS, three runs per build took 54.8–93.7 seconds before and 47.0–88.7 seconds after. Host load varied too much to establish a speedup there.
 

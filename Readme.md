@@ -193,7 +193,7 @@ Log in on the active local console and run `desktop` in the foreground as your o
 
 SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
 
-The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -213,11 +213,15 @@ The automatic saver runs for five seconds at up to five frames per second, then 
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
+Open [Snout Camera](docs/snout.md#desktop-camera) from Start or run `desktop --snout`. The camera starts off. Press **P** to preview and **S** to save the displayed JPEG privately in your home directory. Press **Esc** or switch windows to stop the camera.
+
 Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. Open the photo with `view photo.jpg`. For a small uncompressed YUY2 stream, use `snout --capture photo.png` and `view photo.png`.
 
 Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
 For a [two-way video call on a LAN](docs/snout.md#video-calls-on-a-lan), run `snout --identity snout.key` on each CorgOS console. Exchange the displayed fingerprints over a trusted channel. Start `--answer` on one console and `--call` on the other. Both people confirm locally before TLS 1.3 authenticates both devices and the cameras start. Snout targets 30 fps and shows the measured rate. Press **Q** to hang up or the call ends after one minute. For one-way snapshots use `--receive` and `--send`.
+
+For [unencrypted two-way video](docs/snout.md#unencrypted-calls-on-one-subnet) on a trusted subnet, select **LAN** in Snout Camera or use `snout --lan-call` and `snout --lan-answer`. Enter the other machine’s IPv4 address and the same port at both ends. Both users confirm on the console. **UNENCRYPTED** stays visible during the call. Others on the network could view or alter the video.
 
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
@@ -676,7 +680,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.5"
+revision = "v0.2.6"
 log_device = com1
 log_level = info
 wait_for_start = false
