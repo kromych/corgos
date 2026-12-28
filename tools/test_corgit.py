@@ -15,6 +15,7 @@ import time
 
 from fixture_tls import certificates
 from test_corgit_static import StaticHandler, prepare_static
+import test_corgit_partial as partial
 import test_corgit_workers as workers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +57,8 @@ class Handler(StaticHandler):
         command = ["git", service, "--stateless-rpc"]
         env = self.server.env
         if match[1] == "v2":
+            if hasattr(self.server, "v2_auth"):
+                self.server.v2_auth.append("Authorization" in self.headers)
             if self.headers.get("Git-Protocol") != "version=2":
                 return self.send_error(400)
             env = dict(env, GIT_PROTOCOL="version=2")
@@ -129,7 +132,8 @@ class Handler(StaticHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, checkout=False):
+def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, checkout=False,
+            partial_clone=False):
     from test_https8 import run
 
     repo = work / "fixture"
@@ -145,6 +149,10 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
     server.env = env
     server.v2_fetches = []
     root = work / "target" / f"rootfs-{arch}"
+    if partial_clone:
+        server.v2_auth = []
+        samples = partial.prepare(repo, git)
+        return "partial", samples["tip"], samples
     if checkout:
         git("init", "-q", "-b", "main")
         # A complete path batch followed by one different object. Repeated
@@ -328,7 +336,7 @@ def check_stack_map(command):
     raise AssertionError(("no resolved Corgit frame", snapshot[-24:]))
 
 
-def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, static_blob=None):
+def exercise(proc, server, expected, head, samples, linux_disk=None, large=False, static_blob=None):
     pending = b""
 
     def expect(marker, timeout=120):
@@ -350,7 +358,9 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
     expect(b"tty1 login: ")
     command("corgi", b"Password: ")
     command("")
-    url = f"https://10.0.2.2:{port}"
+    url = f"https://10.0.2.2:{server.server_port}"
+    if expected == "partial":
+        return partial.check(command, url, samples, server)
     if expected == "checkout":
         for name, memory in (("overlap", 768), ("serial", 128)):
             assert b"RAISED" in command(f"sudo ulimit -U corgi -m {memory} && echo RAISED")
@@ -635,6 +645,8 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--workers", action="store_true",
                         help="Compare concurrent native indexing and its fallback to native Git")
+    source.add_argument("--partial", action="store_true",
+                        help="Deepen and unshallow a filtered clone and retrieve historical blobs")
     source.add_argument("--checkout", action="store_true",
                         help="Check native writes overlapping a filtered fetch and the serial fallback")
     source.add_argument("--large", action="store_true",
@@ -655,7 +667,8 @@ def main():
         cmd = guest(args.arch, args.accel, work)
         if args.self_clone or args.linux_pair or args.large or args.workers or args.checkout:
             cmd[cmd.index("-m") + 1] = "3072M"
-        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large, args.workers, args.checkout)
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair,
+                                          args.large, args.workers, args.checkout, args.partial)
         static_blob = prepare_static(server, "10.0.2.2") if not samples else None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -663,7 +676,7 @@ def main():
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
-                    exercise(proc, server.server_port, expected, head, samples, disk, args.large, static_blob)
+                    exercise(proc, server, expected, head, samples, disk, args.large, static_blob)
                     if args.checkout:
                         assert len(server.v2_fetches) == 6
                     if not samples:
