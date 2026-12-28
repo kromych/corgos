@@ -399,11 +399,25 @@ def get_version() -> str:
     return next(p["version"] for p in json.loads(metadata)["packages"] if p["name"] == "corgos_abi")
 
 
+def make_linux_jail(rootfs: Path) -> Path:
+    """Create the default jail directories before the bootstrap import sets its own modes."""
+    jail = rootfs / "linux"
+    for name in (".", "bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
+        path = jail / name
+        path.mkdir()
+        path.chmod(0o755)
+    return jail
+
+
 def stage_motds(rootfs: Path, arch: str, version: str) -> None:
     (rootfs / "etc" / "motd").write_text(f"CorgOS {version} ({arch})\n", encoding="utf-8")
-    (rootfs / "linux" / "etc" / "motd").write_text(
+    motd = rootfs / "linux" / "etc" / "motd"
+    generated = not os.path.lexists(motd)
+    motd.write_text(
         f"CorgOS-Linux-Jail {version} ({arch}) — Confined Linux ELF64 Personality\n", encoding="utf-8"
     )
+    if generated:
+        motd.chmod(0o644)
 
 
 def get_git_rev() -> str:
@@ -584,7 +598,10 @@ def stage_hwdata(rootfs: Path) -> None:
     gzip.decompress(blob)
     dst_dir = rootfs / "usr" / "share" / "hwdata"
     dst_dir.mkdir(parents=True, exist_ok=True)
-    (dst_dir / "pci.ids.gz").write_bytes(blob)
+    dst_dir.chmod(0o755)
+    dst = dst_dir / "pci.ids.gz"
+    dst.write_bytes(blob)
+    dst.chmod(0o644)
 
 
 def stage_manpages(rootfs: Path) -> None:
@@ -692,9 +709,7 @@ def assemble_images(
 
     # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
     # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
-    linux_jail = rootfs / "linux"
-    for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
-        (linux_jail / sub).mkdir(parents=True, exist_ok=True)
+    linux_jail = make_linux_jail(rootfs)
     if bootstrap_dir is not None and bootstrap_dir.exists():
         logger.info(f"Merging bootstrap Linux ELF64 rootfs from {bootstrap_dir} into /linux jail...")
         shutil.copytree(bootstrap_dir, linux_jail, symlinks=True, dirs_exist_ok=True)

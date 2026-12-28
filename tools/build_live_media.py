@@ -639,9 +639,7 @@ def build_media(
         (rootfs_dir / "bin").mkdir(parents=True)
         corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
         corgos_run.stage_license(rootfs_dir)
-        linux_jail = rootfs_dir / "linux"
-        for sub in ("bin", "etc", "tmp", "dev", "proc", "usr", "lib", "lib64"):
-            (linux_jail / sub).mkdir(parents=True, exist_ok=True)
+        linux_jail = corgos_run.make_linux_jail(rootfs_dir)
 
         for app in corgos_run.APPS:
             raw = bytearray((user_dir / app).read_bytes())
