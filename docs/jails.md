@@ -53,12 +53,13 @@ Use the [Linux fixture instructions](../tools/linux-kbuild.md) to prepare a pinn
 
 ```sh
 python3 tools/test_freebsd_kernel.py --fetch
+python3 tools/test_freebsd_kernel.py --no-build --wait4
 python3 tools/test_freebsd_kernel.py --no-build --buildkernel
 python3 tools/test_linux_kernel.py --fixture target/kernel-fixtures/linux --stage kernel
 ```
 
-The FreeBSD build uses the release's `llvm-nm` to read symbols without Casper. It sets `TIME_ENV=env` and measures elapsed time from the harness. Check for the final kernel ELF file and a successful exit. Configuration, helper programs and relocatable objects are intermediate results. Use `free -v`, `uptime`, `iostat` and repeated opens of `/proc/jails` alongside the build.
+The FreeBSD build uses the release's `llvm-nm` and compiles a private copy of `wc` from source on amd64 to run without Casper. It uses single-threaded LLD for both direct links and links through Clang. It sets `TIME_ENV=env` and measures elapsed time from the harness. Check for the final kernel ELF file and a successful exit. Configuration, helper programs and relocatable objects are intermediate results. Use `free -v`, `uptime`, `iostat` and repeated opens of `/proc/jails` alongside the build.
 
-For Linux and FreeBSD `wait4`, the scheduler measures CPU time at timer ticks and context switches. The result includes earlier images of the same process and its reaped children. CorgOS reports that total in `ru_utime`. It has no separate kernel time measurement, so `ru_stime` and unmeasured resource fields are zero. Use `jail inspect` for peak jail memory and process counts.
+For Linux and FreeBSD `wait4`, the scheduler measures CPU time at timer ticks and context switches. The result includes earlier images of the same process and its reaped children. CorgOS reports that total in `ru_utime`. It has no separate kernel time measurement, so `ru_stime` and unmeasured resource fields are zero. Use `jail inspect` for peak jail memory and process counts. The optional `--wait4` probe checks CPU accounting and retries after a failed result copy. With `--exec`, first put [the probe source](../tools/freebsd_wait4.c) at `/tmp/freebsd_wait4.c` in the FreeBSD jail.
 
 The guest ABIs implement a subset of FreeBSD 14.4 and Linux. FreeBSD signal delivery and process creation remain partial. Tools that need Casper services, including the tested FreeBSD `wc` and `head`, need additional support. The guest kernel being built is a compilation target. CorgOS remains the running kernel.
