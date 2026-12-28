@@ -58,7 +58,11 @@ impl Server {
     }
 
     fn run(&mut self, args: &[&str]) -> Result<String> {
-        let path = self.0.path.clone();
+        self.run_in("", args, b"")
+    }
+
+    fn run_in(&mut self, dir: &str, args: &[&str], mut input: &[u8]) -> Result<String> {
+        let path = self.0.path.join(dir);
         let mut argv = vec!["-C", path.to_str().unwrap()];
         argv.extend_from_slice(args);
         let mut out = Vec::new();
@@ -67,7 +71,7 @@ impl Server {
             &argv,
             self,
             false,
-            &mut |_| Ok(0),
+            &mut |buf| std::io::Read::read(&mut input, buf).map_err(|_| Error::Io),
             &mut |data| {
                 out.extend_from_slice(data);
                 Ok(())
@@ -97,6 +101,10 @@ impl Server {
 }
 
 impl Transport for Server {
+    fn anonymous_https(&self) -> bool {
+        true
+    }
+
     fn protocol_v2(&mut self, enabled: bool) {
         self.1.v2 = enabled;
     }
@@ -442,4 +450,146 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     ] {
         assert!(!cut.join(name).exists(), "{name}");
     }
+}
+
+#[test]
+fn historical_blob_reads_are_typed_batched_and_available_offline() {
+    let mut server = Server::new();
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "work"])
+        .unwrap();
+    let middle = server.git("server", &["rev-parse", "HEAD~1:file"]);
+    let oldest = server.git("server", &["rev-parse", "HEAD~2:file"]);
+    let want = server.git("server", &["show", "HEAD~1:file"]);
+    server.1.exchanges.clear();
+    server.1.truncate = true;
+    assert!(server
+        .run_in("work", &["show", "HEAD~1:file"], b"")
+        .is_err());
+    assert!(server.1.exchanges[0].contains(&format!("want {middle}\n")));
+    assert!(!server.1.exchanges[0].contains(&oldest));
+    assert!(!server
+        .0
+        .path
+        .join("work/.git/objects/pack/corgit-incoming.lock")
+        .exists());
+    server.1.truncate = false;
+    assert_eq!(
+        server
+            .run_in("work", &["show", "HEAD~1:file"], b"")
+            .unwrap(),
+        want
+    );
+    assert_eq!(
+        server
+            .run_in("work", &["cat-file", "-p", &middle], b"")
+            .unwrap(),
+        want
+    );
+    assert_eq!(server.1.exchanges.len(), 2);
+    server
+        .run(&["clone", "--filter=blob:none", "--bare", HTTPS, "bare"])
+        .unwrap();
+    server.1.exchanges.clear();
+    let lines = format!("HEAD~1:file\n{oldest}\n{middle}\nHEAD:nope\n");
+    let result = server
+        .run_in(
+            "bare",
+            &["cat-file", "--batch-check", "--buffer"],
+            lines.as_bytes(),
+        )
+        .unwrap();
+    let old = server.git("source", &["show", "HEAD~2:file"]);
+    let len = want.len();
+    assert_eq!(
+        result,
+        format!(
+            "{middle} blob {len}\n{oldest} blob {}\n{middle} blob {len}\nHEAD:nope missing\n",
+            old.len()
+        )
+    );
+    assert_eq!(server.1.exchanges.len(), 1);
+    assert_eq!(server.1.exchanges[0].matches("want ").count(), 2);
+    assert_eq!(
+        server
+            .run_in("bare", &["cat-file", "--batch"], b"HEAD~2:file\n")
+            .unwrap(),
+        format!("{oldest} blob {}\n{old}\n", old.len())
+    );
+    assert_eq!(server.1.exchanges.len(), 1);
+    server.git("bare", &["fsck", "--strict"]);
+}
+
+#[test]
+fn switching_to_a_filtered_tree_fetches_once_before_worktree_or_ref_changes() {
+    let mut server = Server::new();
+    fs::write(server.0.path.join("source/extra"), b"another file").unwrap();
+    server.0.git(&["-C", "source", "add", "extra"]);
+    server.0.commit("another");
+    server.0.git(&[
+        "-C",
+        "source",
+        "push",
+        "-q",
+        "../server",
+        "HEAD:refs/heads/extra",
+    ]);
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "work"])
+        .unwrap();
+    server.1.exchanges.clear();
+    let path = server.0.path.join("work");
+    let before = fs::read(path.join(".git/index")).unwrap();
+    let old = fs::read(path.join("file")).unwrap();
+    server.1.truncate = true;
+    assert!(server.run_in("work", &["switch", "extra"], b"").is_err());
+    assert_eq!(
+        server.git("work", &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), before);
+    assert_eq!(fs::read(path.join("file")).unwrap(), old);
+    assert!(!path.join("extra").exists());
+    server.1.truncate = false;
+    server.run_in("work", &["checkout", "extra"], b"").unwrap();
+    assert_eq!(server.1.exchanges.len(), 2);
+    assert_eq!(server.1.exchanges[1].matches("want ").count(), 2);
+    assert_eq!(fs::read(path.join("extra")).unwrap(), b"another file");
+    server.run_in("work", &["switch", "main"], b"").unwrap();
+    server.run_in("work", &["switch", "extra"], b"").unwrap();
+    assert_eq!(server.1.exchanges.len(), 2);
+    assert!(server.git("work", &["status", "--porcelain"]).is_empty());
+    server.git("work", &["fsck", "--strict"]);
+}
+
+#[test]
+fn lazy_reads_do_not_use_authentication_or_follow_non_https_origins() {
+    let mut server = Server::new();
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "work"])
+        .unwrap();
+    server.1.exchanges.clear();
+    let path = server.0.path.join("work");
+    let args = ["-C", path.to_str().unwrap(), "show", "HEAD^:file"];
+    assert!(corgos_git::execute(
+        &host::Host,
+        &args,
+        &mut server,
+        true,
+        &mut |_| Ok(0),
+        &mut |_| Ok(())
+    )
+    .is_err());
+    assert!(server
+        .0
+        .run_in("work", &["cat-file", "-p", "HEAD^:file"])
+        .is_err());
+    assert!(server.0.last_request.is_empty());
+    for url in [SSH, "../server", "https://user:token@example.invalid/repo"] {
+        server
+            .0
+            .git(&["-C", "work", "config", "remote.origin.url", url]);
+        assert!(server.run_in("work", &["show", "HEAD^:file"], b"").is_err());
+    }
+    assert!(server.1.exchanges.is_empty());
 }

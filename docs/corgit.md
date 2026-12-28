@@ -165,7 +165,15 @@ corgit clone --bare --filter=blob:none https://github.com/torvalds/linux.git his
 corgit clone --depth 10 --filter=blob:none https://github.com/kromych/corgos.git recent
 ```
 
-Use `--filter=blob:none` to omit historical file contents. A working clone requests missing blobs for the initial checkout in groups of up to 8,192 IDs. A bare clone skips that step. Corgit writes Git promisor metadata. It cannot yet fetch older file contents on demand or deepen a shallow clone. Choose a full clone for offline access to every revision.
+Use `--filter=blob:none` to omit historical file contents. A working clone requests missing blobs for the initial checkout in groups of up to 8,192 IDs. A bare clone skips that step. Corgit records the server as a Git promisor remote.
+
+`show REV:PATH` and `cat-file` retrieve missing file contents from the recorded HTTPS origin. `checkout` and `switch` group the missing files they need into requests and verify the responses before replacing any paths. Downloaded blobs stay available offline. These reads use anonymous HTTPS only. They never send an authorization file or start SSH. Choose a full clone for private repositories that require authentication on every read or for offline access to all revisions.
+
+```sh
+corgit -C recent show HEAD~1:Readme.md
+corgit -C recent cat-file -s HEAD~1:Readme.md
+corgit -C recent checkout --detach HEAD~1
+```
 
 Both options require an HTTPS server advertising the corresponding Git protocol v2 features. If the server lacks support, Corgit stops before downloading the history.
 

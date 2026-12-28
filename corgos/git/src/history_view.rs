@@ -172,10 +172,11 @@ fn message(obj: &Object) -> &[u8] {
 
 impl<F: Fs> Repository<'_, F> {
     pub(crate) fn history_view(
-        &self,
+        &mut self,
         args: &[&str],
         colors: Colors,
         output: &mut Output<'_>,
+        load: &mut crate::network::promisor::Load<'_, F>,
     ) -> Result<()> {
         match args {
             ["merge-base", left, right] => {
@@ -187,7 +188,13 @@ impl<F: Fs> Repository<'_, F> {
             [cmd @ ("log" | "rev-list" | "show"), rest @ ..] => {
                 let opts = Options::parse(cmd, rest)?;
                 match *cmd {
-                    "show" => self.show(&opts, colors, output),
+                    "show" => {
+                        let (id, mode) = self.resolve_entry(opts.revision)?;
+                        if crate::network::promisor::candidate(opts.revision, id, mode) {
+                            load(self, crate::network::promisor::Need::Blob(id))?;
+                        }
+                        self.show(id, &opts, colors, output)
+                    }
                     "rev-list" => self.log(true, &opts, Colors::default(), output),
                     _ => self.log(false, &opts, colors, output),
                 }
@@ -241,9 +248,14 @@ impl<F: Fs> Repository<'_, F> {
         Ok(())
     }
 
-    fn show(&self, opts: &Options<'_>, colors: Colors, output: &mut Output<'_>) -> Result<()> {
+    fn show(
+        &self,
+        tip: Oid,
+        opts: &Options<'_>,
+        colors: Colors,
+        output: &mut Output<'_>,
+    ) -> Result<()> {
         let mut budget = WalkBudget::new();
-        let tip = self.resolve(opts.revision)?;
         let (id, obj) = budget.peel_with_tags(self, tip, None, |tag| {
             let name = printable(header(tag, b"tag ")?);
             output(format!("{}\n", colors.yellow(format_args!("tag {name}"))).as_bytes())?;

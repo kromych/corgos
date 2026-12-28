@@ -55,7 +55,7 @@ impl Oid {
         out
     }
 
-    fn path(self) -> alloc::string::String {
+    pub(crate) fn path(self) -> alloc::string::String {
         let bytes = self.hex();
         let hex = core::str::from_utf8(&bytes).expect("ASCII hex");
         format!("objects/{}/{}", &hex[..2], &hex[2..])

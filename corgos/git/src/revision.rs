@@ -104,7 +104,7 @@ impl WalkBudget {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    fn packed_store(&self) -> Result<&Packs> {
+    pub(crate) fn packed_store(&self) -> Result<&Packs> {
         if self.packs.get().is_none() {
             self.packs
                 .set(Packs::load(self, false)?)
@@ -206,6 +206,10 @@ impl<F: Fs> Repository<'_, F> {
     /// Resolve one revision expression, optionally followed by a literal
     /// path in its tree. No recursive calls, even for long operator chains.
     pub fn resolve(&self, name: &str) -> Result<Oid> {
+        self.resolve_entry(name).map(|(id, _)| id)
+    }
+
+    pub(crate) fn resolve_entry(&self, name: &str) -> Result<(Oid, Option<u32>)> {
         if name.len() > 4096 {
             return Err(Error::TooLarge);
         }
@@ -263,16 +267,18 @@ impl<F: Fs> Repository<'_, F> {
                 }
             }
         }
-        let Some(path) = path else { return Ok(id) };
+        let Some(path) = path else {
+            return Ok((id, None));
+        };
         if path.len() > MAX_PATH {
             return Err(Error::TooLarge);
         }
         let (id, obj) = budget.peel(self, id, Some(Kind::Tree))?;
         if path.is_empty() {
-            return Ok(id);
+            return Ok((id, Some(0o40000)));
         }
         self.tree_entry(obj, path, &mut budget)?
-            .map(|(id, _)| id)
+            .map(|(id, mode)| (id, Some(mode)))
             .ok_or(Error::NotFound)
     }
 

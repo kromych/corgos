@@ -1,6 +1,7 @@
 //! Git protocol v2 over HTTPS, with v0 over HTTPS and SSH. No credentials appear in
 //! repository URLs, protocol messages or errors.
 mod fetch;
+pub(crate) mod promisor;
 mod push;
 pub mod static_pack;
 mod v2;
@@ -80,6 +81,12 @@ impl<'a> Request<'a> {
 /// HTTP uses a GET followed by a POST. SSH keeps a single channel alive.
 /// Transports must bound the advertisement and exchange before buffering.
 pub trait Transport {
+    /// Opt in only if this peer sends no credentials and follows no
+    /// redirects for HTTPS reads triggered by local repository settings.
+    fn anonymous_https(&self) -> bool {
+        false
+    }
+
     /// Set the Git-Protocol header on HTTPS discovery and command requests.
     /// Legacy adapters may ignore the preference and return a v0 advertisement.
     fn protocol_v2(&mut self, _enabled: bool) {}

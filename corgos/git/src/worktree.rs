@@ -247,6 +247,17 @@ impl<F: Fs> Repository<'_, F> {
         create: bool,
         rev: Option<&str>,
     ) -> Result<Oid> {
+        let (state, id, files, action) = self.prepare_switch(root, branch, create, rev)?;
+        self.transition(root, &state, id, files, action)
+    }
+
+    pub(crate) fn prepare_switch<'a>(
+        &self,
+        root: &str,
+        branch: Option<&'a str>,
+        create: bool,
+        rev: Option<&str>,
+    ) -> Result<(Snapshot, Oid, Files, Transition<'a>)> {
         // The index must already hash to HEAD's tree. Reuse these verified
         // tree bytes so a small switch reads only changed subtrees from the
         // pack. Their total size is bounded by index paths and entry count.
@@ -288,8 +299,7 @@ impl<F: Fs> Repository<'_, F> {
             (self.commit_id(id)?, Transition::Detach)
         };
         let files = self.files_at_with(id, &trees)?;
-        drop(trees);
-        self.transition(root, &state, id, files, action)
+        Ok((state, id, files, action))
     }
 
     pub(crate) fn transition(

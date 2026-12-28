@@ -6,7 +6,9 @@ type Output<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 
 pub fn run(fs: &impl Fs, args: &[&str], output: &mut Output<'_>) -> Result<()> {
     let (colors, args) = Colors::parse(args, false)?;
-    dispatch(fs, &args, colors, output, |_, _, _| None)
+    dispatch(fs, &args, |argv, remote| {
+        cli::local(fs, argv, remote, colors, output, &mut |_, _| Ok(()))
+    })
 }
 
 pub fn execute(
@@ -47,32 +49,32 @@ pub fn execute_with_color(
             root,
             *flag == "--batch",
             cmd.len() == 3,
+            peer,
             input,
             output,
         );
     }
-    dispatch(fs, args, colors, output, |argv, remote, out| {
-        let result = network::run_tracking(fs, argv, peer, out, remote);
-        if auth && result.is_none() {
-            return Some(Err(Error::Invalid("--auth-file requires an HTTPS remote")));
+    dispatch(fs, args, |argv, remote| {
+        if let Some(result) = network::run_tracking(fs, argv, peer, output, remote) {
+            return result;
         }
-        result
+        if auth {
+            return Err(Error::Invalid("--auth-file requires an HTTPS remote"));
+        }
+        cli::local(fs, argv, remote, colors, output, &mut |repo, need| {
+            network::promisor::load(repo, peer, need)
+        })
     })
 }
 
 fn dispatch(
     fs: &impl Fs,
     argv: &[&str],
-    colors: Colors,
-    out: &mut Output<'_>,
-    mut network: impl FnMut(&[&str], Option<&str>, &mut Output<'_>) -> Option<Result<()>>,
+    mut call: impl FnMut(&[&str], Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let (root, args) = match argv {
         ["-C", dir, rest @ ..] => (*dir, rest),
         _ => (".", argv),
-    };
-    let mut call = |args: &[&str], remote| {
-        network(args, remote, out).unwrap_or_else(|| cli::local(fs, args, remote, colors, out))
     };
     let (command, mut rest) = match args {
         [cmd @ ("push" | "pull" | "fetch"), rest @ ..] => (*cmd, rest),

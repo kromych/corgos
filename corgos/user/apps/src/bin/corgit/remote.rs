@@ -257,6 +257,10 @@ impl Transport for Peer<'_> {
         self.v2 = enabled;
     }
 
+    fn anonymous_https(&self) -> bool {
+        self.auth.is_none()
+    }
+
     fn packfile_uris(&self) -> bool {
         self.auth.is_none()
     }

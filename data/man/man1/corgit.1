@@ -17,7 +17,7 @@ OPTIONS
     clone [--bare] SOURCE DEST
         Clone into a new directory. Use --bare to skip checkout
     clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST
-        Limit default branch history or omit historical file contents. Requires Git protocol v2. A working clone still downloads the files at HEAD
+        Limit default branch history or omit historical file contents. Requires Git protocol v2. A working clone downloads HEAD. In filtered clones, show REV:PATH, cat-file, checkout and switch fetch missing blobs over anonymous HTTPS
     clone --packed [--bare] SOURCE DEST
         Copy all packs and indexes from a trusted local mirror, including unreachable objects
     config user.name|user.email [VALUE]

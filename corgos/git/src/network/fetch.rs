@@ -251,7 +251,8 @@ fn import(
     Ok(())
 }
 
-fn receive_v2(
+pub(super) fn receive_v2(
+    storage: Storage,
     repo: &mut Repository<'_, impl Fs>,
     pending: Vec<(Oid, Option<Kind>)>,
     url: &str,
@@ -268,7 +269,7 @@ fn receive_v2(
         repo,
         &mut reply,
         Download {
-            storage: Storage::NewClone,
+            storage,
             have: None,
             pending,
             url,
@@ -292,6 +293,7 @@ fn tip_blobs(
         ..Selection::default()
     };
     receive_v2(
+        Storage::NewClone,
         repo,
         batch.iter().map(|&id| (id, Some(Kind::Blob))).collect(),
         url,
@@ -406,7 +408,15 @@ pub(super) fn clone(
         ..Selection::default()
     };
     if let Some(features) = options.v2 {
-        receive_v2(&mut dst, roots(&wanted), url, peer, &selection, features)?;
+        receive_v2(
+            Storage::NewClone,
+            &mut dst,
+            roots(&wanted),
+            url,
+            peer,
+            &selection,
+            features,
+        )?;
     } else {
         receive(
             &mut dst,
