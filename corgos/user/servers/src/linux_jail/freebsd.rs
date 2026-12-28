@@ -43,26 +43,83 @@ pub(super) fn translate(
             a[1] = u64::from_le_bytes(fs);
             Ok(LinuxSyscall::ArchPrctl)
         }
-        202 if a[1] == 2 && a[4] == 0 && a[5] == 0 => {
-            // libc requests up to 256 bytes via CTL_KERN / KERN_ARND.
-            let mut buf = [0; 8];
-            sys::vm_read(aspace, a[0], &mut buf).map_err(|_| -(EFAULT as i64))?;
-            if buf != [1, 0, 0, 0, 37, 0, 0, 0] {
-                return Err(-(ENOENT as i64));
-            }
-            sys::vm_read(aspace, a[3], &mut buf).map_err(|_| -(EFAULT as i64))?;
-            let len = usize::from_le_bytes(buf).min(256);
-            if a[2] != 0 && len > 0 {
-                let mut bytes = [0u8; 256];
-                sys::random_bytes(&mut bytes[..len]);
-                sys::vm_write(aspace, a[2], &bytes[..len]).map_err(|_| -(EFAULT as i64))?;
-            }
-            sys::vm_write(aspace, a[3], &len.to_le_bytes()).map_err(|_| -(EFAULT as i64))?;
+        194 => {
+            let proc = st.procs.get(&pid).ok_or(-(ESRCH as i64))?;
+            let lim = st.jails.get(proc.jail_id).map(|j| j.limits).unwrap_or_default();
+            let limit = match a[0] {
+                0 => lim.max_cpu_ns.div_ceil(1_000_000_000),
+                1 => lim.max_disk_bytes,
+                2 | 5 | 10 => lim.max_mem_bytes,
+                3 => {
+                    use corgos_abi::vm::{PAGE_SIZE, SMALL_STACK_PAGES, USER_STACK_PAGES};
+                    let pages = if lim.max_mem_bytes > 0 && lim.max_mem_bytes < 4 * 1024 * 1024 {
+                        SMALL_STACK_PAGES
+                    } else {
+                        USER_STACK_PAGES
+                    };
+                    (pages * PAGE_SIZE) as u64
+                }
+                7 => u64::from(lim.max_procs),
+                8 => crate::posix_state::MAX_FDS as u64,
+                4 | 6 | 9 | 11..=15 => 0,
+                _ => return Err(-(EINVAL as i64)),
+            };
+            let value = if limit == 0 { i64::MAX } else { limit.min(i64::MAX as u64) as i64 };
+            let mut pair = [0u8; 16];
+            pair[..8].copy_from_slice(&value.to_le_bytes());
+            pair[8..].copy_from_slice(&value.to_le_bytes());
+            sys::vm_write(aspace, a[1], &pair).map_err(|_| -(EFAULT as i64))?;
             Err(0)
         }
+        202 if a[1] == 2 && a[4] == 0 && a[5] == 0 => {
+            let mut buf = [0; 8];
+            sys::vm_read(aspace, a[0], &mut buf).map_err(|_| -(EFAULT as i64))?;
+            let name = u64::from_le_bytes(buf);
+            let mib = (name as u32, (name >> 32) as u32);
+            sys::vm_read(aspace, a[3], &mut buf).map_err(|_| -(EFAULT as i64))?;
+            let capacity = usize::from_le_bytes(buf);
+            let data = if mib == (1, 37) {
+                // libc requests up to 256 bytes via KERN_ARND.
+                let mut bytes = alloc::vec![0u8; capacity.min(256)];
+                if a[2] != 0 && !bytes.is_empty() {
+                    sys::random_bytes(&mut bytes);
+                }
+                bytes
+            } else {
+                freebsd_abi::sysctl_value(arch, mib, &st.hostname, st.cpu_count)
+                    .map_err(|e| -(e as i64))?
+            };
+            let len = if a[2] == 0 { data.len() } else { capacity.min(data.len()) };
+            if a[2] != 0 && len > 0 {
+                sys::vm_write(aspace, a[2], &data[..len]).map_err(|_| -(EFAULT as i64))?;
+            }
+            sys::vm_write(aspace, a[3], &len.to_le_bytes()).map_err(|_| -(EFAULT as i64))?;
+            Err(if len < data.len() { -(ENOMEM as i64) } else { 0 })
+        }
+        202 => Err(if a[4] != 0 || a[5] != 0 { -(EPERM as i64) } else { -(ENOENT as i64) }),
+        250 => Err(minherit(st, pid, aspace, a[0], a[1], a[2])),
         253 => {
             let p = st.procs.get(&pid).ok_or(-(ESRCH as i64))?;
             Err(i64::from(p.uid != p.euid || p.gid != p.egid))
+        }
+        340 => {
+            let p = st.procs.get_mut(&pid).ok_or(-(ESRCH as i64))?;
+            let old = p.bsd_signals.mask;
+            let new = if a[1] == 0 {
+                old
+            } else {
+                let mut bytes = [0; 16];
+                sys::vm_read(aspace, a[1], &mut bytes).map_err(|_| -(EFAULT as i64))?;
+                p.bsd_signals.updated(a[0], u128::from_le_bytes(bytes)).map_err(|e| -(e as i64))?
+            };
+            if a[2] != 0 {
+                sys::vm_write(aspace, a[2], &old.to_le_bytes()).map_err(|_| -(EFAULT as i64))?;
+            }
+            p.bsd_signals.mask = new;
+            while let Some(sig) = st.procs.get_mut(&pid).and_then(|p| p.bsd_signals.take_ready()) {
+                st.kill_process(0, pid, sig);
+            }
+            Err(0)
         }
         432 => {
             sys::vm_write(aspace, a[0], &(tid as u64).to_le_bytes())
@@ -74,4 +131,43 @@ pub(super) fn translate(
         569 => Err(-(EINVAL as i64)),
         _ => freebsd_abi::decode(arch, msg.tag, a).map_err(|e| -(e as i64)),
     }
+}
+
+/// FreeBSD libc marks private RNG state INHERIT_ZERO. Resolve the entire
+/// request before changing any inheritance flags. Bound metadata per process.
+fn minherit(st: &mut PosixState, pid: u32, aspace: CapId, addr: u64, len: u64, mode: u64) -> i64 {
+    use corgos_abi::vm::PAGE_SIZE;
+    const MAX_ZERO_PAGES: usize = 4096;
+    if !addr.is_multiple_of(PAGE_SIZE as u64) || !matches!(mode, 1 | 3) {
+        return -EINVAL as i64;
+    }
+    let pages = len.div_ceil(PAGE_SIZE as u64);
+    if pages > MAX_ZERO_PAGES as u64 {
+        return -ENOMEM as i64;
+    }
+    let Some(end) = addr.checked_add(pages * PAGE_SIZE as u64) else {
+        return -EINVAL as i64;
+    };
+    let Some(p) = st.procs.get_mut(&pid) else { return -ESRCH as i64 };
+    let range = (addr..end).step_by(PAGE_SIZE);
+    let mut count = p.zero_on_fork.len();
+    for va in range.clone() {
+        if sys::vm_read(aspace, va, &mut [0]).is_err() {
+            return -ENOMEM as i64;
+        }
+        if mode == 3 && !p.zero_on_fork.contains(&va) {
+            count += 1;
+            if count > MAX_ZERO_PAGES {
+                return -ENOMEM as i64;
+            }
+        }
+    }
+    for va in range {
+        if mode == 3 {
+            p.zero_on_fork.insert(va);
+        } else {
+            p.zero_on_fork.remove(&va);
+        }
+    }
+    0
 }

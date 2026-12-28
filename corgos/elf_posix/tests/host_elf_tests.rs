@@ -246,12 +246,13 @@ fn freebsd_elf_uses_its_interpreter_and_auxiliary_vector() {
             ExecIdentity {
                 creds: corgos_abi::perm::Credentials::root(),
                 path: Some("/bin/cat"),
+                stack_pages: 64,
             },
         );
         let base = USER_STACK_TOP - stack.len() as u64;
         let word = |off: usize| u64::from_le_bytes(stack[off..off + 8].try_into().unwrap());
         let ptr = (sp - base) as usize;
-        let entries: std::collections::BTreeMap<_, _> = (0..17)
+        let entries: std::collections::BTreeMap<_, _> = (0..21)
             .map(|i| (word(ptr + 32 + 16 * i), word(ptr + 40 + 16 * i)))
             .collect();
         let path = (entries[&15] - base) as usize;
@@ -260,6 +261,12 @@ fn freebsd_elf_uses_its_interpreter_and_auxiliary_vector() {
         let seed = (entries[&16] - base) as usize;
         assert_eq!(entries[&17], 16);
         assert_eq!(&stack[seed..seed + 16], &[0x5a; 16]);
+        assert_eq!(entries[&20] % 8, 0);
+        assert_eq!(word((entries[&20] - base) as usize), 4096);
+        assert_eq!(entries[&21], 24);
+        assert_eq!(word((entries[&20] - base) as usize + 16), 0);
+        assert_eq!(entries[&35], USER_STACK_TOP);
+        assert_eq!(entries[&36], 64 * 4096);
         assert_eq!(entries[&23], 3);
         assert!(entries[&25] <= 3);
         loader[7] = ELFOSABI_LINUX;
@@ -301,6 +308,14 @@ fn freebsd_numbers_never_fall_through_to_linux() {
         assert_eq!(decode(arch, 1, &mut a), Ok(LinuxSyscall::ExitGroup));
         assert_eq!(decode(arch, 3, &mut a), Ok(LinuxSyscall::Read));
         assert_eq!(decode(arch, 9999, &mut a), Ok(LinuxSyscall::Unknown(9999)));
+        assert_eq!(decode(arch, 2, &mut a), Ok(LinuxSyscall::Fork));
+        assert_eq!(decode(arch, 7, &mut a), Ok(LinuxSyscall::Wait4));
+        assert_eq!(decode(arch, 66, &mut a), Ok(LinuxSyscall::Vfork));
+        a[1] = 0x100004;
+        assert_eq!(decode(arch, 542, &mut a), Ok(LinuxSyscall::Pipe2));
+        assert_eq!(a[1], 0o2004000);
+        a[1] = 0x100;
+        assert!(decode(arch, 542, &mut a).is_err());
         a[2] = 0x100601;
         assert_eq!(decode(arch, 499, &mut a), Ok(LinuxSyscall::OpenAt));
         assert_eq!(a[2], 0o2001101);
@@ -351,4 +366,38 @@ fn freebsd_mapping_constraints_are_explicit() {
         assert_eq!(decode(arch, 29, &mut udp), Ok(LinuxSyscall::RecvFrom));
         assert_eq!(udp[3], 0x42);
     }
+}
+
+#[test]
+fn freebsd_sysctl_reports_guest_architecture_and_wire_width() {
+    use corgos_elf_posix::{freebsd_abi::sysctl_value, linux_abi::LinuxArch::*};
+    let get = |arch, mib| sysctl_value(arch, mib, "builder", 2).unwrap();
+    assert_eq!(get(X86_64, (1, 1)), b"FreeBSD\0");
+    assert_eq!(get(Aarch64, (1, 10)), b"builder\0");
+    assert_eq!(get(Aarch64, (1, 24)), 1_404_000u32.to_le_bytes());
+    assert_eq!(get(X86_64, (6, 1)), b"amd64\0");
+    assert_eq!(get(Aarch64, (6, 1)), b"arm64\0");
+    assert_eq!(get(Aarch64, (6, 11)), b"aarch64\0");
+    assert_eq!(get(X86_64, (6, 3)), 2u32.to_le_bytes());
+    assert!(sysctl_value(X86_64, (1, 999), "builder", 2).is_err());
+}
+
+#[test]
+fn freebsd_signal_masks_preserve_job_control_and_coalesce_pending_signals() {
+    use corgos_abi::posix::{SIGKILL, SIGSTOP, SIGTERM, SIGUSR1};
+    use corgos_elf_posix::freebsd_abi::SignalMask;
+    let mut state = SignalMask::default();
+    state.mask = state.updated(1, u128::MAX).unwrap();
+    assert!(!state.defer(SIGKILL));
+    assert!(!state.defer(SIGSTOP));
+    assert!(state.defer(SIGUSR1));
+    assert!(state.defer(SIGUSR1));
+    assert!(state.defer(SIGTERM));
+    assert_eq!(state.take_ready(), None);
+    state.mask = state.updated(2, 1 << 29).unwrap();
+    assert_eq!(state.take_ready(), Some(SIGUSR1));
+    assert_eq!(state.take_ready(), None);
+    state.mask = state.updated(3, 0).unwrap();
+    assert_eq!(state.take_ready(), Some(SIGTERM));
+    assert!(state.updated(0, 0).is_err());
 }

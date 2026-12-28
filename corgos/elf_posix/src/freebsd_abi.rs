@@ -5,6 +5,34 @@ use crate::linux_abi::{linux_o_directory, LinuxArch, LinuxSyscall};
 use alloc::{vec, vec::Vec};
 use corgos_abi::posix::*;
 
+pub const OSRELDATE: u32 = 1_404_000;
+
+/// Read-only scalar and string MIBs from FreeBSD 14.4 sys/sys/sysctl.h.
+/// Return guest ABI information, without forwarding arbitrary host sysctls.
+pub fn sysctl_value(
+    arch: LinuxArch,
+    mib: (u32, u32),
+    hostname: &str,
+    cpus: u32,
+) -> Result<Vec<u8>, i32> {
+    let text = match mib {
+        (1, 1) => "FreeBSD",
+        (1, 2) => "14.4-RELEASE",
+        (1, 4) => "FreeBSD 14.4-RELEASE (CorgOS jail)",
+        (1, 10) => hostname,
+        (1, 24) => return Ok(OSRELDATE.to_le_bytes().to_vec()),
+        (6, 1 | 11) if arch == LinuxArch::X86_64 => "amd64",
+        (6, 1) => "arm64",
+        (6, 11) => "aarch64",
+        (6, 3) => return Ok(cpus.to_le_bytes().to_vec()),
+        (6, 7) => return Ok(4096u32.to_le_bytes().to_vec()),
+        _ => return Err(ENOENT),
+    };
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    Ok(bytes)
+}
+
 fn open_flags(arch: LinuxArch, raw: u32) -> Result<u64, i32> {
     let mut flags = raw & 3;
     // The FreeBSD loader uses O_VERIFY on shared libraries. CorgOS has
@@ -38,6 +66,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
     use LinuxSyscall::*;
     Ok(match nr {
         1 => ExitGroup,
+        2 => Fork,
         3 => Read,
         4 => Write,
         5 => {
@@ -45,6 +74,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             Open
         }
         6 => Close,
+        7 if a[2] & !3 == 0 && a[3] == 0 => Wait4,
         10 => Unlink,
         12 => Chdir,
         13 => Fchdir,
@@ -75,6 +105,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         58 => ReadLink,
         59 => ExecVe,
         60 => Umask,
+        66 => Vfork,
         73 => Munmap,
         74 => Mprotect,
         75 => Madvise,
@@ -189,6 +220,13 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             };
             UnlinkAt
         }
+        542 => {
+            if a[1] & !0x100004 != 0 {
+                return Err(EINVAL);
+            }
+            a[1] = open_flags(arch, a[1] as u32)?;
+            Pipe2
+        }
         545 if a[3] == 0 => PPoll,
         551 => Fstat,
         552 => {
@@ -227,4 +265,56 @@ pub fn stat(s: &PosixStat) -> Vec<u8> {
     out[32..36].copy_from_slice(&s.st_gid.to_le_bytes());
     out[128..132].copy_from_slice(&(s.st_blksize as u32).to_le_bytes());
     out
+}
+
+/// FreeBSD sigset_t holds four little-endian 32-bit words. CorgOS delivers
+/// signals by their native number and only supports a subset of dispositions.
+#[derive(Default)]
+pub struct SignalMask {
+    pub mask: u128,
+    held: u64,
+}
+
+impl SignalMask {
+    pub fn updated(&self, how: u64, set: u128) -> Result<u128, i32> {
+        let mask = match how {
+            1 => self.mask | set,
+            2 => self.mask & !set,
+            3 => set,
+            _ => return Err(EINVAL),
+        };
+        // BSD SIGKILL (9) and SIGSTOP (17) are unmaskable.
+        Ok(mask & !((1 << 8) | (1 << 16)))
+    }
+
+    fn blocks(&self, sig: i32) -> bool {
+        let bsd = match sig {
+            SIGBUS => 10,
+            SIGUSR1 => 30,
+            SIGUSR2 => 31,
+            SIGCHLD => 20,
+            SIGCONT => 19,
+            SIGSTOP => 17,
+            SIGTSTP => 18,
+            SIGSYS => 12,
+            n @ (1..=6 | 8 | 9 | 11 | 13..=15 | 21..=22 | 24..=28) => n,
+            _ => return false,
+        };
+        self.mask & (1 << (bsd - 1)) != 0
+    }
+
+    /// Stop and continue side effects are immediate. SIGCHLD is tracked by wait4.
+    pub fn defer(&mut self, sig: i32) -> bool {
+        if matches!(sig, SIGKILL | SIGSTOP | SIGCONT | SIGCHLD) || !self.blocks(sig) {
+            return false;
+        }
+        self.held |= 1 << sig;
+        true
+    }
+
+    pub fn take_ready(&mut self) -> Option<i32> {
+        let sig = (1..64).find(|&s| self.held & (1 << s) != 0 && !self.blocks(s))?;
+        self.held &= !(1 << sig);
+        Some(sig)
+    }
 }

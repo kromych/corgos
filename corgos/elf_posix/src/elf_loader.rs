@@ -518,13 +518,14 @@ pub fn build_initial_stack_pages(
         envs,
         plan,
         random_seed,
-        ExecIdentity { creds: Credentials::root(), path: None },
+        ExecIdentity { creds: Credentials::root(), path: None, stack_pages: num_pages },
     )
 }
 
 pub struct ExecIdentity<'a> {
     pub creds: Credentials,
     pub path: Option<&'a str>,
+    pub stack_pages: usize,
 }
 
 pub fn build_initial_stack_pages_with_creds(
@@ -546,11 +547,19 @@ pub fn build_initial_stack_pages_with_creds(
     cursor -= 16;
     buf[cursor..cursor + 16].copy_from_slice(&random_seed);
     let at_random_va = base_va + cursor as u64;
+    let freebsd = plan.abi == ImageAbi::FreeBsd;
+    // FreeBSD libthr needs the supported page sizes as an aligned size_t array.
+    if freebsd {
+        // Leave the two unused superpage slots zero for libc.
+        cursor -= 24;
+        buf[cursor..cursor + 8].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+    }
+    let page_sizes_va = base_va + cursor as u64;
 
-    // Reserve exact space for `argc`, NULL terminators, 18 auxv pairs (including AT_NULL),
+    // Reserve space for `argc`, NULL terminators, up to 22 auxv pairs (including AT_NULL),
     // and 16-byte alignment slack, then grow the reservation dynamically by 8 bytes per pushed
     // `envp`/`argv` pointer so pointer writes can never overrun `buf`.
-    const BASE_TABLE_RESERVE: usize = (1 + 1 + 1 + 36) * 8 + 32;
+    const BASE_TABLE_RESERVE: usize = (1 + 1 + 1 + 44) * 8 + 32;
     let max_args = args.len().min(4096);
     let max_envs = envs.len().min(512);
     let mut reserve = BASE_TABLE_RESERVE;
@@ -603,7 +612,7 @@ pub fn build_initial_stack_pages_with_creds(
     } else {
         0
     };
-    let mut auxv: [(u64, u64); 17] = [
+    let mut auxv = [
         (AT_PHDR, plan.phdr_va),
         (AT_PHENT, plan.phent),
         (AT_PHNUM, plan.phnum),
@@ -621,18 +630,23 @@ pub fn build_initial_stack_pages_with_creds(
         (AT_RANDOM, at_random_va),
         (AT_HWCAP2, 0),
         (AT_EXECFN, execfn_va),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
     ];
 
-    if plan.abi == ImageAbi::FreeBsd {
+    if freebsd {
         // FreeBSD 14 sys/sys/elf_common.h. The first eleven entries are common.
         // Linux AT_RANDOM would be interpreted as a hardware feature mask.
         auxv[11..].copy_from_slice(&[
-            (15, execfn_va), (16, at_random_va), (17, 16), (18, 1404000),
-            (23, 3), (25, hwcap),
+            (15, execfn_va), (16, at_random_va), (17, 16), (18, crate::freebsd_abi::OSRELDATE as u64),
+            (20, page_sizes_va), (21, 24), (23, 3), (25, hwcap),
+            (35, stack_top_va), (36, (identity.stack_pages * PAGE_SIZE) as u64),
         ]);
     }
 
-    // Total 64-bit slots: argc (1) + argv + null (1) + envp + null (1) + auxv (34) + AT_NULL pair (2).
+    let auxv = if freebsd { &auxv[..] } else { &auxv[..17] };
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + (auxv.len() + 1) * 2;
     let total_bytes = words * 8;
     cursor = cursor.saturating_sub(total_bytes) & !0xF; // 16-byte ABI stack alignment.
@@ -652,7 +666,7 @@ pub fn build_initial_stack_pages_with_creds(
         push_u64(p);
     }
     push_u64(0);
-    for (k, v) in auxv {
+    for &(k, v) in auxv {
         push_u64(k);
         push_u64(v);
     }

@@ -240,7 +240,7 @@ pub fn handle_linux_mprotect(aspace: CapId, addr: u64, len: u64, prot: i32) -> i
     }
 }
 
-pub fn handle_linux_munmap(aspace: CapId, addr: u64, len: u64) -> i64 {
+pub fn handle_linux_munmap(st: &mut PosixState, pid: u32, aspace: CapId, addr: u64, len: u64) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -249,6 +249,10 @@ pub fn handle_linux_munmap(aspace: CapId, addr: u64, len: u64) -> i64 {
     let pages = ((end_va - aligned_va) / PAGE_SIZE as u64).min(MAX_MMAP_PAGES);
     if pages > 0 {
         let _ = unmap_chunked(aspace, aligned_va, pages);
+        if let Some(p) = st.procs.get_mut(&pid) {
+            let end = aligned_va.saturating_add(pages * PAGE_SIZE as u64);
+            p.zero_on_fork.retain(|&va| va < aligned_va || va >= end);
+        }
     }
     0
 }

@@ -140,7 +140,22 @@ pub fn handle_linux_clone(
         uprintln!("[oom] pid={pid} exe={exe_path} clone/fork vm_clone failed (-ENOMEM, jail={jail_id})");
         return -ENOMEM as i64;
     };
-    if sys::personality_bind(child_aspace, st.linux_ep, child_pid as u64).is_err() {
+    // The child has no runnable threads yet. vm_write breaks copy-on-write
+    // privately. Never publish a child if a requested wipe failed.
+    if let Some(parent) = st.procs.get(&pid) {
+        for &va in &parent.zero_on_fork {
+            if sys::vm_write(child_aspace, va, &[0; corgos_abi::vm::PAGE_SIZE]).is_err() {
+                st.jails.dec_proc(jail_id);
+                let _ = sys::cap_delete(child_aspace);
+                return -ENOMEM as i64;
+            }
+        }
+    }
+    let mut badge = child_pid as u64;
+    if super::freebsd::active(st, pid) {
+        badge |= corgos_abi::jail::ERROR_CARRY;
+    }
+    if sys::personality_bind(child_aspace, st.linux_ep, badge).is_err() {
         st.jails.dec_proc(jail_id);
         let _ = sys::cap_delete(child_aspace);
         return -ENOMEM as i64;
@@ -158,6 +173,9 @@ pub fn handle_linux_clone(
     child.egid = creds.egid;
     child.exe_path = exe_path;
     if let Some(parent) = st.procs.get(&pid) {
+        child.abi = parent.abi;
+        child.bsd_signals.mask = parent.bsd_signals.mask;
+        child.zero_on_fork.clone_from(&parent.zero_on_fork);
         child.origin_uid = parent.origin_uid;
         child.controlling_tty = parent.controlling_tty;
         child.images = parent.images;

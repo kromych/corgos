@@ -360,6 +360,8 @@ pub struct PosixProc {
     pub cap_ids: Vec<u32>,
     pub brk_cur: u64,
     pub mmap_next: u64,
+    pub bsd_signals: corgos_elf_posix::freebsd_abi::SignalMask,
+    pub zero_on_fork: alloc::collections::BTreeSet<u64>,
 }
 
 impl PosixProc {
@@ -428,6 +430,8 @@ impl PosixProc {
             cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
             mmap_next: 0,
+            bsd_signals: Default::default(),
+            zero_on_fork: alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -1664,7 +1668,7 @@ impl PosixState {
             let str_bytes: usize = cur_args.iter().map(|s| s.len() + 1).sum::<usize>()
                 + envs.iter().map(|s| s.len() + 1).sum::<usize>()
                 + cur_virt.len() + 1
-                + (cur_args.len() + envs.len() + 48) * 8;
+                + (cur_args.len() + envs.len() + 52) * 8;
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
             let proc_creds = self.proc_creds(pid);
             let (top_pages, init_sp) = build_initial_stack_pages_with_creds(
@@ -1677,6 +1681,7 @@ impl PosixState {
                 corgos_elf_posix::elf_loader::ExecIdentity {
                     creds: proc_creds,
                     path: Some(&cur_virt),
+                    stack_pages,
                 },
             );
             let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
@@ -1802,6 +1807,7 @@ impl PosixState {
                 proc.jail_root = Some(jail_root);
                 proc.brk_cur = meta.brk_initial;
                 proc.mmap_next = layout.mmap;
+                proc.zero_on_fork.clear();
             }
             // The image is now live. A failed lookup, fork or rejected
             // sudo never reaches this point. Do not inspect argv or envp.
@@ -2914,6 +2920,11 @@ impl PosixState {
         if sig == 0 {
             return 0;
         }
+        if let Some(p) = self.procs.get_mut(&target_pid) {
+            if p.abi == ImageAbi::FreeBsd && p.bsd_signals.defer(sig) {
+                return 0;
+            }
+        }
         if sig == SIGSTOP || sig == SIGTSTP {
             if target_pid <= 1 {
                 return -EPERM;
@@ -3889,6 +3900,10 @@ impl PosixState {
         raw: &str,
         follow_final: bool,
     ) -> Result<(String, String), i32> {
+        // Descriptor-based AT_EMPTY_PATH calls are handled before lookup.
+        if raw.is_empty() {
+            return Err(-ENOENT);
+        }
         let (jail_root, base_virt) = match self.procs.get(&pid) {
             Some(p) => {
                 let jr = String::from(p.jail_root.as_deref().unwrap_or(DEFAULT_LINUX_JAIL_ROOT));

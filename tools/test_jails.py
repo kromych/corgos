@@ -100,7 +100,7 @@ class Jail(Guest):
 
     prompt = b"corgos:/# "
 
-    def __init__(self, arch: str, work: Path, archive_path: Path):
+    def __init__(self, arch: str, work: Path, archive_path: Path, *, prepare_disk=None, memory_mib=512):
         work.mkdir(parents=True, exist_ok=True)
         cfg = run.ARCH_CONFIG[arch]
         boot = work / "fixtures"
@@ -110,9 +110,11 @@ class Jail(Guest):
         esp, ovmf, disk = run.assemble_images(
             arch, True, False, output_dir=work, disk_mib=size, bootstrap_dir=boot,
         )
+        if prepare_disk:
+            prepare_disk(work / "target" / f"rootfs-{arch}", disk)
         cmd = [
             f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], "-cpu", cfg["cpu"],
-            "-m", "512M", "-smp", "2", *cfg["semihosting"],
+            "-m", f"{memory_mib}M", "-smp", "2", *cfg["semihosting"],
             "-chardev", "stdio,id=con0", "-device", "virtio-serial-pci,disable-legacy=on",
             "-device", "virtconsole,chardev=con0", "-serial", f"file:{work / 'uart.log'}",
             "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -246,6 +248,7 @@ def limits(g: Jail) -> None:
     before = usage(g, "one")
     # Multiple non-append writes must only charge the new file length, even
     # before enabling a quota. Exercise replacement, truncation and removal.
+    g.check(busy("one", 'sh -c \'test ! -e "" && test ! -x ""\''))
     for path in ("a", "b"):
         g.check(busy("one", f"dd if=/dev/zero of=/tmp/{path} bs=4096 count=3"))
     if usage(g, "one").disk != before.disk + 24576:

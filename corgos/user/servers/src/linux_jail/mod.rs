@@ -143,7 +143,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
         LinuxSyscall::Brk => mem::handle_linux_brk(st, pid, aspace, a0),
         LinuxSyscall::Mmap => mem::handle_linux_mmap(st, pid, aspace, msg.words),
         LinuxSyscall::Mprotect => mem::handle_linux_mprotect(aspace, a0, a1, a2 as i32),
-        LinuxSyscall::Munmap => mem::handle_linux_munmap(aspace, a0, a1),
+        LinuxSyscall::Munmap => mem::handle_linux_munmap(st, pid, aspace, a0, a1),
         LinuxSyscall::Mremap => mem::handle_linux_mremap(st, pid, aspace, msg.words),
         LinuxSyscall::Madvise => mem::handle_linux_madvise(aspace, a0, a1, a2),
         LinuxSyscall::Mincore => mem::handle_linux_mincore(aspace, a0, a1, a2),

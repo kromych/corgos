@@ -1379,7 +1379,7 @@ fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
     crate::wdat::hardware_reset();
 }
 
-pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64) -> u64 {
+pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64, second_result: &mut u64) -> u64 {
     let [a0, a1, a2, a3, a4, a5] = args;
     current_cpu().perf.syscalls.fetch_add(1, Ordering::Relaxed);
     if sched::is_current_killed() {
@@ -1434,6 +1434,10 @@ pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64) -> u64 {
                     let bit = if cfg!(target_arch = "aarch64") { 1 << 29 } else { 1 };
                     let (value, failed) = corgos_abi::jail::carry_result(rep.msg.words[0]);
                     *user_flags = (*user_flags & !bit) | if failed { bit } else { 0 };
+                    // The BSD fork and vfork libc stubs also inspect the second return register.
+                    if !failed && matches!(num, 2 | 66) {
+                        *second_result = 0;
+                    }
                     return value;
                 }
                 return rep.msg.words[0];
@@ -1626,7 +1630,7 @@ pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64) -> u64 {
                     // `a4 >> 16` is optional `child_tls` (or inherited from aspace if 0).
                     let src_as_cap = (a2 & 0xFFFF_FFFF) as CapId;
                     let src_tid = (a2 >> 32) as u32;
-                    let tf = if src_tid != 0 {
+                    let mut tf = if src_tid != 0 {
                         sched::get_thread_reflected_tf(src_tid).ok_or(SysError::NotFound)?
                     } else if src_as_cap != 0 {
                         let src = sched::get_current_cap(
@@ -1638,6 +1642,15 @@ pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64) -> u64 {
                     } else {
                         sched::current_trap_frame()
                     };
+                    // The fork child resumes without passing through the
+                    // personality reply path. Mark its FreeBSD return successful.
+                    let badge = sched::with_aspace(t.object_id, |pa| pa.personality_badge.load(Ordering::Acquire));
+                    if badge & corgos_abi::jail::ERROR_CARRY != 0 {
+                        #[cfg(target_arch = "x86_64")]
+                        { tf.rflags &= !1; tf.rdx = 1; }
+                        #[cfg(target_arch = "aarch64")]
+                        { tf.spsr_el1 &= !(1 << 29); tf.x[1] = 1; }
+                    }
                     if a3 != 0 || a5 != 0 {
                         let tls = if a5 != 0 {
                             a5
