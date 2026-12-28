@@ -48,9 +48,14 @@ def main():
     others = ["-DHAVE_CONFIG_H", '-DMBEDTLS_CONFIG_FILE="dtls.h"', "-Inative",
               f"-I{tls}/include", f"-I{srtp}/include", f"-I{srtp}/crypto/include", f"-I{vp8}"]
     decoder = opus_sources.flags(opus)
+    compiler_env = os.environ.copy()
     if GUEST:
+        # Keep Clang's builtin headers, but never let __has_include select a
+        # host libc header (notably arpa/inet.h in Mbed TLS) for the guest.
+        for name in ("CPATH", "C_INCLUDE_PATH"):
+            compiler_env.pop(name, None)
         cc += ["--target=" + os.environ["CARGO_CFG_TARGET_ARCH"] + "-unknown-none-elf",
-               "-ffreestanding", "-fno-stack-protector", "-Inative/freestanding"]
+               "-ffreestanding", "-nostdlibinc", "-fno-stack-protector", "-Inative/freestanding"]
         decoder += ["-Inative/opus"]
     sources = [source for _, files in libraries for source in sorted(files)]
     sources.extend(p for p in sorted(Path("native").rglob("*.c"))
@@ -60,7 +65,7 @@ def main():
     def compile_source(pair):
         src, obj = pair
         flags = decoder if opus in src.parents or src == Path("native/opus.c") else others
-        subprocess.run([*cc, *flags, "-c", src, "-o", obj], check=True)
+        subprocess.run([*cc, *flags, "-c", src, "-o", obj], check=True, env=compiler_env)
 
     with ThreadPoolExecutor(max_workers=min(8, int(os.environ.get("NUM_JOBS", 4)))) as pool:
         list(pool.map(compile_source, zip(sources, objects)))
