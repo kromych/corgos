@@ -14,6 +14,7 @@ pub mod console_lock;
 pub mod coredump;
 pub mod editor;
 pub mod elf_loader;
+pub mod freebsd_abi;
 pub mod exec_error;
 pub mod exec_log;
 pub mod limit_log;

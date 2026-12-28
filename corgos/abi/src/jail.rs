@@ -9,6 +9,35 @@
 
 #![forbid(unsafe_code)]
 
+/// Personality binding option. The low 32 bits still identify the process.
+pub const ERROR_CARRY: u64 = 1 << 63;
+
+/// FreeBSD returns positive errno with carry set. The common process server
+/// replies in CorgOS/Linux convention even when a socket operation is deferred.
+pub fn carry_result(raw: u64) -> (u64, bool) {
+    let err = raw.wrapping_neg();
+    if !(1..=4095).contains(&err) {
+        return (raw, false);
+    }
+    let value = match err {
+        11 => 35,
+        36 => 63,
+        38 => 78,
+        39 => 66,
+        40 => 62,
+        61 => 87,
+        88..=111 => err - 50, // ENOTSOCK through ECONNREFUSED
+        112 => 64,
+        113 => 65,
+        114 => 37,
+        115 => 36,
+        122 => 69,
+        1..=34 => err,
+        _ => 5,
+    };
+    (value, true)
+}
+
 /// Maximum number of concurrent kernel/POSIX jails (slot 0 = unconfined host).
 pub const MAX_JAILS: usize = 32;
 

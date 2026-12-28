@@ -715,6 +715,10 @@ pub fn handle_linux_io_and_fds(
                         }
                         _ => O_RDWR,
                     };
+                    if st.procs.get(&pid)?.abi == corgos_elf_posix::elf_loader::ImageAbi::FreeBsd {
+                        return Some(((base & 3) | if nb { 4 } else { 0 }
+                            | if base & O_APPEND != 0 { 8 } else { 0 }) as i64);
+                    }
                     Some((base | if nb { O_NONBLOCK } else { 0 }) as i64)
                 }
                 F_SETFL => {
@@ -1074,7 +1078,7 @@ pub fn handle_linux_path_ops(
             let raw = st.read_remote_cstr(aspace, path_va);
             match stat_virt_or_host(st, pid, dirfd, &raw, flags) {
                 Ok(stat) => {
-                    let wire = serialize_linux_stat(arch, &stat);
+                    let wire = super::freebsd::stat_wire(st, pid, arch, &stat);
                     Some(if sys::vm_write(aspace, out_va, &wire).is_ok() {
                         0
                     } else {
@@ -1107,7 +1111,7 @@ pub fn handle_linux_path_ops(
             match kind {
                 Some(k) => match stat_fd_kind(st, &k) {
                     Ok(stat) => {
-                        let wire = serialize_linux_stat(arch, &stat);
+                        let wire = super::freebsd::stat_wire(st, pid, arch, &stat);
                         Some(if sys::vm_write(aspace, a1, &wire).is_ok() {
                             0
                         } else {
@@ -1466,19 +1470,16 @@ pub fn handle_linux_path_ops(
                                     cnt,
                                 )
                             };
-                            // Count how many dirent64 records fit in `max_bytes` so the directory offset advances accurately.
-                            let mut packed = 0usize;
-                            let mut byte_acc = 0usize;
-                            for ent in ents {
-                                let nlen = (ent.d_namlen as usize).min(63);
-                                let reclen = (19 + nlen + 1 + 7) & !7;
-                                if byte_acc + reclen > max_bytes {
-                                    break;
-                                }
-                                byte_acc += reclen;
-                                packed += 1;
+                            let abi = st.procs.get(&pid)?.abi;
+                            let (wire, packed) = directory_records(ents, max_bytes, offset, abi);
+                            if packed == 0 && cnt > 0 {
+                                return Some(-EINVAL as i64);
                             }
-                            let wire = serialize_linux_dirent64(&ents[..packed], max_bytes);
+                            if abi == corgos_elf_posix::elf_loader::ImageAbi::FreeBsd && a3 != 0
+                                && sys::vm_write(aspace, a3, &offset.to_le_bytes()).is_err()
+                            {
+                                return Some(-EFAULT as i64);
+                            }
                             if !wire.is_empty() && sys::vm_write(aspace, a1, &wire).is_err() {
                                 Some(-EFAULT as i64)
                             } else {

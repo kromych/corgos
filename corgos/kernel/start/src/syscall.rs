@@ -1379,15 +1379,8 @@ fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
     crate::wdat::hardware_reset();
 }
 
-pub fn dispatch(
-    num: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-) -> u64 {
+pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64) -> u64 {
+    let [a0, a1, a2, a3, a4, a5] = args;
     current_cpu().perf.syscalls.fetch_add(1, Ordering::Relaxed);
     if sched::is_current_killed() {
         sched::exit_current_thread();
@@ -1435,6 +1428,13 @@ pub fn dispatch(
                 };
                 if tls != 0 {
                     crate::arch::set_user_tls(tls);
+                }
+                if p_badge & corgos_abi::jail::ERROR_CARRY != 0 {
+                    // Only the carry flag belongs to the syscall return convention.
+                    let bit = if cfg!(target_arch = "aarch64") { 1 << 29 } else { 1 };
+                    let (value, failed) = corgos_abi::jail::carry_result(rep.msg.words[0]);
+                    *user_flags = (*user_flags & !bit) | if failed { bit } else { 0 };
+                    return value;
                 }
                 return rep.msg.words[0];
             }

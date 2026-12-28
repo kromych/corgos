@@ -34,7 +34,7 @@ use corgos_abi::vm::{
 use corgos_elf_posix::console_lock::IdleWatch;
 use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
-    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, Layout, LoadedElfPlan,
+    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, ImageAbi, Layout, LoadedElfPlan,
 };
 use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
@@ -324,6 +324,7 @@ pub struct PosixProc {
     pub core_files: Vec<CoreFileMapping>,
     pub envp: Vec<String>,
     pub umask: u32,
+    pub abi: ImageAbi,
     pub jail_id: u32,
     pub jail_root: Option<String>,
     pub exited: bool,
@@ -397,6 +398,7 @@ impl PosixProc {
                 String::from("TMPDIR=/tmp"),
             ],
             umask: 0o022,
+            abi: ImageAbi::Native,
             jail_id: 0,
             jail_root: None,
             exited: false,
@@ -472,7 +474,7 @@ pub struct CachedElf {
     pub phnum: u64,
     pub interp_base: u64,
     pub brk_initial: u64,
-    pub is_foreign_linux: bool,
+    pub abi: ImageAbi,
     pub segs: Vec<CachedSeg>,
 }
 
@@ -552,7 +554,7 @@ impl CachedElf {
             phnum: plan.phnum,
             interp_base: plan.interp_base,
             brk_initial: plan.brk_initial,
-            is_foreign_linux: plan.is_foreign_linux,
+            abi: plan.abi,
             segs,
         }
     }
@@ -567,7 +569,7 @@ impl CachedElf {
             phnum: self.phnum,
             interp_base: self.interp_base,
             brk_initial: self.brk_initial,
-            is_foreign_linux: self.is_foreign_linux,
+            abi: self.abi,
             segments: Vec::new(),
         }
     }
@@ -1587,7 +1589,7 @@ impl PosixState {
         let _ = sys::aspace_set_name(aspace, &cur_virt);
         let (images, core_files) = plan.debug_images(layout);
         let _ = sys::aspace_set_images(aspace, &images);
-        if plan.is_foreign_linux {
+        if plan.abi.confined() {
             if existing_jid == 0 && !self.jails.inc_proc(target_jail_id) {
                 let _ = sys::cap_delete(aspace);
                 return Err(-EAGAIN);
@@ -1600,7 +1602,7 @@ impl PosixState {
                 return Err(-ENOMEM);
             }
         }
-        let stack_pages = if plan.is_foreign_linux {
+        let stack_pages = if plan.abi.confined() {
             let mem_lim = self
                 .jails
                 .get(target_jail_id)
@@ -1703,7 +1705,7 @@ impl PosixState {
                         "[oom] pid={pid} exe={cur_virt} execve memory map failed (-ENOMEM, jail={target_jail_id})"
                     );
                 }
-                if plan.is_foreign_linux && existing_jid == 0 {
+                if plan.abi.confined() && existing_jid == 0 {
                     self.jails.dec_proc(target_jail_id);
                 }
                 let _ = sys::cap_delete(aspace);
@@ -1714,8 +1716,12 @@ impl PosixState {
         // Bind capabilities/personality and spawn the new thread before mutating `proc`,
         // so OOM or thread exhaustion leaves the caller intact and leaks no address spaces.
         let spawn_res: Result<u32, i32> = (|| {
-            if plan.is_foreign_linux {
-                sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
+            if plan.abi.confined() {
+                let mut badge = pid as u64;
+                if plan.abi == ImageAbi::FreeBsd {
+                    badge |= corgos_abi::jail::ERROR_CARRY;
+                }
+                sys::personality_bind(aspace, self.linux_ep, badge).map_err(|_| -ENOMEM)?;
             } else {
                 let _ = sys::fault_bind(aspace, self.linux_ep, pid as u64);
                 let badged_ep =
@@ -1733,8 +1739,9 @@ impl PosixState {
             let target_cpu = pick_user_cpu(pid, self.cpu_count);
             // Native CorgOS ELF binaries enter a Rust `extern "C" fn _start(arg0)` directly,
             // which on x86-64 System V ABI assumes `rsp % 16 == 8` (as after a `call` instruction).
+            // FreeBSD amd64 likewise receives the argument vector in RDI with rsp % 16 == 8.
             // Foreign Linux ELF binaries enter crt0 assembly expecting `rsp == init_sp` (`rsp % 16 == 0`).
-            let spawn_sp = if !plan.is_foreign_linux && cfg!(target_arch = "x86_64") {
+            let spawn_sp = if plan.abi != ImageAbi::Linux && cfg!(target_arch = "x86_64") {
                 init_sp - 8
             } else {
                 init_sp
@@ -1745,7 +1752,7 @@ impl PosixState {
         let tid = match spawn_res {
             Ok(tid) => tid,
             Err(e) => {
-                if plan.is_foreign_linux && existing_jid == 0 {
+                if plan.abi.confined() && existing_jid == 0 {
                     self.jails.dec_proc(target_jail_id);
                 }
                 let _ = sys::cap_delete(aspace);
@@ -1753,7 +1760,7 @@ impl PosixState {
             }
         };
 
-        if plan.is_foreign_linux {
+        if plan.abi.confined() {
             self.close_private_fds(pid);
         }
         self.release_display(pid);
@@ -1774,6 +1781,7 @@ impl PosixState {
             proc.fg_pid = 0;
             proc.exe_path = cur_virt;
             proc.idle_watch = IdleWatch::default();
+            proc.abi = plan.abi;
             proc.images = images;
             proc.core_files = core_files;
             proc.envp = envs.to_vec();
@@ -1783,7 +1791,7 @@ impl PosixState {
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
                 let _ = sys::cap_delete(old_as);
             }
-            if plan.is_foreign_linux {
+            if plan.abi.confined() {
                 if proc.jail_root.is_none() {
                     proc.cwd = String::from("/"); // Virtual jail root on initial entry into jail
                 }
@@ -1812,7 +1820,7 @@ impl PosixState {
         for k in to_close {
             self.close_fd_kind(k);
         }
-        if plan.is_foreign_linux {
+        if plan.abi.confined() {
             self.threads.retain(|_, m| m.pid != pid);
             self.threads.insert(
                 tid,

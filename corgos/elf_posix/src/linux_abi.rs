@@ -705,17 +705,30 @@ pub fn serialize_linux_rlimit(cur: u64, max: u64) -> [u8; 16] {
 
 /// Serialize `PosixDirent` entries into Linux `getdents64` (`struct linux_dirent64`) stream.
 pub fn serialize_linux_dirent64(entries: &[PosixDirent], max_bytes: usize) -> Vec<u8> {
+    directory_records(entries, max_bytes, 0, crate::elf_loader::ImageAbi::Linux).0
+}
+
+/// Return bytes and count together. The two ABIs have different header lengths.
+pub fn directory_records(
+    entries: &[PosixDirent],
+    max_bytes: usize,
+    offset: usize,
+    abi: crate::elf_loader::ImageAbi,
+) -> (Vec<u8>, usize) {
+    let freebsd = abi == crate::elf_loader::ImageAbi::FreeBsd;
+    let header = if freebsd { 24 } else { 19 };
+    let mut count = 0;
     let mut out = Vec::new();
     for (idx, ent) in entries.iter().enumerate() {
         let nlen = (ent.d_namlen as usize).min(63);
-        let reclen = (19 + nlen + 1 + 7) & !7;
+        let reclen = (header + nlen + 1 + 7) & !7;
         if out.len() + reclen > max_bytes {
             break;
         }
         let start = out.len();
         out.resize(start + reclen, 0);
         out[start..start + 8].copy_from_slice(&ent.d_ino.to_le_bytes());
-        out[start + 8..start + 16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
+        out[start + 8..start + 16].copy_from_slice(&(offset.saturating_add(idx + 1) as u64).to_le_bytes());
         out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
         out[start + 18] = match ent.d_type {
             2 => 4,  // DT_DIR
@@ -723,7 +736,11 @@ pub fn serialize_linux_dirent64(entries: &[PosixDirent], max_bytes: usize) -> Ve
             7 => 10, // DT_LNK
             _ => 8,  // DT_REG
         };
-        out[start + 19..start + 19 + nlen].copy_from_slice(&ent.d_name[..nlen]);
+        if freebsd {
+            out[start + 20..start + 22].copy_from_slice(&(nlen as u16).to_le_bytes());
+        }
+        out[start + header..start + header + nlen].copy_from_slice(&ent.d_name[..nlen]);
+        count += 1;
     }
-    out
+    (out, count)
 }

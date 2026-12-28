@@ -1,4 +1,4 @@
-//! Linux ELF64 syscall personality dispatcher for confined guest processes (`x86_64` and `aarch64`).
+//! Linux and FreeBSD ELF64 syscall personality dispatcher for confined guest processes (`x86_64` and `aarch64`).
 //!
 //! Receives reflected Linux syscalls on `posixd`'s `linux_ep` (bound per address space via
 //! `SYS_PERSONALITY_BIND`) and delegates them to `mem`, `proc`, `fs`, and `net`. Guest
@@ -9,6 +9,7 @@
 //! utilities. Unsupported syscalls return `-ENOSYS`. The first 128 distinct
 //! numbers are logged once each for the lifetime of the server.
 
+mod freebsd;
 mod fs;
 mod mem;
 mod net;
@@ -24,7 +25,7 @@ use libcorgo::{sys, uprintln};
 const MAX_SYSCALL_WARNINGS: usize = 128;
 
 /// Primary Linux ELF64 syscall reflection dispatcher invoked by `posixd`.
-pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
+pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: CapId) {
     let pid = (msg.badge & 0xFFFF_FFFF) as u32;
     let caller_tid = (msg.badge >> 32) as u32;
     let aspace = st.procs.get(&pid).and_then(|p| p.aspace_cap).unwrap_or(0);
@@ -47,7 +48,20 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
     } else {
         LinuxArch::Aarch64
     };
-    let sc = decode_linux_syscall(arch, msg.tag);
+    let bsd = st.procs.get(&pid).is_some_and(|p| {
+        p.abi == corgos_elf_posix::elf_loader::ImageAbi::FreeBsd
+    });
+    let sc = if bsd {
+        match freebsd::translate(st, pid, aspace, caller_tid, arch, &mut msg) {
+            Ok(sc) => sc,
+            Err(result) => {
+                reply_i64(reply_cap, result);
+                return;
+            }
+        }
+    } else {
+        decode_linux_syscall(arch, msg.tag)
+    };
     let [a0, a1, a2, a3, _, _] = msg.words;
 
     // 1. Syscalls that may defer reply or terminate the calling thread (`read`, `execve`, `wait4`, `futex`, `exit`).
@@ -132,8 +146,10 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
             proc::handle_linux_clone(st, arch, pid, caller_tid, aspace, msg.words)
         }
         LinuxSyscall::Unknown(nr) => {
-            if st.warned_syscalls.len() < MAX_SYSCALL_WARNINGS && st.warned_syscalls.insert(nr) {
-                uprintln!("[linux-jail] unimplemented syscall nr={nr} (pid={pid}) -> -ENOSYS");
+            let key = if bsd { nr | (1 << 63) } else { nr };
+            if st.warned_syscalls.len() < MAX_SYSCALL_WARNINGS && st.warned_syscalls.insert(key) {
+                let abi = if bsd { "freebsd" } else { "linux" };
+                uprintln!("[{abi}-jail] unimplemented syscall nr={nr} (pid={pid}) -> -ENOSYS");
                 if st.warned_syscalls.len() == MAX_SYSCALL_WARNINGS {
                     uprintln!("[linux-jail] further unimplemented syscall warnings suppressed");
                 }
@@ -147,6 +163,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId
             .unwrap_or(-ENOSYS as i64),
     };
 
+    let ret = if bsd && sc == LinuxSyscall::GetCwd && ret >= 0 { 0 } else { ret };
     finish_reply(st, pid, reply_cap, ret);
 }
 

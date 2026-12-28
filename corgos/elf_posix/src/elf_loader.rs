@@ -16,6 +16,21 @@ pub const ET_DYN: u16 = 3;
 
 pub const ELFOSABI_SYSV: u8 = 0;
 pub const ELFOSABI_LINUX: u8 = 3;
+pub const ELFOSABI_FREEBSD: u8 = 9;
+
+/// The executable's ABI determines both the initial stack and how traps are handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageAbi {
+    Native,
+    Linux,
+    FreeBsd,
+}
+
+impl ImageAbi {
+    pub fn confined(self) -> bool {
+        self != Self::Native
+    }
+}
 
 /// Template addresses only. No process runs at these addresses.
 pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
@@ -126,7 +141,7 @@ pub struct LoadedElfPlan {
     pub phnum: u64,
     pub interp_base: u64,
     pub brk_initial: u64,
-    pub is_foreign_linux: bool,
+    pub abi: ImageAbi,
     pub segments: Vec<MappedSegment>,
 }
 
@@ -164,7 +179,7 @@ pub fn extract_interp_path(
 /// Detect whether an ELF64 image expects the Foreign Linux syscall personality
 /// (e.g. Debian/Fedora `.deb`/`.rpm` ELF64 binaries, `PT_INTERP`, `ET_DYN` PIE, or `EI_OSABI == Linux`).
 pub fn is_foreign_linux_elf(elf_bytes: &[u8], expected_machine: u16) -> bool {
-    if elf_bytes.len() < 64 {
+    if elf_bytes.len() < 64 || elf_bytes[7] == ELFOSABI_FREEBSD {
         return false;
     }
     if elf_bytes[7] == ELFOSABI_LINUX {
@@ -393,7 +408,7 @@ pub fn relocated_run<'a>(
 /// Init and supervised services accept only self-contained native PIEs.
 pub fn native_image(bytes: &[u8], machine: u16, layout: Layout) -> Result<LoadedElfPlan, ElfError> {
     let mut plan = plan_elf64_load(bytes, None, machine)?;
-    if plan.is_foreign_linux {
+    if plan.abi.confined() {
         return Err(ElfError::BadProgramHeader);
     }
     let slide = layout.aligned(plan.alignment).image - PIE_LOAD_BIAS;
@@ -441,6 +456,9 @@ pub fn plan_elf64_load(
 
     if let Some(ibytes) = interp_bytes {
         let interp = Elf64::parse(ibytes, expected_machine)?;
+        if (ibytes[7] == ELFOSABI_FREEBSD) != (elf_bytes[7] == ELFOSABI_FREEBSD) {
+            return Err(ElfError::BadProgramHeader);
+        }
         let ibias = INTERP_LOAD_BIAS;
         let (isegs, _, _) =
             collect_load_segments(&interp, ibias, &mut occupied, &mut total_allocated)?;
@@ -468,7 +486,13 @@ pub fn plan_elf64_load(
         phnum: elf.header().e_phnum as u64,
         interp_base,
         brk_initial: align_up(max_end.max(0x0000_0000_0080_0000), PAGE_SIZE as u64),
-        is_foreign_linux: is_foreign_linux_elf(elf_bytes, expected_machine),
+        abi: if elf_bytes[7] == ELFOSABI_FREEBSD {
+            ImageAbi::FreeBsd
+        } else if is_foreign_linux_elf(elf_bytes, expected_machine) {
+            ImageAbi::Linux
+        } else {
+            ImageAbi::Native
+        },
         segments,
     })
 }
@@ -561,7 +585,7 @@ pub fn build_initial_stack_pages_with_creds(
     } else {
         0
     };
-    let auxv: [(u64, u64); 17] = [
+    let mut auxv: [(u64, u64); 17] = [
         (AT_PHDR, plan.phdr_va),
         (AT_PHENT, plan.phent),
         (AT_PHNUM, plan.phnum),
@@ -580,6 +604,15 @@ pub fn build_initial_stack_pages_with_creds(
         (AT_HWCAP2, 0),
         (AT_EXECFN, execfn_va),
     ];
+
+    if plan.abi == ImageAbi::FreeBsd {
+        // FreeBSD 14 sys/sys/elf_common.h. The first eleven entries are common.
+        // Linux AT_RANDOM would be interpreted as a hardware feature mask.
+        auxv[11..].copy_from_slice(&[
+            (15, execfn_va), (16, at_random_va), (17, 16), (18, 1404000),
+            (23, 3), (25, hwcap),
+        ]);
+    }
 
     // Total 64-bit slots: argc (1) + argv + null (1) + envp + null (1) + auxv (34) + AT_NULL pair (2).
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + (auxv.len() + 1) * 2;

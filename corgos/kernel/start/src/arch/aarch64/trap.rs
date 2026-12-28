@@ -35,7 +35,7 @@ extern "C" fn arm64_rust_sync_handler(tf: &mut TrapFrame, from_user: u64) {
         unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) }
         sched::save_current_trap_frame(tf);
         // ARM64 CorgOS & Linux syscall ABI: x8 = syscall number, x0..x5 = args, x0 = return.
-        let ret = syscall::dispatch(tf.x[8], tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]);
+        let ret = syscall::dispatch(tf.x[8], [tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]], &mut tf.spsr_el1);
         tf.x[0] = ret;
         sched::maybe_preempt();
         // SAFETY: Re-mask DAIF.I before `vectors.S` restores `TrapFrame` and executes `eret`.

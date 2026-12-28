@@ -470,6 +470,7 @@ fn cmd_exec(args: &[String]) -> i32 {
         posix::exit(127);
     }
     match posix::waitpid(pid, 0) {
+        Ok((_, status)) if status & 0x7f != 0 => 128 + (status & 0x7f),
         Ok((_, status)) => (status >> 8) & 0xFF,
         Err(_) => 1,
     }

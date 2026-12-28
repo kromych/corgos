@@ -90,7 +90,7 @@ fn test_pie_and_dynamic_pt_interp_loading_and_auxv_stack() {
     assert!(is_foreign_linux_elf(&main_elf, EM_X86_64));
 
     let plan = plan_elf64_load(&main_elf, Some(&ld_elf), EM_X86_64).unwrap();
-    assert!(plan.is_foreign_linux);
+    assert!(plan.abi.confined());
     assert_eq!(plan.program_entry_va, PIE_LOAD_BIAS + 0x1000);
     assert_eq!(plan.entry_va, INTERP_LOAD_BIAS + 0x2000);
     assert_eq!(plan.interp_base, INTERP_LOAD_BIAS);
@@ -209,4 +209,112 @@ fn test_linux_syscall_decoding_and_abi_serializers() {
     let raw = serialize_linux_dirent64(&[d], 256);
     assert_eq!(raw.len() % 8, 0);
     assert_eq!(&raw[19..22], b"git");
+}
+
+#[test]
+fn freebsd_elf_uses_its_interpreter_and_auxiliary_vector() {
+    for machine in [EM_X86_64, EM_AARCH64] {
+        let main = build_synthetic_elf64(
+            ET_DYN,
+            machine,
+            ELFOSABI_FREEBSD,
+            0x1000,
+            Some(b"/libexec/ld-elf.so.1\0"),
+            &[0x90],
+            PF_R | PF_X,
+        );
+        let mut loader = build_synthetic_elf64(
+            ET_DYN,
+            machine,
+            ELFOSABI_FREEBSD,
+            0x2000,
+            None,
+            &[0x90],
+            PF_R | PF_X,
+        );
+        assert!(!is_foreign_linux_elf(&main, machine));
+        let plan = plan_elf64_load(&main, Some(&loader), machine).unwrap();
+        assert_eq!(plan.abi, ImageAbi::FreeBsd);
+        assert!(plan.abi.confined());
+        let (stack, sp) =
+            build_initial_stack_page(USER_STACK_TOP, &["/bin/cat".into()], &[], &plan, [0x5a; 16]);
+        let base = USER_STACK_TOP - stack.len() as u64;
+        let word = |off: usize| u64::from_le_bytes(stack[off..off + 8].try_into().unwrap());
+        let ptr = (sp - base) as usize;
+        let entries: std::collections::BTreeMap<_, _> = (0..17)
+            .map(|i| (word(ptr + 32 + 16 * i), word(ptr + 40 + 16 * i)))
+            .collect();
+        assert_eq!(entries[&15], word(ptr + 8));
+        let seed = (entries[&16] - base) as usize;
+        assert_eq!(entries[&17], 16);
+        assert_eq!(&stack[seed..seed + 16], &[0x5a; 16]);
+        assert_eq!(entries[&23], 3);
+        assert!(entries[&25] <= 3);
+        loader[7] = ELFOSABI_LINUX;
+        assert!(plan_elf64_load(&main, Some(&loader), machine).is_err());
+    }
+}
+
+#[test]
+fn freebsd_errno_and_metadata_use_native_field_sizes() {
+    use corgos_abi::jail::carry_result;
+    use corgos_elf_posix::freebsd_abi;
+    assert_eq!(carry_result(0), (0, false));
+    assert_eq!(carry_result(0x1234_5678_90ab), (0x1234_5678_90ab, false));
+    assert_eq!(carry_result((-11i64) as u64), (35, true));
+    assert_eq!(carry_result((-38i64) as u64), (78, true));
+    assert_eq!(carry_result((-111i64) as u64), (61, true));
+    let file = PosixStat {
+        st_ino: 99,
+        st_nlink: 2,
+        st_mode: S_IFREG | 0o640,
+        st_size: 1 << 39,
+        st_mtime: 123,
+        ..Default::default()
+    };
+    let out = freebsd_abi::stat(&file);
+    assert_eq!(out.len(), 224);
+    assert_eq!(&out[8..16], &99u64.to_le_bytes());
+    assert_eq!(&out[16..24], &2u64.to_le_bytes());
+    assert_eq!(&out[24..26], &(file.st_mode as u16).to_le_bytes());
+    assert_eq!(&out[64..72], &123i64.to_le_bytes());
+    assert_eq!(&out[112..120], &(1i64 << 39).to_le_bytes());
+}
+
+#[test]
+fn freebsd_numbers_never_fall_through_to_linux() {
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut a = [0; 6];
+        assert_eq!(decode(arch, 1, &mut a), Ok(LinuxSyscall::ExitGroup));
+        assert_eq!(decode(arch, 3, &mut a), Ok(LinuxSyscall::Read));
+        assert_eq!(decode(arch, 9999, &mut a), Ok(LinuxSyscall::Unknown(9999)));
+        a[2] = 0x100601;
+        assert_eq!(decode(arch, 499, &mut a), Ok(LinuxSyscall::OpenAt));
+        assert_eq!(a[2], 0o2001101);
+        a[2] = 0x100;
+        assert!(decode(arch, 499, &mut a).is_err());
+    }
+}
+
+#[test]
+fn directory_records_resume_at_the_first_unread_entry() {
+    let mut entry = PosixDirent {
+        d_ino: 7,
+        d_namlen: 4,
+        d_type: 2,
+        ..Default::default()
+    };
+    entry.d_name[..4].copy_from_slice(b"docs");
+    for (abi, size, name) in [(ImageAbi::Linux, 24, 19), (ImageAbi::FreeBsd, 32, 24)] {
+        let (out, n) = directory_records(&[entry, entry], size, 42, abi);
+        assert_eq!(n, 1);
+        assert_eq!(out.len(), size);
+        assert_eq!(&out[8..16], &43u64.to_le_bytes());
+        assert_eq!(&out[name..name + 5], b"docs\0");
+        if abi == ImageAbi::FreeBsd {
+            assert_eq!(&out[20..22], &4u16.to_le_bytes());
+        }
+        assert_eq!(directory_records(&[entry], size - 1, 43, abi).1, 0);
+    }
 }

@@ -70,7 +70,7 @@ fn native_and_cached_launches_rebase_each_word_once() {
     for machine in [EM_X86_64, EM_AARCH64] {
         let bytes = pie(machine, &[(END - 8, ENTRY), (DATA_RVA, DATA_RVA + 8)]);
         let plan = plan_elf64_load(&bytes, None, machine).unwrap();
-        assert!(!plan.is_foreign_linux);
+        assert!(!plan.abi.confined());
         assert_eq!(plan.alignment, PAGE);
         let data = &plan.segments[1];
         assert_eq!(data.file_offset, PAGE);
@@ -149,7 +149,7 @@ fn native_loader_resolves_read_only_data_and_requires_native_marker() {
     assert!(
         plan_elf64_load(&bytes, None, EM_X86_64)
             .unwrap()
-            .is_foreign_linux
+            .abi.confined()
     );
     assert_eq!(
         native_image(&bytes, EM_X86_64, layout).unwrap_err(),
