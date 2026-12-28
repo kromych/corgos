@@ -303,3 +303,50 @@ fn preview_expires_without_saving_or_catching_up() {
         assert!(c.captures.len() <= 120);
     });
 }
+
+#[test]
+fn matrix_video_keeps_transport_and_capture_status_visible() {
+    let mut screen = screen::Screen::default();
+    let picture = Picture {
+        width: 4,
+        height: 4,
+        pixels: vec![0xd70000; 16],
+    };
+    let mut output = Vec::new();
+    for size in [(80, 24), (56, 20)] {
+        screen
+            .draw(
+                &picture,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                screen::View::Matrix,
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let text = std::str::from_utf8(&output).unwrap();
+        for label in [
+            "Camera off",
+            "Mic muted",
+            "Media server can access this call",
+            "[Q] Hang up",
+        ] {
+            assert!(text.contains(label));
+        }
+        assert!(!text.contains("CAM ON") && !text.contains("UNENCRYPTED"));
+        output.clear();
+    }
+    assert!(screen
+        .draw(
+            &picture,
+            "Snout  Matrix  VP8",
+            (40, 12),
+            &Default::default(),
+            screen::View::Matrix,
+            |_| true
+        )
+        .is_err());
+}

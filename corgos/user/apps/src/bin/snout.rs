@@ -16,6 +16,12 @@ mod preview;
 mod private;
 #[path = "snout/report.rs"]
 mod report;
+#[path = "snout/speaker.rs"]
+mod speaker;
+#[path = "snout/rtc.rs"]
+mod rtc;
+#[path = "snout/session.rs"]
+mod session;
 #[path = "snout/screen.rs"]
 mod screen;
 
@@ -125,7 +131,8 @@ fn usage() {
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID");
     pprintln!("       snout --matrix-calls --file SYNC_FILE ROOM_ID");
-    pprintln!("Matrix discovery only. No camera access, media or call membership.");
+    pprintln!("       snout --matrix-join|--matrix-start|--matrix-wait HOST[:PORT] --token FILE ROOM_ID");
+    pprintln!("Matrix video requires the local console. Camera off, mic muted.");
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
     pprintln!("For two-way video use --answer and --call. Q hangs up.");
     pprintln!("Always verify the other device's SHA-256 fingerprint first.");
@@ -157,8 +164,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt] if opt == "--preview" => capture(camera, None, true),
         [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
         [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
-        [opt, host, token, file, room] if camera == (0, 0) && opt == "--matrix-calls" && token == "--token" => {
-            posix::execve("/bin/matrix", &["matrix", host, "--token", file, "calls", room]);
+        [opt] if camera == (0, 0) && opt == "--matrix-receive" => session::receive(),
+        [opt, host, token, file, room] if camera == (0, 0) && token == "--token"
+            && matches!(opt.as_str(), "--matrix-join" | "--matrix-start" | "--matrix-wait" | "--matrix-calls") =>
+        {
+            let action = opt.trim_start_matches("--matrix-");
+            posix::execve("/bin/matrix", &["matrix", host, "--token", file, action, room]);
             Err("cannot start the Matrix client")
         }
         [opt, flag, file, room] if camera == (0, 0) && opt == "--matrix-calls" && flag == "--file" => {

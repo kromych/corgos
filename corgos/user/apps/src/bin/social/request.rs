@@ -50,7 +50,7 @@ pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {
 
 // Check the same absolute deadline underneath TLS, including handshake
 // and partial HTTP headers. A peer cannot buy more time by dripping bytes.
-struct Deadline<T>(T, u64);
+pub(crate) struct Deadline<T>(pub T, pub u64);
 
 impl<T> Deadline<T> {
     fn expired(&self) -> bool {

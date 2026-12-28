@@ -1,0 +1,30 @@
+{
+  "next_batch": "element-1",
+  "rooms": {
+    "join": {
+      "!lab:example.org": {
+        "timeline": {"events":[]},
+        "state_after": {
+          "events": [
+            {"type":"m.room.create","state_key":"","content":{"room_version":"11"}},
+            {"type":"m.room.member","state_key":"@ada:example.org","content":{"membership":"join"}},
+            {"type":"m.room.member","state_key":"@bob:example.org","content":{"membership":"join"}},
+            {
+              "type":"org.matrix.msc3401.call.member","event_id":"$call","sender":"@ada:example.org",
+              "state_key":"_@ada:example.org_CAM_m.call","origin_server_ts":1000,
+              "content":{
+                "application":"m.call","call_id":"","device_id":"CAM","expires":14400000,
+                "foci_preferred":[{
+                  "livekit_alias":"!lab:example.org","livekit_service_url":"https://auth.example.org",
+                  "type":"livekit","url":"wss://sfu.example.org"
+                }],
+                "focus_active":{"focus_selection":"multi_sfu","type":"livekit"},
+                "m.call.intent":"video","membershipID":"@ada:example.org:CAM","scope":"m.room"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

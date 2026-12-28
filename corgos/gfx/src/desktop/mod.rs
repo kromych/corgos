@@ -412,6 +412,7 @@ pub enum DesktopAction {
     OpenPicture(String),
     SaveSnout,
     SnoutLan { answer: bool, peer: String },
+    SnoutMatrix { server: String, room: String },
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),

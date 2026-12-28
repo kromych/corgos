@@ -981,7 +981,7 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
 
 /// Switch to the foreground console for network setup and local camera consent.
 /// A foreground fork releases our display grant. Never delegate it to the child.
-fn run_snout_call(answer: bool, peer: &str, pending: &mut Option<i32>) -> &'static str {
+fn run_snout_call(action: &DesktopAction, home: &str, pending: &mut Option<i32>) -> &'static str {
     if posix::console_idle_timeout().is_none() {
         return "Call requires the active local console";
     }
@@ -990,8 +990,17 @@ fn run_snout_call(answer: bool, peer: &str, pending: &mut Option<i32>) -> &'stat
         return "Cannot start Snout";
     }
     if pid == 0 {
-        let mode = if answer { "--lan-answer" } else { "--lan-call" };
-        let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
+        match action {
+            DesktopAction::SnoutLan { answer, peer } => {
+                let mode = if *answer { "--lan-answer" } else { "--lan-call" };
+                let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
+            }
+            DesktopAction::SnoutMatrix { server, room } => {
+                let token = join_path(home, "matrix.token");
+                let _ = posix::execve("/bin/snout", &["snout", "--matrix-join", server, "--token", &token, room]);
+            }
+            _ => {}
+        }
         posix::exit(127);
     }
     let result = snout::wait_call(pid, pending);
@@ -1495,7 +1504,7 @@ fn execute_action(
             shell.terminal.set_output(&cmd, &out);
             shell.mark_window_dirty(WindowKind::Terminal);
         }
-        DesktopAction::SnoutLan { answer, peer } => {
+        DesktopAction::SnoutLan { .. } | DesktopAction::SnoutMatrix { .. } => {
             if pending_call.is_some() {
                 shell.snout.stop("Waiting for previous call to exit");
                 shell.mark_window_dirty(WindowKind::Snout);
@@ -1504,7 +1513,7 @@ fn execute_action(
             if let Some(s) = surf.take() {
                 wl.destroy_surface(s);
             }
-            shell.snout.stop(run_snout_call(answer, &peer, pending_call));
+            shell.snout.stop(run_snout_call(&act, &shell.explorer.home, pending_call));
             posix::require_console_display("desktop");
             let Some(info) = WlClient::get_display_info() else { return true };
             let Ok(new_s) = wl.create_surface(info.logical_w, info.logical_h) else { return true };

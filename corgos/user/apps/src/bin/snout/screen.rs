@@ -58,6 +58,7 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
 pub(crate) enum View {
     Preview,
     Receive,
+    Matrix,
     Duplex { fps: u32, encrypted: bool },
 }
 
@@ -103,29 +104,51 @@ impl Screen {
         view: View,
         mut write_frame: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), &'static str> {
+        if matches!(view, View::Matrix) && cols < 56 {
+            return Err("Matrix video needs 56 columns");
+        }
         if cols <= CONTROLS.len() || rows < 6 {
             return Err("console too small for preview");
         }
         let size = (cols, rows, pic.width, pic.height);
         if size != self.size {
             self.size = size;
-            self.raster = fit(pic, cols, rows, matches!(view, View::Duplex { .. }), info);
+            self.raster = fit(
+                pic,
+                cols,
+                rows,
+                matches!(view, View::Duplex { .. } | View::Matrix),
+                info,
+            );
             self.rate = None;
             let (w, h) = self.raster;
             self.cells.fill([0; 2]);
             self.cells.resize(w * h.div_ceil(2), [0; 2]);
             let _ = self.write_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
             if let View::Duplex { encrypted, .. } = view {
-                let status = if encrypted { "\x1b[1;36mTLS 1.3" } else { "\x1b[1;31mUNENCRYPTED" };
+                let status = if encrypted {
+                    "\x1b[1;36mTLS 1.3"
+                } else {
+                    "\x1b[1;31mUNENCRYPTED"
+                };
                 let _ = write!(self, "{status}\x1b[0m  {title}");
             } else {
-                let _ = write!(self, "\x1b[1;36m{title}   {}x{}\x1b[0m", pic.width, pic.height);
+                let _ = write!(
+                    self,
+                    "\x1b[1;36m{title}   {}x{}\x1b[0m",
+                    pic.width, pic.height
+                );
+            }
+            if matches!(view, View::Matrix) {
+                let _ = write!(self, "   Camera off   Mic muted");
             }
             if cols >= 48 && matches!(view, View::Preview) {
                 let _ = write!(self, "   60 s preview");
             }
             if !matches!(view, View::Duplex { .. }) {
-                let controls = if matches!(view, View::Receive) {
+                let controls = if matches!(view, View::Matrix) {
+                    "Media server can access this call   [Q] Hang up"
+                } else if matches!(view, View::Receive) {
                     "Receiving    [Q] Hang up"
                 } else {
                     CONTROLS

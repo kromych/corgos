@@ -166,3 +166,36 @@ fn lan_form_stops_preview_and_requires_an_explicit_operation_and_peer() {
     assert!(shell.snout.lan_peer.is_none());
     assert_eq!(shell.focused_window(), Some(WindowKind::Snout));
 }
+
+#[test]
+fn matrix_handoff_releases_camera_and_only_passes_server_and_room() {
+    let (mut shell, r) = launch();
+    let key = |c: u8| InputEvent::key(c as u16, c, 0, true);
+    let (go, back, _) = buttons(r);
+    shell.handle_input(key(b'p'), 0);
+    present(&mut shell, 0, 20);
+    assert!(click(&mut shell, matrix::button(r)).is_empty());
+    assert!(shell.snout.matrix.is_some() && shell.snout.jpeg().is_none() && !shell.snout.active());
+    let form = render(&shell);
+    assert!(click(&mut shell, go).is_empty());
+    for &c in b"matrix.example.org:8448\t" {
+        assert!(shell.handle_input(key(c), 100).is_empty());
+    }
+    assert_ne!(render(&shell), form);
+    assert!(shell.handle_input(key(b'\n'), 101).is_empty());
+    for &c in b"!room:example.org" {
+        assert!(shell.handle_input(key(c), 110).is_empty());
+    }
+    assert_eq!(
+        shell.handle_input(key(b'\n'), 120),
+        [DesktopAction::SnoutMatrix {
+            server: "matrix.example.org:8448".into(),
+            room: "!room:example.org".into()
+        }]
+    );
+    assert!(shell.snout.matrix.is_none() && !shell.snout.active());
+    shell.handle_input(key(b'm'), 130);
+    assert!(shell.snout.matrix.is_some());
+    assert!(click(&mut shell, back).is_empty());
+    assert!(shell.snout.matrix.is_none() && !shell.snout.active());
+}
