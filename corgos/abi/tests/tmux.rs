@@ -6,7 +6,7 @@ use corgos_abi::posix::{same_tmux_owner, valid_tmux_name};
 mod session;
 #[path = "../../user/apps/src/bin/tmuxd/tiles.rs"]
 mod tiles;
-use session::{Action, History, Keys, HISTORY, WINDOWS};
+use session::{Action, Grid, History, Keys, HISTORY, WINDOWS};
 
 #[test]
 fn sessions_require_the_same_real_and_effective_user_and_jail() {
@@ -51,10 +51,11 @@ fn fragmented_prefixes_and_pasted_input_keep_their_order() {
     let mut data = &b"hello\x02"[..];
     assert_eq!(state.next(&mut data), Some(Action::Send(b"hello")));
     assert_eq!(state.next(&mut data), None);
-    let mut rest = &b"c\x02g\x02n\x02p\x027\x02\x02\x02&\x02d"[..];
+    let mut rest = &b"c\x02g\x02G\x02n\x02p\x027\x02\x02\x02&\x02d"[..];
     for expected in [
         Action::Create,
-        Action::Grid,
+        Action::Toggle(Grid::Four),
+        Action::Toggle(Grid::Six),
         Action::Cycle(true),
         Action::Cycle(false),
         Action::Select(WINDOWS - 1),
@@ -65,4 +66,14 @@ fn fragmented_prefixes_and_pasted_input_keep_their_order() {
         assert_eq!(state.next(&mut rest), Some(expected));
     }
     assert_eq!(state.next(&mut rest), None);
+}
+
+#[test]
+fn grid_keys_switch_directly_and_toggle_back_to_one_window() {
+    for grid in [Grid::Four, Grid::Six] {
+        assert_eq!(Grid::Off.toggle(grid), grid);
+        assert_eq!(grid.toggle(grid), Grid::Off);
+    }
+    assert_eq!(Grid::Four.toggle(Grid::Six), Grid::Six);
+    assert_eq!(Grid::Six.toggle(Grid::Four), Grid::Four);
 }

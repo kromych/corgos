@@ -21,12 +21,25 @@ impl History {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grid {
+    Off,
+    Four,
+    Six,
+}
+
+impl Grid {
+    pub fn toggle(self, next: Grid) -> Grid {
+        if self == next { Grid::Off } else { next }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action<'a> {
     Send(&'a [u8]),
     Detach,
     Create,
-    Grid,
+    Toggle(Grid),
     Close,
     Select(usize),
     Cycle(bool),
@@ -47,7 +60,8 @@ impl Keys {
                 return Some(match key[0] {
                     b'd' => Detach,
                     b'c' => Create,
-                    b'g' => Grid,
+                    b'g' => Toggle(Grid::Four),
+                    b'G' => Toggle(Grid::Six),
                     b'&' => Close,
                     b'n' => Cycle(true),
                     b'p' => Cycle(false),

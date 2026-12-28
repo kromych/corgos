@@ -1,6 +1,6 @@
-//! Composite virtual terminals into a 2×2 grid. Only cell data reaches
+//! Composite virtual terminals into a 2×2 or 3×2 grid. Only cell data reaches
 //! the client. A window's cursor motion, erase or color state stays local.
-use super::session::WINDOWS;
+use super::session::{Grid, WINDOWS};
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use corgos_abi::{
@@ -14,16 +14,16 @@ mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
-    panes: [Option<usize>; 4],
+    panes: [Option<usize>; 6],
     current: usize,
     notice: Option<&'static str>,
 }
 
 impl View {
-    fn new(current: usize, live: [bool; WINDOWS], notice: Option<&'static str>) -> Self {
+    fn new(current: usize, live: [bool; WINDOWS], notice: Option<&'static str>, count: usize) -> Self {
         // Compact the live windows into pages, each in number order.
-        let page = live[..current].iter().filter(|&&v| v).count() / 4;
-        let mut windows = (0..WINDOWS).filter(|&i| live[i]).skip(page * 4);
+        let page = live[..current].iter().filter(|&&v| v).count() / count;
+        let mut windows = (0..WINDOWS).filter(|&i| live[i]).skip(page * count).take(count);
         Self {
             panes: core::array::from_fn(|_| windows.next()),
             current,
@@ -35,6 +35,7 @@ impl View {
 pub struct Tiles<'a> {
     vt: &'a mut FbVtSet,
     size: Option<(u16, u16)>,
+    columns: usize,
     previous: Vec<FbCell>,
     view: Option<View>,
     cursor: Option<(usize, usize)>,
@@ -48,6 +49,7 @@ impl<'a> Tiles<'a> {
         Self {
             vt,
             size: None,
+            columns: 0,
             previous: Vec::new(),
             view: None,
             cursor: None,
@@ -62,24 +64,30 @@ impl<'a> Tiles<'a> {
     }
 
     /// Return true when a new grid needs the windows' buffered history.
-    pub fn configure(&mut self, enabled: bool, cols: u16, rows: u16) -> bool {
+    pub fn configure(&mut self, grid: Grid, cols: u16, rows: u16) -> bool {
+        let columns = match grid {
+            Grid::Off => 0,
+            Grid::Four => 2,
+            Grid::Six => 3,
+        };
         // Reserve a gutter and leave the last column untouched to avoid
         // wrapping or scrolling even on terminals with immediate wrap.
-        let size = (enabled && cols >= 66 && rows >= 16).then(|| {
+        let size = (columns > 0 && cols >= 33 * columns && rows >= 16).then(|| {
             (
-                (cols.min(MAX_FB_COLS as u16) - 2) / 2,
+                cols.min(MAX_FB_COLS as u16) / columns - 1,
                 rows.min(MAX_FB_ROWS as u16) / 2 - 1,
             )
         });
-        if size == self.size {
+        if size == self.size && self.columns == usize::from(columns) {
             return false;
         }
+        self.columns = usize::from(columns);
         self.size = size;
         self.invalidate();
         let Some((w, h)) = size else { return false };
         self.vt.reset(w.into(), h.into());
         self.previous
-            .resize(4 * self.vt.cols() * self.vt.rows(), FbCell::BLANK);
+            .resize(2 * self.columns * self.vt.cols() * self.vt.rows(), FbCell::BLANK);
         true
     }
 
@@ -116,21 +124,24 @@ impl<'a> Tiles<'a> {
         self.dirty = false;
         let Some((w, h)) = self.size else { return "" };
         let (w, h) = (w as usize, h as usize);
-        let view = View::new(current, live, self.notice);
+        let count = self.columns * 2;
+        let view = View::new(current, live, self.notice, count);
         let out = &mut self.frame;
         out.clear();
         if self.view.is_none() {
             self.previous.fill(FbCell::BLANK);
             out.push_str("\x1b[0m\x1b[H\x1b[2J\x1b[38;5;24m");
             for row in 1..=2 * (h + 1) {
-                let _ = write!(out, "\x1b[{row};{}H│", w + 1);
+                for column in 1..self.columns {
+                    let _ = write!(out, "\x1b[{row};{}H│", column * (w + 1));
+                }
             }
             out.push_str("\x1b[0m");
         }
         let mut cursor = None;
-        for (slot, window) in view.panes.iter().copied().enumerate() {
-            let x = slot % 2 * (w + 1) + 1;
-            let y = slot / 2 * (h + 1) + 1;
+        for (slot, window) in view.panes[..count].iter().copied().enumerate() {
+            let x = slot % self.columns * (w + 1) + 1;
+            let y = slot / self.columns * (h + 1) + 1;
             if self.view != Some(view) {
                 let active = window == Some(current);
                 let label = match window {

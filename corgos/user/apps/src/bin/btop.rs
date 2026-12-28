@@ -31,6 +31,8 @@ struct CliOpts {
     theme: ThemeId,
     size_override: Option<(usize, usize)>,
     ascii_only: bool,
+    hide_net_addresses: bool,
+    interface: Option<String>,
     max_frames: Option<u32>,
     no_clear: bool,
     show_help: bool,
@@ -50,6 +52,8 @@ fn parse_cli(args: &[String]) -> CliOpts {
         theme: ThemeId::Default,
         size_override: None,
         ascii_only: false,
+        hide_net_addresses: false,
+        interface: None,
         max_frames: None,
         no_clear: false,
         show_help: false,
@@ -84,6 +88,14 @@ fn parse_cli(args: &[String]) -> CliOpts {
             "--ascii" => {
                 opts.ascii_only = true;
                 i += 1;
+            }
+            "--private" => {
+                opts.hide_net_addresses = true;
+                i += 1;
+            }
+            "--interface" => {
+                opts.interface = Some(String::from(next));
+                i += 2;
             }
             "--once" => {
                 opts.max_frames = Some(1);
@@ -197,6 +209,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("  --theme NAME          Color theme: default | nord | gruvbox | mono");
         pprintln!("  --size WxH            Override terminal columns x rows (e.g. 120x36)");
         pprintln!("  --ascii               Use 7-bit ASCII borders and graphs");
+        pprintln!("  --private             Hide IP, gateway and MAC addresses in the network panel");
+        pprintln!("  --interface NAME      Start on this network interface (n cycles interfaces)");
         pprintln!("  --once                Render a single live frame and exit");
         pprintln!("  --frames N            Render N frames and exit");
         pprintln!("  --no-clear            Keep final frame on screen after exit");
@@ -209,6 +223,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     state.update_ms = opts.update_ms;
     state.theme = opts.theme;
     state.ascii_only = opts.ascii_only;
+    state.hide_net_addresses = opts.hide_net_addresses;
     state.apply_preset(opts.preset);
 
     let mut nvme_cache: Option<String> = None;
@@ -216,6 +231,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     // Seed baseline counters so rates are populated immediately on the first visible frame.
     let s0 = collect_sample(&mut nvme_cache, true);
+    if let Some(name) = opts.interface {
+        let Some(index) = s0.ifaces.iter().position(|n| n.name == name) else {
+            pprintln!("btop: requested network interface unavailable");
+            posix::exit(1);
+        };
+        state.selected_iface = index;
+    }
     state.ingest(s0);
     if opts.max_frames.is_some() {
         sys::thread_sleep_ns(120_000_000);

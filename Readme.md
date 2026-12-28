@@ -192,7 +192,9 @@ tmux kill-session -t build
 
 Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. The process server checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
 
-Press `Ctrl+B` then `g` to see four windows in a grid. Use `Ctrl+B` then `c` three times to fill an empty session. The highlighted window receives your keystrokes. Selecting a window on the next page brings its group into view. A terminal smaller than 66 columns or 16 rows shows only the selected window until you enlarge it. Press `Ctrl+B` then `g` again to return to one window.
+Press `Ctrl+B` then `g` for four windows in two columns, or `Ctrl+B` then `G` for six windows in three columns. Press the same keys again to return to one window. Both grids need at least 16 rows and 33 characters per column. Smaller terminals show only the selected window. Use `Ctrl+B` then `c` to fill the grid. The highlighted window receives your keystrokes. Selecting a window on another page brings its group into view.
+
+To monitor Wi-Fi in one window, run `btop --interface wlan0 --private`. The network panel shows the interface name and traffic rates while hiding IP, gateway and MAC addresses. Press `n` to switch interfaces.
 
 ### Desktop, Audio, and Games
 
