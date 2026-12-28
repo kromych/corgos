@@ -289,9 +289,10 @@ def exercise_session(ssh: list[str]) -> None:
                 print(f"SSH {command.split()[0].decode()} updated in place, resized and restored the shell")
 
             def check_btop() -> None:
-                send(b"btop --ascii -u 5000\n")
+                send(b"btop --ascii -u 5000 --private --interface eth0\n")
                 title = b"1 cpu [CorgOS"
                 expect(title)
+                expect(b"3 net [eth0 UP]")
                 idle_tail(b"btop")
                 send(b"h")
                 help_update = expect(b"btop help", 5)
@@ -485,6 +486,19 @@ def exercise_session(ssh: list[str]) -> None:
                     expect(b"[travel:0 sh]")
                     expect(b"corgos:/tmp# ")
                     print("SSH tmux grid retained four shells and focus through reattach and resize")
+                    resize(56, 282)
+                    send(b"\x02G")
+                    expect(b"tmux  [travel:0]   active")
+                    for index in (4, 5):
+                        send(b"\x02c")
+                        expect(f"[travel:{index}]   active".encode())
+                    send(b"\x020")
+                    expect(b"[travel:0]   active")
+                    expect(b"[travel:5]")
+                    send(b"\x02G")
+                    expect(b"[travel:0 sh]")
+                    expect(b"corgos:/tmp# ")
+                    print("SSH tmux displayed all six windows in a three-column grid")
                     send(b"\x02d")
                     expect(b"[detached from travel]")
                     expect(b"# ")

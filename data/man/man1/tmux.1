@@ -7,7 +7,7 @@ SYNOPSIS
     tmux [new [-d] [-s NAME] | ls | attach [-t NAME] | kill-session [-t NAME]]
 
 DESCRIPTION
-    Run under your own account on the console or over SSH. Creates a private session with one active client. Use Ctrl-B followed by c to open a shell, p or n to switch, 0..7 to select a window, & to close it, d to detach or ? for help. Ctrl-B g toggles a grid of up to four live windows. The highlighted window receives input. Selecting another page changes the visible group. Below 66 columns or 16 rows only the selected window is visible. Press Ctrl-B twice to pass it through. The default session name is 0.
+    Run under your own account on the console or over SSH. Creates a private session with one active client. Use Ctrl-B followed by c to open a shell, p or n to switch, 0..7 to select a window, & to close it, d to detach or ? for help. Ctrl-B g toggles a two-column grid of four windows. Ctrl-B G toggles a three-column grid of six windows. The highlighted window receives input. Selecting another page changes the visible group. Both grids need 16 rows and at least 33 characters per column. Smaller terminals show only the selected window. Press Ctrl-B twice to pass it through. The default session name is 0.
 
 OPTIONS
     -d
