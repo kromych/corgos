@@ -150,6 +150,19 @@ cargo test --release --frozen -p corgos_gfx --test snout measure_duplex_fps -- -
 
 The last command measures 90 frames in each direction at 320×240 and 640×480, including setup. It runs the call loop, TLS, JPEG normalization, decoding and ANSI rendering on a local socket pair with synthetic grayscale frames. USB, the network interface and physical console output are simulated. Use the on-screen counter to check a real LAN call. After hanging up, check that both camera lights go out and another call works.
 
+### Test LiveKit video on the host
+
+This optional test runs two Python peers against a local [LiveKit server](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml). It checks the media service in isolation. It does not exercise Snout, CorgOS, Matrix authentication or an Element call. No LiveKit libraries ship with CorgOS.
+
+Use Python 3.11 or newer in a dedicated virtual environment with `livekit==1.4.0` and `livekit-api==2.1.0`, the `livekit-server` 1.14.1 binary and `lsof`. Run from the repository root and adjust the absolute paths to your installation.
+
+```sh
+rtc="$PWD/target/rtc-local"
+"$rtc/.venv/bin/python" -IBu tools/test_livekit.py --server "$rtc/bin/livekit-server"
+```
+
+The test checks the server’s TCP and UDP sockets on `127.0.0.1` before joining and during the call. ICE lite and a local STUN address keep discovery local. The peers use one-minute [grants](https://docs.livekit.io/frontends/reference/tokens-grants/) for a fresh room. The publisher sends synthetic 320×240 VP8 frames. A subscribe-only viewer decodes red, green and blue in order using a [one-frame queue](https://docs.livekit.io/reference/python/livekit/rtc/video_stream.html). The publisher must observe the viewer leave. The call has a 25-second deadline. The test needs no account or camera and records nothing.
+
 ### Test the guest TCP stack
 
 Build release images first. The following example uses two disposable x86-64 guests, each with its own private key and an Ethernet link only to the other guest. Use `-a aarch64` for both commands to test ARM64.
