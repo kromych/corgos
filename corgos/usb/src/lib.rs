@@ -26,3 +26,4 @@ pub mod uvc;
 pub mod xhci;
 pub mod xhci_hcd;
 pub mod bt_firmware;
+pub mod bt_hci;

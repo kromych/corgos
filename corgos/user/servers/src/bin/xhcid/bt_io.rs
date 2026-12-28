@@ -1,0 +1,196 @@
+//! One outstanding transfer per USB pipe. A completed IN holds its own
+//! staging buffer until read. No queue allocation or input eviction.
+
+use super::events::ControlCompletion;
+use alloc::collections::VecDeque;
+use corgos_abi::{
+    bt_usb::{ACL, EVENT, IDLE_NS, SEND_ACL, SEND_COMMAND},
+    posix::{EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT},
+};
+use corgos_usb::{
+    bt_hci::{valid_acl, Ports},
+    descriptors::UsbSetupPacket,
+    xhci_hcd::{XhciEpConfig, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS},
+};
+
+const TX_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Output {
+    Command(UsbSetupPacket),
+    Acl(u8),
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Idle,
+    Pending(u64),
+    Ready(usize),
+}
+
+pub(super) struct Pipes {
+    pub slot: u8,
+    pub ports: Ports,
+    generation: u64,
+    idle: u64,
+    command: Option<(ControlCompletion, u64)>,
+    acl: Option<(u64, u64)>,
+    input: [Input; 2],
+    next: usize,
+}
+
+impl Pipes {
+    pub fn new(slot: u8, ports: Ports, generation: u64, now: u64) -> Self {
+        Self {
+            slot,
+            ports,
+            generation,
+            idle: now.saturating_add(IDLE_NS),
+            command: None,
+            acl: None,
+            input: [Input::Idle; 2],
+            next: 0,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.generation != 0
+    }
+    pub fn retire(&mut self) {
+        self.generation = 0;
+    }
+    pub fn commanding(&self) -> bool {
+        self.command.is_some()
+    }
+
+    pub fn deadline(&self) -> u64 {
+        self.idle
+            .min(self.acl.map_or(u64::MAX, |(_, t)| t))
+            .min(self.command.as_ref().map_or(u64::MAX, |(_, t)| *t))
+    }
+
+    pub fn claim(&mut self, generation: u64, now: u64) -> Result<(), i32> {
+        if !self.active() || self.generation != generation {
+            return Err(-ENODEV);
+        }
+        if self.deadline() <= now {
+            return Err(-ETIMEDOUT);
+        }
+        self.idle = now.saturating_add(IDLE_NS);
+        Ok(())
+    }
+
+    pub fn arm(
+        &mut self,
+        mut submit: impl FnMut(usize, XhciEpConfig) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
+        for (idx, ep) in [self.ports.event, self.ports.acl_in]
+            .into_iter()
+            .enumerate()
+        {
+            if matches!(self.input[idx], Input::Idle) {
+                self.input[idx] = Input::Pending(submit(idx, ep)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send(
+        &mut self,
+        op: u64,
+        data: &[u8],
+        now: u64,
+        submit: impl FnOnce(Output) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
+        let deadline = now.saturating_add(TX_NS);
+        match op {
+            SEND_COMMAND => {
+                if self.command.is_some() {
+                    return Err(-EBUSY);
+                }
+                let setup = self.ports.command(data).ok_or(-EINVAL)?;
+                let pa = submit(Output::Command(setup))?;
+                self.command = Some((ControlCompletion::new(pa, true), deadline));
+            }
+            SEND_ACL if valid_acl(data) => {
+                if self.acl.is_some() {
+                    return Err(-EBUSY);
+                }
+                self.acl = Some((submit(Output::Acl(self.ports.acl_out.dci))?, deadline));
+            }
+            _ => return Err(-EINVAL),
+        }
+        Ok(())
+    }
+
+    /// Consume only completions for our slot and endpoints. The expected
+    /// TRB address distinguishes an old completion from the current transfer.
+    pub fn collect(&mut self, pending: &mut VecDeque<XhciEvent>) -> Result<(), i32> {
+        if let Some((ctrl, _)) = self.command.as_mut() {
+            if let Some((cc, residual)) = ctrl.take(self.slot, pending) {
+                if cc != CC_SUCCESS || residual != 0 {
+                    return Err(-EIO);
+                }
+                self.command = None;
+            }
+        }
+        let mut result = Ok(());
+        pending.retain(|event| {
+            let XhciEvent::Transfer {
+                trb_pa,
+                slot_id,
+                dci,
+                cc,
+                residual,
+            } = *event
+            else {
+                return true;
+            };
+            if slot_id != self.slot {
+                return true;
+            }
+            if dci == self.ports.acl_out.dci {
+                if self.acl.is_some_and(|(pa, _)| pa == trb_pa) {
+                    if cc != CC_SUCCESS || residual != 0 {
+                        result = Err(-EIO);
+                    }
+                    self.acl = None;
+                }
+                return false;
+            }
+            for (idx, ep) in [self.ports.event, self.ports.acl_in]
+                .into_iter()
+                .enumerate()
+            {
+                if dci != ep.dci {
+                    continue;
+                }
+                if matches!(self.input[idx], Input::Pending(pa) if pa == trb_pa) {
+                    let size = u32::from(ep.max_packet_size);
+                    if !matches!(cc, CC_SUCCESS | CC_SHORT_PACKET) || residual > size {
+                        result = Err(-EIO);
+                    } else if residual == size {
+                        self.input[idx] = Input::Idle;
+                    } else {
+                        self.input[idx] = Input::Ready((size - residual) as usize);
+                    }
+                }
+                return false;
+            }
+            true
+        });
+        result
+    }
+
+    /// Alternate between event and ACL IN when both are ready.
+    pub fn recv(&mut self) -> Result<(u64, usize, usize), i32> {
+        for idx in [self.next, 1 - self.next] {
+            if let Input::Ready(len) = self.input[idx] {
+                self.input[idx] = Input::Idle;
+                self.next = 1 - idx;
+                return Ok(([EVENT, ACL][idx], idx, len));
+            }
+        }
+        Err(-EAGAIN)
+    }
+}

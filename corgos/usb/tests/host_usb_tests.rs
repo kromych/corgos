@@ -14,6 +14,12 @@
 
 extern crate alloc;
 
+#[path = "../../user/servers/src/bin/xhcid/events.rs"]
+mod events;
+
+#[path = "host_xhcid/bluetooth.rs"]
+mod bluetooth_transport;
+
 #[path = "host_xhcid/capture.rs"]
 mod camera_capture;
 
