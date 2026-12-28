@@ -4,9 +4,8 @@
 //! overlays synthetic `/proc/*`, `/etc/resolv.conf`, and `/dev/*` entries, and forwards
 //! backing storage operations to `vfsd` in chunks up to `IPC_SHM_MAX` (64 KiB).
 //!
-//! Limitations: `poll`/`ppoll` perform a single non-blocking readiness check (yielding once
-//! if nothing is ready rather than blocking until timeout); `select`, `epoll`, `eventfd`,
-//! `chown`, `fallocate`, and `flock` are minimal stubs; extended attributes return
+//! Limitations: `epoll`, `eventfd`, `chown`, `fallocate`, and `flock` are minimal stubs.
+//! Extended attributes return
 //! `-EOPNOTSUPP`; and `sendfile`/`copy_file_range` return `-ENOSYS`.
 
 use crate::posix_auth::pack_owner;
@@ -270,57 +269,6 @@ pub fn handle_linux_read(
                 None
             }
         }
-        Some(FdKind::Socket(sid)) => {
-            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            let meta = st.socket_meta.get(&sid).copied().unwrap_or_default();
-            let eff_max = st
-                .jails
-                .net_max_chunk(jid)
-                .map_or(max_len, |c| max_len.min(c));
-            for _ in 0..16 {
-                let mut req = IpcMsg {
-                    tag: PosixOp::RecvFrom as u64,
-                    ..IpcMsg::default()
-                };
-                req.words[0] = sid as u64;
-                req.words[1] = eff_max as u64;
-                req.words[2] = 0;
-                req.caps[0] = st.shm_data;
-                req.cap_count = 1;
-                match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
-                    Ok(r) if (r.words[0] as i64) >= 0 => {
-                        let src_ip = r.words[1] as u32;
-                        if jid != 0
-                            && meta.proto == corgos_abi::jail::FILTER_PROTO_UDP
-                            && !st.jails.check_net_ingress(
-                                jid,
-                                corgos_abi::jail::FILTER_PROTO_UDP,
-                                src_ip,
-                                meta.local_port,
-                            )
-                        {
-                            continue;
-                        }
-                        let n = (r.words[0] as usize).min(eff_max);
-                        let bytes = st.read_shm_data(n);
-                        if n > 0 && sys::vm_write(aspace, dst_va, bytes).is_err() {
-                            return Some(-EFAULT as i64);
-                        }
-                        if n > 0 && jid != 0 {
-                            if let Err(wait_ns) =
-                                st.jails.consume_net_bw(jid, n as u64, false, sys::clock_ns())
-                            {
-                                st.pending_bw_delay_ns = st.pending_bw_delay_ns.max(wait_ns);
-                            }
-                        }
-                        return Some(n as i64);
-                    }
-                    Ok(r) => return Some(r.words[0] as i64),
-                    Err(_) => return Some(-EIO as i64),
-                }
-            }
-            Some(-EAGAIN as i64)
-        }
         Some(FdKind::ZeroDev) => {
             let zeroes = vec![0u8; max_len];
             if sys::vm_write(aspace, dst_va, &zeroes).is_ok() {
@@ -363,7 +311,8 @@ pub fn handle_linux_read(
                 _ => Some(0),
             }
         }
-        None | Some(FdKind::PipeWrite(_)) => Some(-EBADF as i64),
+        // Socket reads are handled by wait::dispatch before ordinary file I/O.
+        None | Some(FdKind::PipeWrite(_) | FdKind::Socket(_)) => Some(-EBADF as i64),
     }
 }
 
@@ -705,10 +654,9 @@ pub fn handle_linux_io_and_fds(
                     Some(0)
                 }
                 F_GETFL => {
-                    let nb = st
-                        .procs
-                        .get(&pid)
-                        .is_some_and(|p| p.fd_nonblock.get(fd).copied().unwrap_or(false));
+                    let nb = super::wait::socket(st, pid, fd)
+                        .and_then(|sid| st.socket_meta.get(&sid))
+                        .map_or_else(|| st.procs[&pid].fd_nonblock[fd], |meta| meta.options.nonblock);
                     let base = match st.procs.get(&pid).and_then(|p| p.fds[fd].as_ref()) {
                         Some(FdKind::VfsFile(fid)) => {
                             st.open_files.get(fid).map_or(O_RDWR, |f| f.flags)
@@ -727,11 +675,7 @@ pub fn handle_linux_io_and_fds(
                             f.flags = (f.flags & 3) | ((a2 as u32) & (O_APPEND | O_NONBLOCK));
                         }
                     }
-                    if let Some(p) = st.procs.get_mut(&pid) {
-                        if fd < p.fd_nonblock.len() {
-                            p.fd_nonblock[fd] = (a2 as u32 & O_NONBLOCK) != 0;
-                        }
-                    }
+                    super::wait::set_nonblock(st, pid, fd, a2 as u32 & O_NONBLOCK != 0);
                     Some(0)
                 }
                 F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -810,13 +754,10 @@ pub fn handle_linux_io_and_fds(
                 (Some(_), 0x5421) => {
                     // `FIONBIO`: toggle non-blocking mode on an FD (used by Rust `std::process` pipes).
                     let mut val = [0u8; 4];
-                    let nb = sys::vm_read(aspace, a2, &mut val).is_ok()
-                        && i32::from_le_bytes(val) != 0;
-                    if let Some(p) = st.procs.get_mut(&pid) {
-                        if fd < p.fd_nonblock.len() {
-                            p.fd_nonblock[fd] = nb;
-                        }
+                    if sys::vm_read(aspace, a2, &mut val).is_err() {
+                        return Some(-EFAULT as i64);
                     }
+                    super::wait::set_nonblock(st, pid, fd, i32::from_le_bytes(val) != 0);
                     Some(0)
                 }
                 (Some(_), 0x5450) => {
@@ -846,85 +787,6 @@ pub fn handle_linux_io_and_fds(
                 (None, _) => Some(-EBADF as i64),
                 _ => Some(-ENOTTY as i64),
             }
-        }
-        LinuxSyscall::Poll | LinuxSyscall::PPoll => {
-            let nfds = (a1 as usize).min(64);
-            let mut raw = vec![0u8; nfds * 8];
-            if nfds > 0 && sys::vm_read(aspace, a0, &mut raw).is_err() {
-                return Some(-EFAULT as i64);
-            }
-            let mut ready = 0i64;
-            for i in 0..nfds {
-                let fd = i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-                let events = i16::from_le_bytes(raw[i * 8 + 4..i * 8 + 6].try_into().unwrap());
-                let kind = if fd >= 0 {
-                    st.procs
-                        .get(&pid)
-                        .and_then(|p| p.fds.get(fd as usize))
-                        .and_then(|s| s.clone())
-                } else {
-                    None
-                };
-                let avail: i16 = match kind {
-                    None => POLLNVAL,
-                    Some(
-                        FdKind::VfsFile(_)
-                        | FdKind::VirtualFile { .. }
-                        | FdKind::NullDev
-                        | FdKind::ZeroDev
-                        | FdKind::RandomDev,
-                    ) => POLLIN | POLLOUT,
-                    Some(FdKind::PipeRead(id)) => st.pipes.get(&id).map_or(POLLHUP, |p| {
-                        let mut e = 0;
-                        if !p.buf.is_empty() {
-                            e |= POLLIN;
-                        }
-                        if p.writers == 0 {
-                            e |= POLLHUP;
-                        }
-                        e
-                    }),
-                    Some(FdKind::PipeWrite(id)) => st.pipes.get(&id).map_or(POLLERR, |p| {
-                        if p.readers == 0 {
-                            POLLERR
-                        } else if p.buf.len() < PIPE_BUF_CAP {
-                            POLLOUT
-                        } else {
-                            0
-                        }
-                    }),
-                    Some(FdKind::SerialTty(_)) => POLLIN | POLLOUT,
-                    Some(FdKind::Socket(sid)) => {
-                        let mut req = IpcMsg {
-                            tag: PosixOp::Poll as u64,
-                            ..IpcMsg::default()
-                        };
-                        req.words[0] = sid as u64;
-                        crate::ipc_call_resilient(SLOT_NET_EP, &req).map_or(POLLOUT, |r| r.words[0] as i16)
-                    }
-                };
-                let revents = avail & (events | POLLERR | POLLHUP | POLLNVAL);
-                raw[i * 8 + 6..i * 8 + 8].copy_from_slice(&revents.to_le_bytes());
-                if revents != 0 {
-                    ready += 1;
-                }
-            }
-            if nfds > 0 {
-                let _ = sys::vm_write(aspace, a0, &raw);
-            }
-            if ready == 0 {
-                sys::thread_yield();
-            }
-            Some(ready)
-        }
-        LinuxSyscall::Select | LinuxSyscall::PSelect6 => {
-            if let Some(p) = st.procs.get_mut(&pid) {
-                if p.sigchld_handled && (p.pending_signals & (1u64 << (SIGCHLD as u32))) != 0 {
-                    p.pending_signals &= !(1u64 << (SIGCHLD as u32));
-                    return Some(-EINTR as i64);
-                }
-            }
-            Some(1)
         }
         LinuxSyscall::EpollCreate1 | LinuxSyscall::EventFd2 => Some(
             st.procs

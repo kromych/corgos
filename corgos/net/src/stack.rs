@@ -234,6 +234,13 @@ struct LoopDatagram {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receive {
+    Consume,
+    WholeDatagram,
+    Peek,
+}
+
 enum SockBackend {
     LoopTcp {
         listening: bool,
@@ -1756,17 +1763,22 @@ impl CorgosNetStack {
         now_ns: u64,
         poll_now: bool,
     ) -> Result<Option<(usize, u32, u16)>, i32> {
-        self.recv_into(sid, dst, now_ns, poll_now, false)
+        self.recv_into(sid, dst, now_ns, poll_now, Receive::Consume)
+    }
+
+    /// MSG_PEEK copies a prefix and source address without consuming bytes or a datagram.
+    pub fn try_peek_into(&mut self, sid: u32, dst: &mut [u8]) -> Result<Option<(usize, u32, u16)>, i32> {
+        self.recv_into(sid, dst, 0, false, Receive::Peek)
     }
 
     /// A partial RTP or control packet must never be presented as a complete datagram.
     pub fn try_recv_datagram(&mut self, sid: u32, dst: &mut [u8]) -> Result<Option<(usize, u32, u16)>, i32> {
         self.udp_local_addr(sid)?;
-        self.recv_into(sid, dst, 0, false, true)
+        self.recv_into(sid, dst, 0, false, Receive::WholeDatagram)
     }
 
     fn recv_into(
-        &mut self, sid: u32, dst: &mut [u8], now_ns: u64, poll_now: bool, reject_truncated: bool,
+        &mut self, sid: u32, dst: &mut [u8], now_ns: u64, poll_now: bool, mode: Receive,
     ) -> Result<Option<(usize, u32, u16)>, i32> {
         let max_len = dst.len();
         let (peer_ip, peer_port) = {
@@ -1775,18 +1787,25 @@ impl CorgosNetStack {
         };
         let smol_h = match self.sock_mut(sid)?.backend {
             SockBackend::LoopUdp { ref mut rx_dgrams } => {
-                if let Some(dg) = rx_dgrams.pop_front() {
+                if let Some(dg) = rx_dgrams.front() {
                     let n = dg.data.len().min(max_len);
                     dst[..n].copy_from_slice(&dg.data[..n]);
-                    return Ok(Some((n, dg.src_ip, dg.src_port)));
+                    let result = (n, dg.src_ip, dg.src_port);
+                    if mode != Receive::Peek {
+                        rx_dgrams.pop_front();
+                    }
+                    return Ok(Some(result));
                 }
                 return Ok(None);
             }
             SockBackend::LoopTcp { ref mut rx_stream, connected, peer_sid, .. } => {
                 if !rx_stream.is_empty() {
                     let n = rx_stream.len().min(max_len);
-                    for slot in dst.iter_mut().take(n) {
-                        *slot = rx_stream.pop_front().unwrap();
+                    for (slot, byte) in dst.iter_mut().zip(rx_stream.iter()) {
+                        *slot = *byte;
+                    }
+                    if mode != Receive::Peek {
+                        rx_stream.drain(..n);
                     }
                     return Ok(Some((n, peer_ip, peer_port)));
                 }
@@ -1803,6 +1822,9 @@ impl CorgosNetStack {
         if smol_h.0 {
             let sock = self.sockets.get_mut::<tcp::Socket>(smol_h.1);
             if sock.can_recv() {
+                if mode == Receive::Peek {
+                    return Ok(sock.peek_slice(dst).ok().map(|n| (n, peer_ip, peer_port)));
+                }
                 let prev_rx = sock.recv_queue();
                 if let Ok(n) = sock.recv_slice(dst) {
                     let window_edge = prev_rx >= TCP_BUF_SIZE / 2 || !sock.may_recv();
@@ -1819,8 +1841,13 @@ impl CorgosNetStack {
         } else {
             let sock = self.sockets.get_mut::<udp::Socket>(smol_h.1);
             if sock.can_recv() {
-                if let Ok((data, meta)) = sock.recv() {
-                    if reject_truncated && data.len() > max_len {
+                let packet = if mode == Receive::Peek {
+                    sock.peek().map(|(data, meta)| (data, *meta))
+                } else {
+                    sock.recv()
+                };
+                if let Ok((data, meta)) = packet {
+                    if mode == Receive::WholeDatagram && data.len() > max_len {
                         return Err(-EMSGSIZE);
                     }
                     let n = data.len().min(max_len);
@@ -2070,6 +2097,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peeking_a_short_prefix_leaves_the_datagram_and_sender_intact() {
+        let mut stack = CorgosNetStack::new([2; 6], DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP);
+        let ip = u32::from_be_bytes(LOOPBACK_IP);
+        let rx = stack.create_socket(SOCK_DGRAM).unwrap();
+        let tx = stack.create_socket(SOCK_DGRAM).unwrap();
+        stack.bind(rx, ip, 7098).unwrap();
+        stack.bind(tx, ip, 7099).unwrap();
+        stack.send_data(tx, ip, 7098, b"payload", 0).unwrap();
+        let mut buf = [0; 7];
+        for _ in 0..2 {
+            assert_eq!(stack.try_peek_into(rx, &mut buf[..1]), Ok(Some((1, ip, 7099))));
+            assert_eq!(buf[0], b'p');
+        }
+        assert_eq!(stack.try_recv_into(rx, &mut buf, 0), Ok(Some((7, ip, 7099))));
+        assert_eq!(&buf, b"payload");
+        assert_eq!(stack.try_peek_into(rx, &mut buf), Ok(None));
+    }
+
+    #[test]
     fn loopback_drains_to_eof_and_never_reconnects_to_reused_slots() {
         let mut stack = CorgosNetStack::new([2; 6], DEFAULT_LOCAL_IP, DEFAULT_GATEWAY_IP);
         let ip = u32::from_be_bytes(LOOPBACK_IP);
@@ -2092,6 +2138,7 @@ mod tests {
                 assert_eq!(stack.send_data(client, 0, 0, b"y", 0), Err(-ENOTCONN));
                 let mut buf = [0; 1];
                 if accepted {
+                    assert_eq!(stack.try_peek_into(client, &mut buf).unwrap().unwrap().0, 1);
                     assert_eq!(stack.try_recv_into(client, &mut buf, 0).unwrap().unwrap().0, 1);
                     assert_eq!(&buf, b"x");
                 }
