@@ -110,7 +110,11 @@ impl PosixState {
         }
         let id = self.jails.find_by_name(name).ok_or(-ENOENT)?;
         let entry = self.jails.get(id).ok_or(-ENOENT)?;
-        let mut out = String::from("Recent network policy decisions (uptime ms, oldest first)\n");
+        let mut out = String::new();
+        if let Ok(bytes) = sys::jail_peak_mem(super::SLOT_JAIL_CTRL, id) {
+            let _ = writeln!(out, "Peak charges since creation: mem_bytes={bytes} procs={}", entry.peak_procs);
+        }
+        out.push_str("Recent network policy decisions (uptime ms, oldest first)\n");
         for e in &entry.activity.0 {
             let verdict = if e.allowed { "allow" } else { "deny" };
             let _ = write!(out, "  {} {} {}", e.ms, e.operation, protocol(e.proto));

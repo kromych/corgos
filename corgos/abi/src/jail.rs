@@ -50,6 +50,8 @@ pub const MIN_NET_BURST_BYTES: u64 = 4096;
 /// `SYS_JAIL_CONFIG` sub-operations.
 pub const JAIL_OP_SET: u64 = 0;
 pub const JAIL_OP_STAT: u64 = 1;
+/// Return a single maximum charged byte count. Preserve the original STAT record layout.
+pub const JAIL_OP_PEAK_MEM: u64 = 2;
 
 /// Resource limits configured for a confined Linux jail (`0` = unlimited for each field).
 #[repr(C)]

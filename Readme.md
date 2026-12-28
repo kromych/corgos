@@ -413,6 +413,8 @@ As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar i
 
 Create confined Linux and FreeBSD ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
 
+See [inspecting and testing jails](docs/jails.md) for network policy examples, live resource counters and kernel builds.
+
 ### System Diagnostics and Recovery
 
 Use these commands as host root on a running system.
@@ -676,7 +678,7 @@ Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample r
 
 ### Virtual Address Space Layout
 
-The kernel, `init` and the process server share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
+The kernel, `init` and the process server share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Native programs and interpreters require position-independent images. Inside a registered jail, a dynamically linked Linux `ET_EXEC` main program can load at its fixed addresses. Its interpreter and stack still use randomized locations. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
 
 The loader draws separate samples from UEFI RNG or x86 RDRAND for kernel placement and the kernel ChaCha20 generator. Boot stops on missing entropy or repeated samples. QEMU supplies a VirtIO RNG device. The kernel clears its random seed from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
 
@@ -687,7 +689,7 @@ Each boot chooses fresh random bases for the kernel image and six upper-half win
 | User null guard | `0x0000_0000_0000_0000` | `64 KiB` | Unmapped null dereference trap |
 | User heap | `1 GiB` | `32 GiB` limit | Allocator starts below 17 GiB |
 | User mappings | `64 GiB` | `320 GiB` base limit | Shared memory, DMA and anonymous maps |
-| User ELF image | `512 GiB` | `1 TiB` base limit | Randomized static PIE or Linux PIE |
+| User ELF image | `512 GiB` | `1 TiB` base limit | Randomized native, Linux or FreeBSD PIE |
 | User interpreter | `1280 GiB` | `1792 GiB` base limit | Independently randomized Linux interpreter |
 | Boot configuration | `2 TiB` | `2560 GiB` base limit | Randomized boot data |
 | Initial RAM disk | `3 TiB` | `3584 GiB` base limit | Randomized initrd |

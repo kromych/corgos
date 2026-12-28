@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Build pinned Linux sources with Alpine tools inside a named x86-64 CorgOS jail.
+
+See linux-kbuild.md for provisioning. Only the optional --fetch uses the
+network during fixture creation. No guest binary is executed on the host.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+REVISION = "a10a019dd4c7c57bef6b8dda962c8881ad220af2"
+# SHA-256 of the exact NUL-separated output of git ls-tree -rz for REVISION.
+TREE = "ca38941ef5ee0b8fcb483e2e71fa8b4fe35ada7d446851339a6017a17d26aab5"
+MIRROR = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/"
+PINS = json.loads((HERE / "linux-kbuild-apks.json").read_text())
+APPLETS = """
+sh ash cat cp mkdir uname pwd sed grep awk cut head tail sort printf tr od echo touch
+dirname basename expr rm mv which find xargs readlink test true false sleep env ls ln
+date chmod install sha256sum tar gzip dd wc uniq cmp truncate yes realpath diff sync
+chown chgrp hexdump du df free timeout hostname id whoami stat tee nproc seq ps rev
+xxd md5sum rmdir cksum sha1sum comm patch egrep fgrep kill zcat strings fold paste split
+""".split()
+STAGES = ("smoke", "fixdep", "config", "object", "kernel")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def package(cache: Path, name: str, digest: str, fetch: bool) -> Path:
+    target = cache / name
+    if not target.is_file():
+        require(fetch, f"missing {name}, rerun preparation with --fetch")
+        with urllib.request.urlopen(MIRROR + urllib.parse.quote(name), timeout=120) as src:
+            data = src.read((64 << 20) + 1)
+        require(hashlib.sha256(data).hexdigest() == digest, f"download mismatch for {name}")
+        target.write_bytes(data)
+    require(hashlib.sha256(target.read_bytes()).hexdigest() == digest, f"bad cache for {name}")
+    return target
+
+
+def tools(root: Path, cache: Path, fetch: bool) -> None:
+    # Extract selected payloads only. Never run package scripts. Resolve all link
+    # destinations before installing links so extraction cannot follow them.
+    links = {}
+    cache.mkdir(parents=True, exist_ok=True)
+    for name, digest in PINS.items():
+        path = package(cache, name, digest, fetch)
+        with tarfile.open(path, "r:gz", ignore_zeros=True) as archive:
+            for member in archive:
+                n = member.name
+                if member.isdir() or not n.startswith(("bin/", "lib/", "usr/", "sbin/")):
+                    continue
+                if name.startswith("coreutils-") and n not in (
+                    "bin/coreutils", "bin/mktemp", "usr/bin/readlink", "usr/bin/realpath"
+                ):
+                    continue
+                if (n.startswith(("usr/share/man/", "usr/share/doc/", "usr/share/locale/"))
+                        or n.endswith(("/lto1", "/lto-dump", "-lto-dump")) or "/plugin/" in n):
+                    continue
+                dst = root / n
+                require(".." not in dst.parts, f"unsafe entry in {name}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if member.issym() or member.islnk():
+                    if member.islnk() or member.linkname.startswith("/"):
+                        dest = root / member.linkname.lstrip("/")
+                    else:
+                        dest = dst.parent / member.linkname
+                    require(dest.resolve().is_relative_to(root), f"unsafe link for {n}")
+                    links[dst] = os.path.relpath(dest, dst.parent)
+                else:
+                    require(member.isfile(), f"unexpected entry for {n}")
+                    with archive.extractfile(member) as reader, dst.open("wb") as out:
+                        shutil.copyfileobj(reader, out)
+                    dst.chmod(0o755 if member.mode & 0o111 else 0o644)
+    for link, dest in links.items():
+        if not link.exists():
+            link.symlink_to(dest)
+    for name in APPLETS:
+        link = root / "bin" / name
+        if not link.exists():
+            link.symlink_to("busybox")
+    (root / "usr/bin/env").symlink_to("../../bin/busybox")
+    for folder in ("etc", "tmp", "dev", "proc", "root"):
+        (root / folder).mkdir(exist_ok=True)
+    (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
+    (root / "test.c").write_text('#include <stdio.h>\nint main(void) { puts("LINUX_CC_OK"); return 0; }\n')
+
+
+def sources(checkout: Path, out: Path) -> None:
+    # Read the pinned tree from a Corgit or Git checkout. Copy no .git metadata,
+    # packs, untracked files, previously compiled output or remotes.
+    listing = subprocess.check_output(["git", "-C", str(checkout), "ls-tree", "-rz", REVISION])
+    require(hashlib.sha256(listing).hexdigest() == TREE, "unexpected Linux tree")
+    for item in listing.rstrip(b"\0").split(b"\0"):
+        meta, name = item.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        rel = Path(os.fsdecode(name))
+        require(kind == b"blob" and mode in (b"100644", b"100755", b"120000"), f"bad {rel}")
+        src = checkout / rel
+        dst = out / rel
+        if mode == b"120000":
+            data = os.fsencode(os.readlink(src))
+        else:
+            require(stat.S_ISREG(src.lstat().st_mode), f"missing file {rel}")
+            data = src.read_bytes()
+        actual = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest().encode()
+        require(actual == oid, f"local modification in {rel}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if mode == b"120000":
+            require(not data.startswith(b"/"), f"absolute link {rel}")
+            dst.symlink_to(os.fsdecode(data))
+        else:
+            with dst.open("xb") as stream:
+                stream.write(data)
+            dst.chmod(0o755 if mode == b"100755" else 0o644)
+
+
+def prepare(dest: Path, checkout: Path, cache: Path, fetch: bool) -> None:
+    require(not dest.exists(), "use a fresh fixture directory")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        stage = Path(temp)
+        root = stage / "root"
+        root.mkdir()
+        tools(root, cache, fetch)
+        print("Verifying and staging Linux", REVISION, flush=True)
+        sources(checkout, root / "src")
+        # Register the preloaded tree without inflating it inside the jail utility.
+        data = (REVISION + "\n").encode()
+        with tarfile.open(stage / "register.tar", "w", format=tarfile.USTAR_FORMAT) as out:
+            entry = tarfile.TarInfo("etc/build")
+            entry.size = len(data)
+            out.addfile(entry, io.BytesIO(data))
+        inodes, size = 1, 0
+        for path in root.rglob("*"):
+            require(path.name != ".git" and path.suffix != ".pack", f"unexpected metadata {path}")
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                require(path.resolve().is_relative_to(root), f"unsafe symlink {path}")
+            elif stat.S_ISREG(info.st_mode):
+                size += info.st_size
+            inodes += 1
+        manifest = dict(revision=REVISION, apks=PINS, inodes=inodes, regular_bytes=size)
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        stage.rename(dest)
+        print(f"Staged {size} regular bytes, {inodes} inodes in {dest / 'root'}", flush=True)
+
+
+def image(mkext2, host: Path, disk: Path, jail: str, root: Path) -> None:
+    """Project root into this disposable filesystem without copying the host tree."""
+    mount = host / "jails" / jail
+    mount.mkdir(parents=True)
+
+    class Builder(mkext2.Ext2Builder):
+        def populate_dir(self, host_dir, ino, parent_ino):
+            super().populate_dir(root if host_dir == mount else host_dir, ino, parent_ino)
+
+        def write_block(self, bno, data):
+            # Population writes immutable data blocks. Only metadata modified
+            # during finalization needs to stay in the normal in-memory map.
+            if self.populating:
+                stream.seek(bno * mkext2.BLOCK_SIZE)
+                stream.write(data)
+            else:
+                super().write_block(bno, data)
+
+    class PopulatedDisk:
+        def open(self, mode):
+            # mkext2 normally creates the output here. Reuse the same stream
+            # so truncating to its existing logical size preserves file data.
+            require(mode == "wb", "unexpected image mode")
+            return stream
+
+    size = 4 << 30
+    builder = Builder(total_blocks=size // mkext2.BLOCK_SIZE, inodes_per_group=8192)
+    with disk.open("wb") as stream:
+        stream.truncate(size)
+        builder.populating = True
+        builder.populate_dir(host, 2, 2)
+        builder.populating = False
+        builder.finalize(PopulatedDisk())
+    free = builder.free_blocks * mkext2.BLOCK_SIZE >> 20
+    print(f"Free disk space {free} MiB, free inodes {builder.free_inodes}", flush=True)
+
+
+def exercise(send, jail: str, stage: str, expected_bytes: int | None = None) -> None:
+    def stats():
+        output = send(f"jail inspect {jail}").replace("\r", "")
+        def count(field):
+            match = re.search(rf"^ +{field}: +(\d+)", output, re.MULTILINE)
+            require(match, f"missing {field} in jail inspect")
+            return int(match[1])
+        require(not count("procs") and not count("mem"), "guest processes or memory still charged")
+        return count("cpu"), count("disk")
+
+    before_cpu, before_disk = stats()
+    if expected_bytes is not None:
+        require(before_disk == expected_bytes, f"disk usage {before_disk}, expected {expected_bytes}")
+    started = time.monotonic()
+    try:
+        build(send, jail, stage)
+    finally:
+        elapsed = time.monotonic() - started
+        cpu, disk = stats()
+        print(f"Linux {stage} elapsed={elapsed:.2f}s cpu={cpu - before_cpu}ms "
+              f"disk_delta={disk - before_disk}B", flush=True)
+    if expected_bytes is not None:
+        # Only change limits in a disposable QEMU guest.
+        result = send(f"jail limits {jail} --disk 0 && echo RESCANNED")
+        require("RESCANNED" in result.splitlines(), "could not rescan jail")
+        require(stats()[1] == disk, "jail disk usage changed on rescan")
+
+
+def build(send, jail: str, stage: str) -> None:
+    def run(command: str, pattern: str | None = None):
+        started = time.monotonic()
+        output = send(f"jail exec {jail} {command} && echo LINUX_STEP_OK").replace("\r", "")
+        print(f"Step elapsed={time.monotonic() - started:.2f}s", flush=True)
+        require("LINUX_STEP_OK" in output.splitlines(), f"failed {command}")
+        if pattern:
+            require(re.search(pattern, output, re.MULTILINE), f"missing {pattern} after {command}")
+
+    def artifact(path: str):
+        run(f"/usr/bin/readelf -h {path}", r"^\s*Class:\s+ELF64")
+        run(f"/bin/busybox sha256sum {path}", rf"^[0-9a-f]{{64}}\s+{re.escape(path)}$")
+
+    run("/bin/busybox cat /etc/build", rf"^{REVISION}$")
+    run("/usr/bin/gcc --version", r"^gcc .*14\.2\.0")
+    run("/usr/bin/gcc /test.c -o /tmp/hello")
+    run("/tmp/hello", r"^LINUX_CC_OK$")
+    base = "/usr/bin/make -C /src ARCH=x86_64 V=1 -j1"
+    run(f"{base} kernelversion", r"^7\.3\.0-rc3$")
+    if stage == "smoke":
+        return
+
+    # This pre-configuration submake uses the same host include as Kbuild.
+    run("/usr/bin/make -C /src -f scripts/Makefile.build srctree=. srcroot=. objtree=. "
+        "obj=scripts/basic HOSTCC=gcc 'KBUILD_HOSTCFLAGS=-O2 -Iscripts/include' scripts/basic/fixdep")
+    artifact("/src/scripts/basic/fixdep")
+    run("/bin/busybox test -s /src/scripts/basic/.fixdep.cmd")
+    if stage == "fixdep":
+        return
+
+    run(f"{base} tinyconfig")
+    run("/bin/busybox grep '^CONFIG_EXPERT=y' /src/.config", r"^CONFIG_EXPERT=y$")
+    if stage == "config":
+        return
+    run(f"{base} init/main.o")
+    artifact("/src/init/main.o")
+    if stage == "object":
+        return
+    run(f"{base} vmlinux")
+    artifact("/src/vmlinux")
+
+
+def execute(args) -> None:
+    manifest = json.loads((args.fixture / "manifest.json").read_text())
+    require(manifest["revision"] == REVISION and manifest["apks"] == PINS, "unexpected fixture")
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,30}", args.jail), "invalid jail name")
+    require(args.timeout > 0, "timeout must be positive")
+    if args.remote:
+        def send(command):
+            print(">", command, flush=True)
+            result = subprocess.run([str(args.remote.resolve()), command], text=True, errors="replace",
+                                    stdout=subprocess.PIPE, timeout=args.timeout)
+            print(result.stdout, flush=True)
+            result.check_returncode()
+            return result.stdout
+
+        exercise(send, args.jail, args.stage)
+        return
+
+    from test_jails import Jail, run
+
+    def preload(host, disk):
+        image(run.mkext2, host, disk, args.jail, args.fixture / "root")
+
+    with tempfile.TemporaryDirectory(prefix="linux-kbuild-", dir=args.fixture.parent) as work:
+        guest = Jail("x86_64", Path(work), args.fixture / "register.tar",
+                     memory_mib=1536, prepare_disk=preload)
+        try:
+            guest.enter()
+            output = guest.command(f"jail create {args.jail} /linux/test.tar --net-none "
+                                   "&& echo LINUX_READY", timeout=args.timeout)
+            require("LINUX_READY" in output.splitlines(), "could not register Linux build jail")
+            exercise(lambda cmd: guest.command(cmd, timeout=args.timeout), args.jail,
+                     args.stage, manifest["regular_bytes"] + len(REVISION) + 1)
+        finally:
+            guest.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--prepare", type=Path, help="create a fixture in a new directory")
+    modes.add_argument("--fixture", type=Path, help="use a previously prepared fixture")
+    parser.add_argument("--source", type=Path, help="pinned Linux checkout for preparation")
+    parser.add_argument("--cache", type=Path, help="local APK cache, defaults to a sibling apk/ directory")
+    parser.add_argument("--fetch", action="store_true", help="download missing hash-pinned packages")
+    parser.add_argument("--stage", choices=STAGES, default="smoke")
+    parser.add_argument("--jail", default="kb")
+    parser.add_argument("--timeout", type=int, default=14400, help="wall seconds allowed per command")
+    parser.add_argument("--remote", type=Path, metavar="EXE",
+                        help="local pinned-SSH wrapper accepting one command for an already prepared jail")
+    args = parser.parse_args()
+    if args.prepare:
+        if not args.source or args.remote:
+            parser.error("--prepare requires --source and cannot use --remote")
+        dest = args.prepare.resolve()
+        prepare(dest, args.source.resolve(), args.cache or dest.parent / "apk", args.fetch)
+    else:
+        if args.source or args.fetch or args.cache:
+            parser.error("--source, --fetch and --cache are preparation options")
+        execute(args)
+        print(f"Linux {args.stage} passed")
+
+
+if __name__ == "__main__":
+    main()

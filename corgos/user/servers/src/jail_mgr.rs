@@ -40,6 +40,7 @@ pub struct JailEntry {
     pub net_rx_bytes: u64,
     pub net_throttled_ns: u64,
     pub proc_count: u32,
+    peak_procs: u32,
 }
 
 impl JailEntry {
@@ -65,6 +66,7 @@ impl JailEntry {
             net_rx_bytes: 0,
             net_throttled_ns: 0,
             proc_count: 0,
+            peak_procs: 0,
         }
     }
 
@@ -314,6 +316,7 @@ impl JailManager {
             return false;
         }
         e.proc_count += 1;
+        e.peak_procs = e.peak_procs.max(e.proc_count);
         true
     }
 

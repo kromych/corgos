@@ -515,6 +515,7 @@ fn sys_jail_config(
             crate::jail::set_config(jail_id, cfg)?;
             Ok(0)
         }
+        corgos_abi::jail::JAIL_OP_PEAK_MEM => crate::jail::peak_mem(jail_id),
         corgos_abi::jail::JAIL_OP_STAT => {
             let usage = crate::jail::get_usage(jail_id)?;
             copy_struct_to_user(aspace_id, ptr_va, &usage)?;

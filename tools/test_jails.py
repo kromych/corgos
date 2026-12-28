@@ -386,6 +386,11 @@ def exercise(g: Jail) -> None:
         g.check(f"jail kill {name} -9")
         if usage(g, name).procs:
             raise RuntimeError(f"jail {name} still has running processes")
+        report = g.check(f"jail inspect {name}")
+        require(r"mem: +0 /", report)
+        peak = require(r"Peak charges since creation: mem_bytes=([1-9]\d*) procs=(\d+)", report)
+        if int(peak[2]) < 2:
+            raise RuntimeError("peak missed the HTTP server and client")
         require(r"egress=allow .*ingress=allow .*rules=0", g.check(f"jail fw show {name}"))
     snapshot(g, *PEERS)
     print("PASS HTTP, live ingress and egress rules, reverse traffic, host snapshots and cleanup")

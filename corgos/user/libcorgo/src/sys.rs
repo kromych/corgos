@@ -1325,6 +1325,17 @@ pub fn jail_set_config(
     Ok(())
 }
 
+pub fn jail_peak_mem(ctrl_cap: CapId, jail_id: u32) -> Result<u64, SysError> {
+    SysError::from_raw(raw_syscall(
+        SYS_JAIL_CONFIG,
+        ctrl_cap as u64,
+        jail_id as u64,
+        corgos_abi::jail::JAIL_OP_PEAK_MEM,
+        0,
+        0,
+    ))
+}
+
 pub fn jail_get_usage(ctrl_cap: CapId, jail_id: u32) -> Result<JailKernelUsage, SysError> {
     let mut out = JailKernelUsage::default();
     SysError::from_raw(raw_syscall(
