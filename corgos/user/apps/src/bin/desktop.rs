@@ -981,9 +981,7 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
 
 /// Switch to the foreground console for network setup and local camera consent.
 /// A foreground fork releases our display grant. Never delegate it to the child.
-fn run_snout_call(answer: bool, peer: &str) -> &'static str {
-    use corgos_abi::posix::{wifstopped, WUNTRACED};
-
+fn run_snout_call(answer: bool, peer: &str, pending: &mut Option<i32>) -> &'static str {
     if posix::console_idle_timeout().is_none() {
         return "Call requires the active local console";
     }
@@ -996,16 +994,7 @@ fn run_snout_call(answer: bool, peer: &str) -> &'static str {
         let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
         posix::exit(127);
     }
-    let result = match posix::waitpid(pid, WUNTRACED) {
-        Ok((_, 0)) => "Call finished",
-        Ok((_, status)) if wifstopped(status) => {
-            // A suspended call must never resume after we reclaim the console.
-            let _ = posix::kill(pid as u32, SIGKILL);
-            let _ = posix::waitpid(pid, 0);
-            "Call stopped"
-        }
-        _ => "Call failed. Check peer, subnet and camera.",
-    };
+    let result = snout::wait_call(pid, pending);
     let _ = posix::set_fg_pid(0);
     result
 }
@@ -1412,6 +1401,7 @@ fn execute_action(
     di: &WlDisplayInfo,
     shell: &mut DesktopShell,
     bark: &mut BarkAudioPlayer,
+    pending_call: &mut Option<i32>,
 ) -> bool {
     match act {
         DesktopAction::ListDir(path) => {
@@ -1506,10 +1496,15 @@ fn execute_action(
             shell.mark_window_dirty(WindowKind::Terminal);
         }
         DesktopAction::SnoutLan { answer, peer } => {
+            if pending_call.is_some() {
+                shell.snout.stop("Waiting for previous call to exit");
+                shell.mark_window_dirty(WindowKind::Snout);
+                return false;
+            }
             if let Some(s) = surf.take() {
                 wl.destroy_surface(s);
             }
-            shell.snout.stop(run_snout_call(answer, &peer));
+            shell.snout.stop(run_snout_call(answer, &peer, pending_call));
             posix::require_console_display("desktop");
             let Some(info) = WlClient::get_display_info() else { return true };
             let Ok(new_s) = wl.create_surface(info.logical_w, info.logical_h) else { return true };
@@ -1726,7 +1721,7 @@ fn run_smoke_test(
     }
     let acts = shell.handle_input(InputEvent::key(b'c' as u16, b'c', KEY_MOD_CTRL, true), 100);
     for a in acts {
-        let _ = execute_action(a, wl, surf, di, shell, bark);
+        let _ = execute_action(a, wl, surf, di, shell, bark, &mut None);
     }
     let (cm, _, cd) = wl.get_clipboard();
     if cm != CLIP_MIME_FILE_COPY || cd != src_path.as_bytes() {
@@ -1739,7 +1734,7 @@ fn run_smoke_test(
     shell.explorer.set_entries(dst_dir.clone(), dst_entries);
     let p_acts = shell.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 200);
     for a in p_acts {
-        let _ = execute_action(a, wl, surf, di, shell, bark);
+        let _ = execute_action(a, wl, surf, di, shell, bark, &mut None);
     }
     let dst_path = join_path(&dst_dir, &name);
     let pasted = posix::read_file_to_string(&dst_path).unwrap_or_default();
@@ -2073,6 +2068,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut browser_loader = corgos_apps::sniff::Loader::default();
     let mut camera: Option<snout::Camera> = None;
+    let mut pending_call = None;
     let mut last_tick_ns = sys::clock_ns();
     loop {
         let mut wi = [EventWaitItem {
@@ -2197,7 +2193,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
             }
             for act in acts {
-                if execute_action(act, &wl, &mut surf, &di, &mut shell, &mut bark) {
+                if execute_action(act, &wl, &mut surf, &di, &mut shell, &mut bark, &mut pending_call) {
                     exit_requested = true;
                     break;
                 }
@@ -2212,6 +2208,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio, Battery, Hotplugged Devices).
         if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
+            snout::reap_call(&mut pending_call);
             if let Some((title, detail, attached)) = telemetry.update(&mut shell.metrics) {
                 shell.push_hotplug_toast(title, detail, attached, now_ms);
             } else {
@@ -2243,6 +2240,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     snout::stop(&mut camera, &mut shell, "");
+    snout::reap_call(&mut pending_call);
     drop(browser_loader);
     if let Some(s) = surf.take() {
         wl.destroy_surface(s);

@@ -116,3 +116,47 @@ pub(super) fn save(shell: &mut DesktopShell) {
         }
     }
 }
+
+fn wait_child(pid: i32, options: i32) -> Result<(u32, i32), i32> {
+    loop {
+        match posix::waitpid(pid, options) {
+            Err(e) if e == -corgos_abi::posix::EINTR => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn wait_call(pid: i32, pending: &mut Option<i32>) -> &'static str {
+    use corgos_abi::posix::{wifstopped, ECHILD, WUNTRACED};
+
+    let reason = match wait_child(pid, WUNTRACED) {
+        Ok((child, status)) if child == pid as u32 => match status {
+            0 => return "Call finished",
+            st if wifstopped(st) => "Call stopped",
+            _ => return "Call failed. Check peer, subnet and camera.",
+        },
+        Err(e) if e == -ECHILD => return "Call status unavailable",
+        _ => "Call interrupted",
+    };
+    *pending = Some(pid);
+    reap_call(pending);
+    reason
+}
+
+/// A lost reply may already have reaped the child. Signal only a confirmed
+/// live child. Keep the PID across transport failures for the next desktop tick.
+pub(super) fn reap_call(pending: &mut Option<i32>) {
+    use corgos_abi::posix::{ECHILD, SIGKILL, WNOHANG};
+
+    let Some(pid) = *pending else { return };
+    let result = match wait_child(pid, WNOHANG) {
+        Ok((0, _)) => {
+            let _ = posix::kill(pid as u32, SIGKILL);
+            wait_child(pid, WNOHANG)
+        }
+        result => result,
+    };
+    if matches!(result, Ok((child, _)) if child == pid as u32) || result == Err(-ECHILD) {
+        *pending = None;
+    }
+}

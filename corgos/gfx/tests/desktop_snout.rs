@@ -10,6 +10,8 @@ use corgos_abi::input::InputEvent;
 use corgos_gfx::desktop::{join_path, DesktopAction, DesktopShell, FileEntry, WindowKind};
 use std::cell::RefCell;
 
+type Wait = (i32, Result<(u32, i32), i32>);
+
 #[derive(Default)]
 struct Session {
     ms: u64,
@@ -18,6 +20,8 @@ struct Session {
     revoked: bool,
     fail_sync: bool,
     saved: Option<Vec<u8>>,
+    waits: std::collections::VecDeque<Wait>,
+    kills: usize,
 }
 
 thread_local! {
@@ -45,6 +49,20 @@ mod posix {
     use corgos_abi::posix::{
         PosixStat, EAGAIN, ENOENT, EPERM, O_CREAT, O_EXCL, O_WRONLY, S_IFDIR, S_IFREG,
     };
+
+    pub fn waitpid(pid: i32, options: i32) -> Result<(u32, i32), i32> {
+        assert_eq!(pid, 17);
+        LOCAL.with_borrow_mut(|s| {
+            let (expected, result) = s.waits.pop_front().unwrap();
+            assert_eq!(options, expected);
+            result
+        })
+    }
+    pub fn kill(pid: u32, sig: i32) -> i32 {
+        assert_eq!((pid, sig), (17, corgos_abi::posix::SIGKILL));
+        LOCAL.with_borrow_mut(|s| s.kills += 1);
+        0
+    }
 
     pub struct MjpegStream;
     impl MjpegStream {
@@ -191,4 +209,41 @@ fn revocation_clears_the_display_and_releases_the_stream() {
     assert!(!sh.snout.active());
     assert!(sh.snout.jpeg().is_none());
     LOCAL.with_borrow(|s| assert_eq!(s.closed, 1));
+}
+
+#[test]
+fn interrupted_call_wait_retries_and_lost_replies_never_signal_a_reused_pid() {
+    use corgos_abi::posix::{
+        make_stopped_status, ECHILD, EINTR, EIO, SIGKILL, SIGSTOP, WNOHANG, WUNTRACED,
+    };
+
+    let mut pending = None;
+    let set = |events: &[Wait]| {
+        LOCAL.with_borrow_mut(|s| {
+            assert!(s.waits.is_empty());
+            s.waits.extend(events);
+        });
+    };
+    set(&[(WUNTRACED, Err(-EINTR)), (WUNTRACED, Ok((17, 0)))]);
+    assert_eq!(camera::wait_call(17, &mut pending), "Call finished");
+    assert_eq!(pending, None);
+    set(&[(WUNTRACED, Err(-EIO)), (WNOHANG, Err(-ECHILD))]);
+    camera::wait_call(17, &mut pending);
+    assert_eq!(pending, None);
+    LOCAL.with_borrow(|s| assert_eq!(s.kills, 0));
+    set(&[
+        (WUNTRACED, Ok((17, make_stopped_status(SIGSTOP)))),
+        (WNOHANG, Ok((0, 0))),
+        (WNOHANG, Err(-EINTR)),
+        (WNOHANG, Err(-EIO)),
+        (WNOHANG, Ok((17, SIGKILL))),
+    ]);
+    camera::wait_call(17, &mut pending);
+    assert_eq!(pending, Some(17));
+    camera::reap_call(&mut pending);
+    assert_eq!(pending, None);
+    LOCAL.with_borrow(|s| {
+        assert!(s.waits.is_empty());
+        assert_eq!(s.kills, 1);
+    });
 }
