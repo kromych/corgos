@@ -27,6 +27,9 @@ CALL = "org.matrix.msc3401.call.member"
 MEMBER = f"/_matrix/client/v3/rooms/{ROOM}/state/{CALL}/_{ALICE}_FRESH_m.call"
 CONSENT = b"Join this protected call? [y/N] "
 LOGOUT = b"Sign out and remove this session and its local identity? [y/N] "
+ENCRYPTED = "m.room.encrypted"
+TRUST = b"verify exactly one device"
+RING = f"Ring {BOB} as a viewer? [y/N] ".encode()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -47,11 +50,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.server.tokens[auth[7:]]
 
     def do_PUT(self):
-        assert self.auth() == (ALICE, "FRESH")
-        assert urllib.parse.unquote(self.path) == MEMBER
+        user, device = self.auth()
+        path = urllib.parse.unquote(self.path)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        lab = self.server
+        if path.startswith(f"/_matrix/client/v3/sendToDevice/{ENCRYPTED}/"):
+            recipient = (BOB, "PROVISIONED") if user == ALICE else (ALICE, "FRESH")
+            ((target, devices),) = body["messages"].items()
+            ((name, content),) = devices.items()
+            assert (target, name) == recipient and user not in lab.deliveries
+            assert content["algorithm"] == "m.olm.v1.curve25519-aes-sha2"
+            curve = lab.keys[recipient]["keys"]["curve25519:" + name]
+            assert list(content["ciphertext"]) == [curve]
+            lab.deliveries[user] = {"type": ENCRYPTED, "content": content, "sender": user}
+            return self.reply({})
+        if path.startswith(f"/_matrix/client/v3/rooms/{ROOM}/send/{ENCRYPTED}/"):
+            assert user in lab.deliveries and user not in lab.controls
+            assert body["algorithm"] == "m.megolm.v1.aes-sha2"
+            assert body["device_id"] == device
+            assert body["sender_key"] == lab.keys[user, device]["keys"]["curve25519:" + device]
+            assert not {"notification_type", "session_key", "m.mentions"}.intersection(body)
+            reference = "$updated" if user == ALICE else "$ring"
+            assert body["m.relates_to"] == {"rel_type": "m.reference", "event_id": reference}
+            event = "$ring" if user == ALICE else "$declined"
+            lab.controls[user] = {"type": ENCRYPTED, "content": body, "sender": user, "event_id": event,
+                                  "origin_server_ts": time.time_ns() // 1_000_000}
+            return self.reply({"event_id": event})
+        assert (user, device) == (ALICE, "FRESH") and path == MEMBER
         if body:
             assert body["device_id"] == "FRESH" and body["membershipID"] == ALICE + ":FRESH"
+            lab.saved = body
         self.server.writes.append("join" if body else "leave")
         self.server.member = body
         self.reply({"event_id": "$updated"})
@@ -69,20 +97,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "membershipID": BOB + ":PROVISIONED", "device_id": "PROVISIONED",
                          "foci_preferred": [lab.service], "focus_active": {"focus_selection": "multi_sfu"}}},
         ]
+        if lab.mode in ("idle", "bad-claim", "late", "replay"):
+            rows.pop()
+        if lab.mode == "group":
+            rows.append({"type": "m.room.member", "state_key": "@cat:example.org",
+                         "content": {"membership": "join"}})
         if lab.mode != "plain":
             event = "$new" if lab.mode == "changed" and lab.syncs > 1 else "$encryption"
             rows.append({"type": "m.room.encryption", "state_key": "", "event_id": event,
                          "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
         room = {"state_after": {"events": rows}, "timeline": {"events": []}}
         batch = {"next_batch": f"cursor{lab.syncs}", "rooms": {"join": {ROOM: room}}}
-        if lab.member:
+        member = lab.saved if lab.mode in ("late", "replay") else lab.member
+        if member:
             rows.append({"type": CALL, "sender": ALICE, "state_key": f"_{ALICE}_FRESH_m.call",
-                         "event_id": "$updated", "origin_server_ts": lab.member["created_ts"],
-                         "content": lab.member})
+                         "event_id": "$updated", "origin_server_ts": member["created_ts"],
+                         "content": member})
             if lab.mode == "revoked":
                 batch["device_lists"] = {"left": [BOB]}
             if lab.mode == "clear":
                 batch["to_device"] = {"events": [{"type": "io.element.call.encryption_keys", "sender": BOB}]}
+        if lab.mode == "late":
+            # Deliver the encrypted notification first, then its room key
+            # on a later /sync with no second copy of the notification.
+            if lab.syncs == 1:
+                room["timeline"]["events"] = [lab.controls[ALICE]]
+            if lab.syncs == 2:
+                batch["to_device"] = {"events": [lab.deliveries[ALICE]]}
+        if lab.mode == "replay":
+            room["timeline"]["events"] = [lab.controls[ALICE]]
         return self.reply(batch)
 
     def do_GET(self):
@@ -130,6 +173,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if lab.corrupt == target and keys:
                 keys["signatures"] = {}
             return self.reply({"failures": {}, "device_keys": {peer: {target: keys} if keys else {}}})
+        if self.path == "/_matrix/client/v3/keys/claim":
+            assert body["one_time_keys"] == {BOB: {"PROVISIONED": "signed_curve25519"}}
+            name, claim = lab.otks[BOB, "PROVISIONED"].popitem()
+            if lab.mode == "bad-claim":
+                claim["signatures"] = {}
+            return self.reply({"one_time_keys": {BOB: {"PROVISIONED": {name: claim}}}, "failures": {}})
         assert self.path == "/_matrix/client/v3/keys/upload"
         otks = lab.otks.setdefault((user, device), {})
         if body:
@@ -159,7 +208,7 @@ def exercise(proc, lab):
     guest_session = f"matrix {host} device alice"
     external = f"matrix {host} --token /etc/matrix.token device bob"
 
-    def check(cmd, expected, question=None, answer=b"y"):
+    def check(cmd, expected, question=None, answer=b"y", forbidden=None):
         out = console.command(cmd, question or PROMPT, 35)
         if question:
             proc.stdin.write(answer)
@@ -169,13 +218,15 @@ def exercise(proc, lab):
         for hidden in (lab.provisioned, lab.session, lab.password):
             assert hidden.encode() not in out, "credential disclosed"
         assert expected in out, (expected, out[-400:])
+        assert forbidden is None or forbidden not in out
 
     check(external + " logout", b"cannot log in or out")
     check(external + " init", b"operation cancelled", PUBLISH, b"n")
     assert not lab.keys
     for program in ["matrix", "snout"]:
         help_text = b"\n".join(console.command(program + " --help"))
-        for control in (b"join-secure", b"generated chart", b"C then Y", b"four-digit", b"half-duplex"):
+        for control in (b"join-secure", b"wait-secure", b"start-secure", b"generated chart",
+                        b"C then Y", b"four-digit", b"half-duplex"):
             assert control in help_text, (program, control)
     lab.lost = True
     check(external + " init", b"delivery unknown", PUBLISH)
@@ -215,11 +266,15 @@ def exercise(proc, lab):
     lab.corrupt = None
     check(verify, b"operation cancelled", VERIFY, b"n")
     protected = f"matrix {host} --token alice/session join-secure alice '{ROOM}'"
+    start = f"snout --matrix-start-secure {host} --token alice/session alice '{ROOM}'"
+    wait = f"snout --matrix-wait-secure {host} --token /etc/matrix.token bob '{ROOM}'"
     lab.mode, lab.syncs, lab.writes, lab.member = "protected", 0, [], {}
     lab.origin = time.time_ns() // 1_000_000
     lab.service = {"type": "livekit", "url": "wss://sfu.example.org",
                    "livekit_service_url": "https://auth.example.org"}
     check(protected, b"verify the peer")
+    check(start, TRUST)
+    check(wait, TRUST)
     check(verify, b"Verified Matrix device", VERIFY)
     lab.mode = "plain"
     check(protected, b"expected unchanged encrypted Element room state")
@@ -234,6 +289,31 @@ def exercise(proc, lab):
         check(protected, expected, CONSENT)
         assert lab.writes == ["join", "leave"] and not lab.member
     print("Protected calls rejected unverified peers, changed policy, device revocation and cleartext keys")
+    check(external + " verify " + ALICE + " FRESH", b"Verified Matrix device", VERIFY)
+    lab.writes, lab.deliveries, lab.controls = [], {}, {}
+    lab.mode = "group"
+    check(start, b"exactly two joined users")
+    check(wait, b"exactly two joined users")
+    lab.mode = "bad-claim"
+    check(start, b"operation cancelled", RING, b"n")
+    check(start, b"invalid Matrix device signature", RING)
+    assert not lab.writes and not lab.deliveries
+    lab.mode = "idle"
+    console.command(start, RING, 40)
+    proc.stdin.write(b"y")
+    proc.stdin.flush()
+    console.expect(f"Ringing {BOB}   [Q] Cancel".encode(), 30)
+    proc.stdin.write(b"q")
+    proc.stdin.flush()
+    assert b"call cancelled" in b"\n".join(console.expect(PROMPT, 30))
+    assert lab.writes == ["join", "leave"] and not lab.member
+    lab.mode, lab.syncs = "late", 0
+    check(wait, b"Declined Matrix call", b"[D] Decline   [Q] Cancel", b"d")
+    assert list(lab.controls) == [ALICE, BOB] and lab.writes == ["join", "leave"]
+    lab.mode = "replay"
+    check(wait, b"stopped waiting", b"[Q] Cancel", b"q", b"Incoming Matrix call")
+    assert lab.writes == ["join", "leave"]
+    print("Two verified devices rang and declined with a late room key and a replayed notification")
     check(verify, b"Device already verified")
     check(verify.replace(" verify ", " forget "), b"Removed local trust",
           b"Forget fingerprint verification and the local Olm session? [y/N] ")

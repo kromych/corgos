@@ -1,7 +1,8 @@
 //! The desktop only collects the server and room. Matrix reads the private
 //! file, identifies participants and asks for consent on the local console.
 use super::*;
-use corgos_abi::input::{KEY_ENTER, KEY_F2, KEY_TAB};
+use crate::desktop::MatrixAction;
+use corgos_abi::input::{KEY_ENTER, KEY_F5, KEY_F6, KEY_TAB};
 
 #[derive(Default)]
 pub(super) struct Form {
@@ -9,6 +10,25 @@ pub(super) struct Form {
     room: String,
     editing_room: bool,
     transport_only: bool,
+    action: MatrixAction,
+}
+
+impl Form {
+    pub(super) fn submit_label(&self) -> &'static str {
+        match self.action {
+            MatrixAction::Join => "Join [Enter]",
+            MatrixAction::Wait => "Wait [Enter]",
+            MatrixAction::Ring => "Ring [Enter]",
+        }
+    }
+
+    fn cycle(&mut self) {
+        self.action = match self.action {
+            MatrixAction::Join => MatrixAction::Wait,
+            MatrixAction::Wait => MatrixAction::Ring,
+            MatrixAction::Ring => MatrixAction::Join,
+        };
+    }
 }
 
 pub(super) fn button(r: Rect) -> Rect {
@@ -38,7 +58,8 @@ impl Snout {
         };
         self.message.clear();
         match ev.code {
-            KEY_F2 => form.transport_only = !form.transport_only,
+            KEY_F5 => form.cycle(),
+            KEY_F6 => form.transport_only = !form.transport_only,
             KEY_TAB => form.editing_room = !form.editing_room,
             KEY_ENTER if form.editing_room => self.submit_matrix(actions),
             KEY_ENTER => form.editing_room = true,
@@ -68,12 +89,16 @@ impl Snout {
         y: i32,
         actions: &mut Vec<DesktopAction>,
     ) {
-        let (go, back, _) = buttons(r);
+        let (go, back, cycle) = buttons(r);
         if go.contains(x, y) {
             self.submit_matrix(actions);
         } else if back.contains(x, y) {
             self.stop("");
         } else if let Some(form) = &mut self.matrix {
+            if cycle.contains(x, y) {
+                form.cycle();
+                return;
+            }
             if button(r).contains(x, y) {
                 form.transport_only = !form.transport_only;
                 return;
@@ -96,6 +121,7 @@ impl Snout {
             form.editing_room = true;
         } else {
             actions.push(DesktopAction::SnoutMatrix {
+                action: form.action,
                 protected: !form.transport_only,
                 server: core::mem::take(&mut form.server),
                 room: core::mem::take(&mut form.room),
@@ -111,7 +137,11 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, area: Rect, pal: &ThemePalette, form
     centered(
         canvas,
         Rect::new(area.x, server.y - 58, area.w, 16),
-        "Matrix viewer   Camera off   Mic muted",
+        match form.action {
+            MatrixAction::Join => "Join a call   Camera off   Mic muted",
+            MatrixAction::Wait => "Wait for a call   Camera off   Mic muted",
+            MatrixAction::Ring => "Ring the other member   Camera off   Mic muted",
+        },
         pal.text,
     );
     centered(

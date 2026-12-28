@@ -62,8 +62,17 @@ fn transport_path(body: &str) -> Result<&'static str, &'static str> {
 }
 
 fn sync_path(room: &str, since: Option<&str>, timeout: u16) -> Result<String, &'static str> {
+    sync_path_for(room, since, timeout, false)
+}
+
+pub(super) fn sync_path_for(
+    room: &str,
+    since: Option<&str>,
+    timeout: u16,
+    ringing: bool,
+) -> Result<String, &'static str> {
     matrix::room_path(room)?;
-    let filter = serde_json::json!({
+    let mut filter = serde_json::json!({
         "presence": {"types":[]}, "account_data": {"types":[]},
         "room": {
             "rooms": [room],
@@ -73,10 +82,25 @@ fn sync_path(room: &str, since: Option<&str>, timeout: u16) -> Result<String, &'
                 "lazy_load_members":false
             },
             "timeline": {"limit":100, "types":[MEMBER,MEMBER_MSC,"m.room.redaction",
-                calls::NOTICE,calls::DECLINE,"m.rtc.notification","m.rtc.decline",
                 "m.room.create","m.room.encryption","m.room.member",SLOT_EVENT,SLOT_MSC,LEGACY]}
         }
     });
+    let types = filter["room"]["timeline"]["types"]
+        .as_array_mut()
+        .ok_or(INVALID)?;
+    if ringing {
+        types.push(Value::from("m.room.encrypted"));
+    } else {
+        types.extend(
+            [
+                calls::NOTICE,
+                calls::DECLINE,
+                "m.rtc.notification",
+                "m.rtc.decline",
+            ]
+            .map(Value::from),
+        );
+    }
     let params = match since {
         None => String::from("full_state=true&use_state_after=true&set_presence=offline&timeout=0"),
         Some(cursor) => format!(

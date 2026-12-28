@@ -18,7 +18,9 @@ and Python packages. No container images are involved.
 - `tools/test_element_controls.py` exercises answering, declining and
   starting calls, including a remote rejection in Element. Use
   `--case answer`, `--case decline`, `--case start` or `--case reject`
-  to select one case.
+  to select one case. Add `--secure` to verify Megolm notifications and
+  declines in a private encrypted room. The guest pins the browser device
+  before either user rings.
 
 ## Prepare the host
 
@@ -69,12 +71,15 @@ py="$PWD/target/element-fixture/.venv/bin/python"
 "$py" -IBu tools/test_element_guest.py -a aarch64 --accel
 "$py" -IBu tools/test_element_guest.py -a aarch64 --accel --secure --chart --mic --rotate
 "$py" -IBu tools/test_element_controls.py -a aarch64 --accel
+"$py" -IBu tools/test_element_controls.py -a aarch64 --accel --secure
 ```
 
 Use `--accel` only for a matching host CPU. Use `--skip-build` only after
 building the same revision and target in release mode. A passing run writes
 `host.json`, `x86_64.json` or `aarch64.json` under `target/element-fixture`.
 Secure guest runs use `x86_64-secure.json` and `aarch64-secure.json`.
+Control runs write one report per case, for example
+`aarch64-controls-decline-secure.json`.
 These contain the versions, service digests, configuration hash, relative
 timings, normalized event and identity vectors, media observations and
 authorization routes. Failure reports show the last completed step and

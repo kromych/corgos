@@ -12,11 +12,12 @@ mod private;
 pub const HELP: &str = "       matrix HOST device DIR login @USER:SERVER | logout
        matrix HOST [--token FILE] device DIR init|show|renew
        matrix HOST [--token FILE] device DIR verify|forget @USER:SERVER DEVICE
-       matrix HOST --token FILE join-secure DIR ROOM_ID
+       matrix HOST --token FILE join-secure|start-secure|wait-secure DIR ROOM_ID
 Login creates a dedicated session in a new private directory. Use --token DIR/session
 for ordinary Matrix commands. Init publishes this device's public keys.
 Verify only after independently comparing the peer's fingerprints.
 Join-secure requires one verified Element peer in an encrypted room.
+Start-secure and wait-secure require two room members and one verified peer device.
 C then Y shares MJPEG camera video for up to 60 s. C stops it.
 M requests half-duplex mic for up to 60 s. Enter seriald's fresh four-digit code.
 M again mutes and releases the mic.";

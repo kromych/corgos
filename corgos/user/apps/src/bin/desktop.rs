@@ -995,14 +995,14 @@ fn run_snout_call(action: &DesktopAction, home: &str, pending: &mut Option<i32>)
                 let mode = if *answer { "--lan-answer" } else { "--lan-call" };
                 let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
             }
-            DesktopAction::SnoutMatrix { server, room, protected: true } => {
+            DesktopAction::SnoutMatrix { server, room, protected: true, action } => {
                 let dir = join_path(home, "matrix");
                 let token = join_path(&dir, "session");
-                let _ = posix::execve("/bin/snout", &["snout", "--matrix-join-secure", server, "--token", &token, &dir, room]);
+                let _ = posix::execve("/bin/snout", &["snout", action.option(true), server, "--token", &token, &dir, room]);
             }
-            DesktopAction::SnoutMatrix { server, room, protected: false } => {
+            DesktopAction::SnoutMatrix { server, room, protected: false, action } => {
                 let token = join_path(home, "matrix.token");
-                let _ = posix::execve("/bin/snout", &["snout", "--matrix-join", server, "--token", &token, room]);
+                let _ = posix::execve("/bin/snout", &["snout", action.option(false), server, "--token", &token, room]);
             }
             _ => {}
         }

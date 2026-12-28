@@ -1,6 +1,7 @@
 //! Element room-state profile. Plain membership only selects a candidate.
 //! Media keys must separately come from the pinned device over Olm.
 use crate::rtc::{
+    calls::{DECLINE, NOTICE},
     room::{Room, Time},
     service::{Account, Target},
 };
@@ -14,6 +15,37 @@ const WRONG: &str = "Matrix media key does not match this device and call";
 const ENCRYPTION: &str = "m.room.encryption";
 pub const KEYS: &str = "io.element.call.encryption_keys";
 pub const STABLE_KEYS: &str = "m.rtc.encryption_key";
+pub const ENCRYPTED: &str = "m.room.encrypted";
+
+pub struct Events {
+    pub messages: Vec<Value>,
+    pub timeline: Vec<Value>,
+}
+
+/// Claim exactly one signed one-time key for the pinned device. Verification
+/// of the key's signature belongs to Device::establish.
+pub fn claimed<'a>(doc: &'a Value, user: &str, device: &str) -> Result<&'a Value> {
+    let invalid = "no signed one-time key for the verified Matrix device";
+    if doc
+        .get("failures")
+        .is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()))
+    {
+        return Err(invalid);
+    }
+    let keys = doc["one_time_keys"][user][device]
+        .as_object()
+        .ok_or(invalid)?;
+    let (name, claim) = keys.iter().next().ok_or(invalid)?;
+    if keys.len() != 1
+        || !name
+            .strip_prefix("signed_curve25519:")
+            .is_some_and(|id| !id.is_empty())
+        || !claim.is_object()
+    {
+        return Err(invalid);
+    }
+    Ok(claim)
+}
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Profile {
@@ -43,8 +75,9 @@ impl Profile {
     // Validate the policy event before handing the remaining public state
     // to the same bounded reducer as ordinary calls. A policy change, even
     // to another supported algorithm, requires new consent.
-    pub fn apply(&mut self, room: &mut Room, mut doc: Value, time: Time) -> Result<Vec<Value>> {
+    pub fn apply(&mut self, room: &mut Room, mut doc: Value, time: Time) -> Result<Events> {
         let mut policy = self.encryption_event.clone();
+        let mut timeline = Vec::new();
         let initial = room.cursor.is_empty();
         if let Some(joined) = doc
             .pointer_mut("/rooms/join")
@@ -57,7 +90,7 @@ impl Profile {
             {
                 return Err("MatrixRTC snapshot exceeds limits");
             }
-            for section in ["state_after", "timeline"] {
+            for section in ["state_after", "timeline", "sticky", "msc4354_sticky"] {
                 let Some(rows) = joined
                     .get_mut(section)
                     .and_then(|s| s.get_mut("events"))
@@ -66,12 +99,15 @@ impl Profile {
                     continue;
                 };
                 let mut found = false;
-                for row in rows.iter() {
+                for row in rows.iter_mut() {
+                    if !row.is_object() || row.get("room_id").is_some_and(|id| id != &room.room) {
+                        return Err(POLICY);
+                    }
                     match row["type"].as_str() {
                         Some(ENCRYPTION) => {
                             let id = event(row, &room.room)?;
                             if found
-                                || (section == "timeline" && policy.is_none())
+                                || (section != "state_after" && policy.is_none())
                                 || policy.as_ref().is_some_and(|old| old != &id)
                             {
                                 return Err(POLICY);
@@ -89,13 +125,34 @@ impl Profile {
                         Some("m.rtc.member" | "org.matrix.msc4143.rtc.member") => {
                             return Err(POLICY)
                         }
+                        // Never pass a plaintext control into the ordinary
+                        // reducer. Decryption waits for the same batch's Olm
+                        // messages, including any new room session.
+                        Some(ENCRYPTED) if section != "state_after" => {
+                            if row.get("state_key").is_some() {
+                                return Err(POLICY);
+                            }
+                            timeline.push(row.take());
+                        }
                         _ => (),
                     }
                 }
                 if initial && section == "state_after" && !found {
                     return Err(POLICY);
                 }
-                rows.retain(|row| row["type"] != ENCRYPTION);
+                rows.retain(|row| {
+                    !row.is_null()
+                        && !matches!(
+                            row["type"].as_str(),
+                            Some(
+                                ENCRYPTION
+                                    | NOTICE
+                                    | DECLINE
+                                    | "m.rtc.notification"
+                                    | "m.rtc.decline"
+                            )
+                        )
+                });
             }
         }
         if policy.is_none() {
@@ -120,7 +177,10 @@ impl Profile {
         }
         room.apply(&doc, time, true)?;
         self.encryption_event = policy;
-        Ok(pending)
+        Ok(Events {
+            messages: pending,
+            timeline,
+        })
     }
 }
 

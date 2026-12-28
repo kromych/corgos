@@ -1,5 +1,5 @@
 use super::{
-    protection::{Peer, Profile, KEYS},
+    protection::{claimed, Peer, Profile, KEYS},
     rtc::{
         room::{Room, Time},
         service::{Account, Service, Target},
@@ -81,7 +81,10 @@ fn protected_calls_bind_every_key_to_the_verified_membership() {
     assert!(profile.apply(&mut room, batch, NOW).is_err());
     let mut batch = initial();
     batch["to_device"] = json!({"events":[{"type":"m.room.encrypted"}]});
-    assert_eq!(profile.apply(&mut room, batch, NOW).unwrap().len(), 1);
+    assert_eq!(
+        profile.apply(&mut room, batch, NOW).unwrap().messages.len(),
+        1
+    );
     let peer = selected(&room).unwrap();
     let key = corgos_net::pki::encode_base64(&[9; 32]);
     let media = json!({"index":7,"key":key});
@@ -118,6 +121,59 @@ fn protected_calls_bind_every_key_to_the_verified_membership() {
     row["origin_server_ts"] = json!(2000);
     profile.apply(&mut room, other, NOW).unwrap();
     assert!(selected(&room).unwrap() != peer);
+}
+
+#[test]
+fn ringing_sync_collects_ciphertexts_without_trusting_cleartext_signals() {
+    use super::rtc::{calls, sync_path_for};
+    let path = sync_path_for(ROOM, Some("cursor"), 750, true).unwrap();
+    assert!(path.contains("m.room.encrypted"));
+    assert!(!path.contains(calls::NOTICE));
+    assert!(!sync_path_for(ROOM, None, 0, false)
+        .unwrap()
+        .contains("m.room.encrypted"));
+    let mut profile = Profile::default();
+    let mut room = Room::new(ROOM);
+    let mut batch = initial();
+    let ctrl = json!({"type":calls::NOTICE, "event_id":"$forged","sender":USER,"origin_server_ts":1000,
+        "content":calls::notification("$call",1000)});
+    let cipher = json!({"type":"m.room.encrypted","event_id":"$cipher","sender":USER,
+        "content":{"algorithm":"m.megolm.v1.aes-sha2"}});
+    let joined = &mut batch["rooms"]["join"][ROOM];
+    for key in ["timeline", "sticky", "msc4354_sticky"] {
+        joined[key] = json!({"events":[ctrl,cipher]});
+    }
+    let events = profile.apply(&mut room, batch, NOW).unwrap();
+    assert_eq!(events.timeline, [cipher.clone(), cipher.clone(), cipher]);
+    assert!(room
+        .signals
+        .incoming(&room, "@bob:example.org", NOW.now)
+        .is_none());
+    let bad = json!({"next_batch":"changed","rooms":{"join":{ROOM:{"timeline":{"events":[
+        {"type":"m.room.encrypted","room_id":"!another:example.org"}]}}}}});
+    assert!(profile.apply(&mut room, bad, NOW).is_err());
+    assert_eq!(room.cursor, "element-1");
+}
+
+#[test]
+fn calls_claim_a_single_signed_one_time_key_for_the_verified_peer() {
+    let mut doc =
+        json!({"one_time_keys":{USER:{"CAM":{"signed_curve25519:123":{"key":"example"}}}}});
+    assert_eq!(claimed(&doc, USER, "CAM").unwrap()["key"], "example");
+    assert!(claimed(&doc, USER, "SECOND").is_err());
+    assert!(claimed(&doc, "@second:example.org", "CAM").is_err());
+    doc["failures"] = json!({"server":{}});
+    assert!(claimed(&doc, USER, "CAM").is_err());
+    doc["failures"] = json!({});
+    for bad in [
+        json!({}),
+        json!({"curve25519:one":{}}),
+        json!({"signed_curve25519:":{}}),
+        json!({"signed_curve25519:one":{},"signed_curve25519:two":{}}),
+    ] {
+        doc["one_time_keys"][USER]["CAM"] = bad;
+        assert!(claimed(&doc, USER, "CAM").is_err());
+    }
 }
 
 #[test]

@@ -5,12 +5,14 @@ use alloc::vec::Vec;
 use corgos_matrix_device::{Device, Store, VerifiedDevice};
 use corgos_net::matrix::MAX_LEASE_MS;
 use device::{matches_local, message, query};
-use protection::{Peer, Profile, KEYS, STABLE_KEYS};
+use protection::{Events, Peer, Profile, ENCRYPTED, KEYS, STABLE_KEYS};
 
 #[path = "media_keys.rs"]
 mod media_keys;
 #[path = "protection.rs"]
 mod protection;
+#[path = "ringing.rs"]
+mod ringing;
 use media_keys::Keys;
 
 const TRUST: &str = "verify the peer's Matrix device before joining";
@@ -20,22 +22,27 @@ const LOST: &str = "protected Matrix device or membership changed";
 struct Snapshot {
     room: Room,
     profile: Profile,
+    paired: bool,
+    pending: Vec<(room::Time, Value)>,
 }
 
 impl Snapshot {
-    fn new(room: &str) -> Self {
+    fn new(room: &str, paired: bool) -> Self {
         Self {
             room: Room::new(room),
             profile: Profile::default(),
+            paired,
+            pending: Vec::new(),
         }
     }
 
-    fn sync(&mut self, client: &Client<'_>, cursor: Option<&str>) -> Result<Batch> {
+    fn sync(&mut self, client: &Client<'_>, cursor: Option<&str>, ringing: bool) -> Result<Batch> {
         let initial = self.room.cursor.is_empty();
-        let mut path = sync_path(
+        let mut path = sync_path_for(
             &self.room.room,
             (!initial).then_some(self.room.cursor.as_str()),
-            1000,
+            if ringing { 500 } else { 1000 },
+            ringing,
         )?;
         if initial {
             if let Some(previous) = cursor {
@@ -54,39 +61,45 @@ impl Snapshot {
             Some(_) => return Err(LOST),
             None => Value::Null,
         };
-        let messages = self.profile.apply(
-            &mut self.room,
-            doc,
-            room::Time {
-                request,
-                now: now(),
-                wall: wall(),
-            },
-        )?;
-        Ok(Batch { messages, lists })
+        let time = room::Time {
+            request,
+            now: now(),
+            wall: wall(),
+        };
+        let events = self.profile.apply(&mut self.room, doc, time)?;
+        Ok(Batch {
+            events,
+            lists,
+            time,
+        })
     }
 }
 
 struct Batch {
-    messages: Vec<Value>,
+    events: Events,
     lists: Value,
+    time: room::Time,
 }
 
-struct Call {
+struct Channel {
     device: Device,
     store: Store,
-    binding: Peer,
     peer: VerifiedDevice,
-    keys: Keys,
     checked: u64,
 }
 
-impl Call {
+impl Channel {
     fn check_devices(&mut self, client: &Client<'_>, account: &Account) -> Result<()> {
         if !query(client, account)?.is_some_and(|key| matches_local(&key, &self.device)) {
             return Err(LOCAL);
         }
-        if !query(client, &self.binding.account)?.is_some_and(|key| self.device.is_trusted(&key)) {
+        let peer = Account {
+            user: self.peer.user_id().into(),
+            device: self.peer.device_id().into(),
+        };
+        if !query(client, &peer)?.is_some_and(|key| {
+            self.device.is_trusted(&key) && key.curve25519() == self.peer.curve25519()
+        }) {
             self.device
                 .revoke(self.peer.user_id(), self.peer.device_id());
             self.store.save(&self.device).map_err(message)?;
@@ -100,11 +113,14 @@ impl Call {
         &mut self,
         client: &Client<'_>,
         account: &Account,
-        room: &Room,
+        state: &mut Snapshot,
         batch: Batch,
-        active: bool,
+        mut active: Option<(&Peer, &mut Keys)>,
     ) -> Result<()> {
-        let mut changed = !active || now().saturating_sub(self.checked) > 30_000;
+        if state.paired && state.room.partner(&account.user)? != self.peer.user_id() {
+            return Err(LOST);
+        }
+        let mut changed = self.checked == 0 || now().saturating_sub(self.checked) > 30_000;
         for kind in ["left", "changed"] {
             if let Some(list) = batch.lists.get(kind) {
                 let entries = list.as_array().ok_or(LOST)?;
@@ -113,7 +129,7 @@ impl Call {
                 }
                 if entries
                     .iter()
-                    .any(|id| *id == account.user || *id == self.binding.account.user)
+                    .any(|id| *id == account.user || id == self.peer.user_id())
                 {
                     if kind == "left" {
                         return Err(LOST);
@@ -125,13 +141,11 @@ impl Call {
         if changed {
             self.check_devices(client, account)?;
         }
-        if batch.messages.is_empty() {
-            return Ok(());
-        }
-        // A dedicated, call-only device consumes only the selected peer's
-        // Olm messages. Advance other traffic without passing it to Snout.
-        for event in batch.messages {
-            if event["type"] != "m.room.encrypted"
+        let mut dirty = !batch.events.messages.is_empty();
+        // Advance only this dedicated device's session. Import direct room
+        // keys before considering encrypted notices in the same sync.
+        for event in batch.events.messages {
+            if event["type"] != ENCRYPTED
                 || event["sender"] != self.peer.user_id()
                 || event["content"]["sender_key"] != self.peer.curve25519()
             {
@@ -147,36 +161,112 @@ impl Call {
             {
                 return Err(LOST);
             }
+            if verified.event_type() == "m.room_key"
+                && verified.content()["room_id"] == state.room.room
+            {
+                self.device
+                    .import_room_key(&verified, &state.room.room)
+                    .map_err(message)?;
+            }
             // Pending keys from before our confirmed membership cannot
             // authorize this generation, even for a reused member ID.
-            if !active || !matches!(verified.event_type(), KEYS | STABLE_KEYS) {
-                continue;
+            if let Some((binding, keys)) = &mut active {
+                if matches!(verified.event_type(), KEYS | STABLE_KEYS) {
+                    let (index, key) = binding.media(
+                        &state.room.room,
+                        verified.event_type(),
+                        verified.content(),
+                    )?;
+                    keys.receive(index, key)?;
+                }
             }
-            let (index, key) =
-                self.binding
-                    .media(&room.room, verified.event_type(), verified.content())?;
-            self.keys.receive(index, key)?;
         }
-        // Nothing is released to the worker or acknowledged to the server
-        // until the receiving ratchet and next_batch have been saved together.
-        self.device
-            .set_cursor(&room.room, &room.cursor)
-            .map_err(message)?;
-        self.store.save(&self.device).map_err(message)
+        if state.paired && active.is_none() {
+            dirty |= self.signals(state, batch.time, batch.events.timeline)?;
+        }
+        // Nothing is presented, released to the worker or acknowledged
+        // until the receiving ratchets and next_batch are saved together.
+        if dirty {
+            self.device
+                .set_cursor(&state.room.room, &state.room.cursor)
+                .map_err(message)?;
+            self.store.save(&self.device).map_err(message)?;
+        }
+        Ok(())
     }
 
+    fn details(&self, account: &Account, room: &str, target: &Target) -> Result<()> {
+        pprintln!("Matrix video   Camera off   Mic muted");
+        pprintln!("Account  {}   Device  {}", account.user, account.device);
+        pprintln!("Room     {room}");
+        pprintln!(
+            "Peer     {}   Device  {}",
+            self.peer.user_id(),
+            self.peer.device_id()
+        );
+        pprintln!("Ed25519  {}", self.peer.ed25519());
+        pprintln!("Service  {}", target.service.signal);
+        if !target.service.via_home {
+            pprintln!(
+                "OpenID   {}",
+                target.service.element.as_deref().ok_or(BAD_TRANSPORT)?
+            );
+        }
+        pprintln!("Requires end-to-end protected media. Call membership is public to the room.");
+        pprintln!("Use a dedicated call device. Unrelated to-device events are discarded.");
+        Ok(())
+    }
+
+    fn bind(&self, room: &Room, account: &Account, target: &Target) -> Result<Peer> {
+        let binding = Peer::select(room, account, target, now())?;
+        if binding.account.user != self.peer.user_id()
+            || binding.account.device != self.peer.device_id()
+        {
+            return Err(LOST);
+        }
+        Ok(binding)
+    }
+
+    fn deliver(&mut self, client: &Client<'_>, encrypted: Value) -> Result<()> {
+        self.store.save(&self.device).map_err(message)?;
+        let path = format!(
+            "/_matrix/client/v3/sendToDevice/m.room.encrypted/{:016x}",
+            sys::random_word()
+        );
+        let body = json!({"messages":{self.peer.user_id():{self.peer.device_id():encrypted}}});
+        let receipt = client.put(&path, &body)?;
+        if !receipt.is_object() || receipt.get("errcode").is_some() {
+            return Err("encrypted key delivery unconfirmed");
+        }
+        Ok(())
+    }
+}
+
+struct Call {
+    channel: Channel,
+    binding: Peer,
+    keys: Keys,
+}
+
+impl Call {
     fn update(
         &mut self,
         call: &mut Membership<'_>,
         dir: &Directory,
         state: &mut Snapshot,
     ) -> Result<u64> {
-        let batch = state.sync(call.client, None)?;
+        let batch = state.sync(call.client, None, false)?;
         call.check(dir, &state.room)?;
         if Peer::select(&state.room, call.account, &call.target, now())? != self.binding {
             return Err(LOST);
         }
-        self.process(call.client, call.account, &state.room, batch, true)?;
+        self.channel.process(
+            call.client,
+            call.account,
+            state,
+            batch,
+            Some((&self.binding, &mut self.keys)),
+        )?;
         call.renew()?;
         call.check(dir, &state.room)
     }
@@ -255,7 +345,7 @@ fn pause(start: u64) {
     }
 }
 
-pub fn run(server: &str, room: &str, auth: &str, storage: &str) -> Result<String> {
+pub fn run(server: &str, room: &str, auth: &str, storage: &str, mode: &str) -> Result<String> {
     foreground()?;
     matrix::room_path(room)?;
     let client = Client { server, auth };
@@ -270,48 +360,78 @@ pub fn run(server: &str, room: &str, auth: &str, storage: &str) -> Result<String
         return Err(LOCAL);
     }
     let dir = client.directory()?;
-    let mut first = Snapshot::new(room);
-    first.sync(&client, None)?;
-    let (target, _) = dir.target(&first.room, &account, now(), None)?;
-    let binding = Peer::select(&first.room, &account, &target, now())?;
-    let peer = query(&client, &binding.account)?
-        .filter(|p| device.is_trusted(p))
-        .ok_or(TRUST)?;
-    pprintln!("Matrix video   Camera off   Mic muted");
-    pprintln!("Account  {}   Device  {}", account.user, account.device);
-    pprintln!("Room     {room}");
-    pprintln!("Peer     {}   Device  {}", peer.user_id(), peer.device_id());
-    pprintln!("Ed25519  {}", peer.ed25519());
-    pprintln!("Service  {}", target.service.signal);
-    if !target.service.via_home {
-        pprintln!(
-            "OpenID   {}",
-            target.service.element.as_deref().ok_or(BAD_TRANSPORT)?
-        );
-    }
-    pprintln!("Requires end-to-end protected media. Call membership is public to the room.");
-    pprintln!("Use a dedicated call device. Unrelated to-device events are discarded.");
-    device::confirm("Join this protected call?")?;
-    let mut state = Snapshot::new(room);
-    let batch = state.sync(&client, device.cursor(room))?;
-    if state.profile != first.profile
-        || dir.target(&state.room, &account, now(), None)?.0 != target
-        || Peer::select(&state.room, &account, &target, now())? != binding
-    {
-        return Err(LOST);
-    }
-    let mut protected = Call {
-        device,
-        store,
-        binding,
-        peer,
-        keys: Keys::default(),
-        checked: 0,
+    let paired = mode != "join-secure";
+    let mut state = Snapshot::new(room, paired);
+    let batch = state.sync(
+        &client,
+        if paired { device.cursor(room) } else { None },
+        paired,
+    )?;
+    let (mut channel, target, binding) = if paired {
+        let user = state.room.partner(&account.user)?;
+        let peer = device
+            .only_trusted(user)
+            .map_err(|_| "verify exactly one device for the other user")?;
+        let mut channel = Channel {
+            device,
+            store,
+            peer,
+            checked: 0,
+        };
+        channel.process(&client, &account, &mut state, batch, None)?;
+        match mode {
+            "wait-secure" => {
+                let (target, binding) = channel.wait(&client, &account, &dir, &mut state)?;
+                (channel, target, Some(binding))
+            }
+            "start-secure" => {
+                let target = channel.start(&client, &account, &dir, &mut state)?;
+                (channel, target, None)
+            }
+            _ => return Err(INVALID),
+        }
+    } else {
+        let (target, _) = dir.target(&state.room, &account, now(), None)?;
+        let binding = Peer::select(&state.room, &account, &target, now())?;
+        let peer = query(&client, &binding.account)?
+            .filter(|p| device.is_trusted(p))
+            .ok_or(TRUST)?;
+        let mut channel = Channel {
+            device,
+            store,
+            peer,
+            checked: 0,
+        };
+        channel.details(&account, room, &target)?;
+        device::confirm("Join this protected call?")?;
+        let policy = state.profile;
+        state = Snapshot::new(room, false);
+        let batch = state.sync(&client, channel.device.cursor(room), false)?;
+        if state.profile != policy
+            || dir.target(&state.room, &account, now(), None)?.0 != target
+            || channel.bind(&state.room, &account, &target)? != binding
+        {
+            return Err(LOST);
+        }
+        channel.process(&client, &account, &mut state, batch, None)?;
+        (channel, target, Some(binding))
     };
-    protected.process(&client, &account, &state.room, batch, false)?;
     foreground()?;
     let mut membership = Membership::new(&client, &account, room, target)?;
-    let result = protected.watch(&mut membership, &dir, &mut state);
+    let result = (|| {
+        let mut keys = Keys::default();
+        let binding = match binding {
+            Some(binding) => binding,
+            None => channel.ring(&mut membership, &dir, &mut state, &mut keys)?,
+        };
+        state.pending.clear();
+        Call {
+            channel,
+            binding,
+            keys,
+        }
+        .watch(&mut membership, &dir, &mut state)
+    })();
     if membership.leave().is_err() {
         if let Err(detail) = result {
             pprintln!("matrix: {detail}");

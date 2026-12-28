@@ -94,7 +94,12 @@ pub(super) fn confirm(
     })
 }
 
-fn send_event(client: &Client<'_>, room: &str, kind: &str, body: &Value) -> Result<String> {
+pub(super) fn send_event(
+    client: &Client<'_>,
+    room: &str,
+    kind: &str,
+    body: &Value,
+) -> Result<String> {
     let path = format!(
         "{}/send/{kind}/{:016x}",
         matrix::room_path(room)?,
@@ -105,7 +110,7 @@ fn send_event(client: &Client<'_>, room: &str, kind: &str, body: &Value) -> Resu
     Ok(receipt["event_id"].as_str().ok_or(INVALID)?.into())
 }
 
-fn recheck(call: &calls::Incoming, account: &Account, room: &Room) -> Result<()> {
+pub(super) fn recheck(call: &calls::Incoming, account: &Account, room: &Room) -> Result<()> {
     let message = match call.status(room, &account.user, now()) {
         Status::Active => return Ok(()),
         Status::Missed => "Missed Matrix call",
@@ -174,7 +179,12 @@ pub(super) fn wait(
 }
 
 impl Membership<'_> {
-    fn answer(&self, dir: &Directory, room: &Room, peer: &str) -> Result<Option<Target>> {
+    pub(super) fn answer(
+        &self,
+        dir: &Directory,
+        room: &Room,
+        peer: &str,
+    ) -> Result<Option<Target>> {
         if room.partner(&self.account.user)? != peer || room.open() {
             return Err(CHANGED);
         }

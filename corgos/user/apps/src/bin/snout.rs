@@ -16,14 +16,14 @@ mod preview;
 mod private;
 #[path = "snout/report.rs"]
 mod report;
-#[path = "snout/speaker.rs"]
-mod speaker;
 #[path = "snout/rtc.rs"]
 mod rtc;
-#[path = "snout/session.rs"]
-mod session;
 #[path = "snout/screen.rs"]
 mod screen;
+#[path = "snout/session.rs"]
+mod session;
+#[path = "snout/speaker.rs"]
+mod speaker;
 
 use alloc::vec;
 use corgos_abi::posix::{
@@ -131,9 +131,14 @@ fn usage() {
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID");
     #[cfg(feature = "matrix-device")]
-    pprintln!("       snout --matrix-join-secure HOST[:PORT] --token FILE DIR ROOM_ID");
+    {
+        pprintln!("       snout --matrix-join-secure HOST[:PORT] --token FILE DIR ROOM_ID");
+        pprintln!("       snout --matrix-start-secure|--matrix-wait-secure HOST[:PORT] --token FILE DIR ROOM_ID");
+    }
     pprintln!("       snout --matrix-calls --file SYNC_FILE ROOM_ID");
-    pprintln!("       snout --matrix-join|--matrix-start|--matrix-wait HOST[:PORT] --token FILE ROOM_ID");
+    pprintln!(
+        "       snout --matrix-join|--matrix-start|--matrix-wait HOST[:PORT] --token FILE ROOM_ID"
+    );
     pprintln!("Matrix video requires the local console. Camera off and mic muted at entry.");
     pprintln!("T toggles a generated chart in either mode when available. Q hangs up.");
     #[cfg(feature = "matrix-device")]
@@ -176,20 +181,39 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
         [opt] if camera == (0, 0) && opt == "--matrix-receive" => session::receive(),
         #[cfg(feature = "matrix-device")]
-        [opt, host, token, file, dir, room] if camera == (0, 0) && token == "--token"
-            && opt == "--matrix-join-secure" =>
-        {
-            posix::execve("/bin/matrix", &["matrix", host, "--token", file, "join-secure", dir, room]);
-            Err("cannot start Matrix client")
-        }
-        [opt, host, token, file, room] if camera == (0, 0) && token == "--token"
-            && matches!(opt.as_str(), "--matrix-join" | "--matrix-start" | "--matrix-wait" | "--matrix-calls") =>
+        [opt, host, token, file, dir, room]
+            if camera == (0, 0)
+                && token == "--token"
+                && matches!(
+                    opt.as_str(),
+                    "--matrix-join-secure" | "--matrix-wait-secure" | "--matrix-start-secure"
+                ) =>
         {
             let action = opt.trim_start_matches("--matrix-");
-            posix::execve("/bin/matrix", &["matrix", host, "--token", file, action, room]);
+            posix::execve(
+                "/bin/matrix",
+                &["matrix", host, "--token", file, action, dir, room],
+            );
+            Err("cannot start Matrix client")
+        }
+        [opt, host, token, file, room]
+            if camera == (0, 0)
+                && token == "--token"
+                && matches!(
+                    opt.as_str(),
+                    "--matrix-join" | "--matrix-start" | "--matrix-wait" | "--matrix-calls"
+                ) =>
+        {
+            let action = opt.trim_start_matches("--matrix-");
+            posix::execve(
+                "/bin/matrix",
+                &["matrix", host, "--token", file, action, room],
+            );
             Err("cannot start the Matrix client")
         }
-        [opt, flag, file, room] if camera == (0, 0) && opt == "--matrix-calls" && flag == "--file" => {
+        [opt, flag, file, room]
+            if camera == (0, 0) && opt == "--matrix-calls" && flag == "--file" =>
+        {
             posix::execve("/bin/matrix", &["matrix", "--file", file, "calls", room]);
             Err("cannot start the Matrix client")
         }

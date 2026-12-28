@@ -69,7 +69,7 @@ impl Call {
         let fresh = MediaKey::fresh(index);
         // A verified incoming Olm message established the session. Reply on
         // that same session instead of initiating a competing one.
-        if !self.device.has_session(&self.peer) {
+        if !self.channel.device.has_session(&self.channel.peer) {
             return Err(TRUST);
         }
         let mut content = json!({
@@ -78,21 +78,15 @@ impl Call {
             "media_key":{"index":index,"key":&*fresh.encoded},
             "keys":{"index":index,"key":&*fresh.encoded}
         });
-        let encrypted = self.device.encrypt(&self.peer, KEYS, &content);
+        let encrypted = self
+            .channel
+            .device
+            .encrypt(&self.channel.peer, KEYS, &content);
         for object in ["media_key", "keys"] {
             drop(client::secret(&mut content[object], "key")?);
         }
         let encrypted = encrypted.map_err(message)?;
-        self.store.save(&self.device).map_err(message)?;
-        let path = format!(
-            "/_matrix/client/v3/sendToDevice/m.room.encrypted/{:016x}",
-            sys::random_word()
-        );
-        let body = json!({"messages":{self.peer.user_id():{self.peer.device_id():encrypted}}});
-        let receipt = call.client.put(&path, &body)?;
-        if !receipt.is_object() || receipt.get("errcode").is_some() {
-            return Err("encrypted key delivery unconfirmed");
-        }
+        self.channel.deliver(call.client, encrypted)?;
         self.keys.pending = Some(fresh);
         // Allow the peer to install the new key before publishing with it.
         self.keys.activate = now() + 2000;
@@ -113,9 +107,9 @@ impl Call {
                 "rx",
                 call.room,
                 &self.binding.member,
-                self.peer.user_id(),
-                self.peer.device_id(),
-                self.peer.curve25519(),
+                self.channel.peer.user_id(),
+                self.channel.peer.device_id(),
+                self.channel.peer.curve25519(),
                 &self.binding.participant,
                 &rx.index.to_string(),
                 rx.raw(),
@@ -131,9 +125,9 @@ impl Call {
                     "tx",
                     call.room,
                     &call.member,
-                    self.device.user_id(),
-                    self.device.device_id(),
-                    &self.device.curve25519(),
+                    self.channel.device.user_id(),
+                    self.channel.device.device_id(),
+                    &self.channel.device.curve25519(),
                     identity,
                     &tx.index.to_string(),
                     tx.raw(),

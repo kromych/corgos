@@ -102,7 +102,9 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
     let auth = request::bearer(file)?;
     let path = match cmd {
         #[cfg(feature = "matrix-device")]
-        ["join-secure", dir, id] => return rtc::join::secure::run(server, id, &auth, dir),
+        [mode @ ("join-secure" | "start-secure" | "wait-secure"), dir, id] => {
+            return rtc::join::secure::run(server, id, &auth, dir, mode)
+        }
         ["rooms"] => String::from("/_matrix/client/v3/joined_rooms"),
         ["read", id] => format!("{}/messages?dir=b&limit=20", matrix::room_path(id)?),
         ["send", id] => return send(server, id, &auth),

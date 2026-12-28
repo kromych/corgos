@@ -326,8 +326,8 @@ pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canv
     let (toggle, save, lan) = buttons(r);
     let live = state.active();
     let ready = state.jpeg().is_some();
-    let labels = if state.matrix.is_some() {
-        ["Join [Enter]", "Back [Esc]", "", "Mode [F2]"]
+    let labels = if let Some(form) = &state.matrix {
+        [form.submit_label(), "Back [Esc]", "Next [F5]", "Mode [F6]"]
     } else if state.lan_peer.is_some() {
         ["Call [C]", "Answer [A]", "Back [Esc]", ""]
     } else {

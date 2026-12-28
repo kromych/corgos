@@ -53,7 +53,7 @@ fn reference(c: &Value) -> Option<&str> {
 }
 
 impl Signals {
-    pub(super) fn record(&mut self, event: &Value, time: Time) -> Result<(), &'static str> {
+    pub(crate) fn record(&mut self, event: &Value, time: Time) -> Result<(), &'static str> {
         let kind = match event["type"].as_str() {
             Some(kind @ (NOTICE | "m.rtc.notification" | DECLINE | "m.rtc.decline")) => kind,
             _ => return Ok(()),
