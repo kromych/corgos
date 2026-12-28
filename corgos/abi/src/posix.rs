@@ -651,6 +651,10 @@ pub enum PosixOp {
     UdpTryRecv = 130,
     /// One foreground playback stream. No raw mixer, input or volume RPCs.
     AudioStream = 131,
+    /// One explicitly authorized foreground microphone session.
+    Microphone = 132,
+    /// Private posixd to seriald one-shot confirmation.
+    SerialMicConsent = 133,
 }
 
 pub const PLAYBACK_OPEN: u64 = 1;

@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod capture;
 pub mod hda;
 pub mod mixer;
 pub mod mp3;

@@ -32,6 +32,8 @@ use libcorgo::{heap, sys, uprintln};
 
 #[path = "audiod/playback.rs"]
 mod playback;
+#[path = "audiod/microphone.rs"]
+mod microphone;
 
 const BDL_PERIODS: usize = 4;
 const PERIOD_BYTES: usize = 4096; // 1024 stereo 16-bit frames @ 48 kHz (~21.3 ms)
@@ -92,6 +94,7 @@ struct HdaHw {
     codec_addr: u8,
     codec_vendor: u32,
     paths: Vec<HdaOutputPath>,
+    microphone: Option<corgos_audio::capture::MicrophonePath>,
     stream_running: bool,
     irq_count: u64,
 }
@@ -155,6 +158,7 @@ impl HdaHw {
             codec_addr: 0,
             codec_vendor: 0,
             paths: Vec::new(),
+            microphone: None,
             stream_running: false,
             irq_count: 0,
         };
@@ -539,6 +543,7 @@ impl HdaHw {
             }
             let paths = find_output_paths(&widgets, afg_out_amp);
             if !paths.is_empty() {
+                self.microphone = corgos_audio::capture::find_microphone(&widgets);
                 return Some(paths);
             }
         }
@@ -793,6 +798,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut virtual_clock = VirtualClock::new(sys::clock_ns());
     let mut virtual_sink_buf = [0u8; PERIOD_BYTES];
     let mut playback = playback::Playback::default();
+    let mut microphone = microphone::Microphone::default();
 
     loop {
         let mut wait_items = [
@@ -812,7 +818,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let wait_count = if irq_notif != 0 { 2 } else { 1 };
         // When audio is queued, keep a 20 ms fallback wake for virtual sink or coalesced IRQs;
         // when idle with no queued audio, block indefinitely with zero CPU usage.
-        let timeout_ns = if playback.active() {
+        let timeout_ns = if playback.active() || microphone.active() {
             10_000_000
         } else if ring.queued_frames() > 0 {
             20_000_000
@@ -821,6 +827,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout_ns);
         playback.expire(&mut ring, &mut hw);
+        microphone.expire(&mut hw);
 
         if wait_count == 2 && wait_items[1].triggered_badge != 0 {
             if let Some(ref mut h) = hw {
@@ -847,6 +854,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
+                if msg.tag == corgos_abi::posix::PosixOp::Microphone as u64 {
+                    microphone.handle(&mut hw, &msg, reply_cap, scratch_va);
+                    continue;
+                }
                 if msg.tag == corgos_abi::posix::PosixOp::AudioStream as u64 {
                     playback.handle(&msg, reply_cap, scratch_va, &mut ring, &mut hw);
                     continue;
@@ -958,7 +969,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         rep.words[1] = ring.queued_frames() as u64;
                     }
                     AUDIO_OP_PROC_INFO => {
-                        let text = format_proc_audio(hw.as_ref(), &ring);
+                        let mut text = format_proc_audio(hw.as_ref(), &ring);
+                        text.push_str(if microphone.active() {
+                            "microphone: active\n"
+                        } else if hw.as_ref().is_some_and(|h| h.microphone.is_some()) {
+                            "microphone: closed\n"
+                        } else {
+                            "microphone: unavailable\n"
+                        });
                         let bytes = text.as_bytes();
                         let n = bytes.len().min(4096);
                         if shm0 != 0

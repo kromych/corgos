@@ -22,6 +22,8 @@ extern crate alloc;
 
 #[path = "seriald/lock.rs"]
 mod lock;
+#[path = "seriald/microphone.rs"]
+mod microphone;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -1327,6 +1329,7 @@ struct TtyMux {
     esc_meta_pending: bool,
     lock: corgos_elf_posix::console_lock::ConsoleLock<NUM_VTS>,
     attempt_deadline: Option<u64>,
+    mic: Option<microphone::Prompt>,
     ring: Option<InputShmRing>,
     vt_since: u64,
     is_fb: bool,
@@ -1345,6 +1348,7 @@ impl TtyMux {
             active_vt: ring.map_or(0, |r| r.console_vt().min(NUM_VTS - 1)),
             lock: corgos_elf_posix::console_lock::ConsoleLock::new(sys::clock_ns()),
             attempt_deadline: None,
+            mic: None,
             ring,
             vt_since: sys::clock_ns(),
             vt_generation: 0,
@@ -1361,6 +1365,9 @@ impl TtyMux {
             return;
         }
         let changed = new_vt != self.active_vt;
+        if changed {
+            self.end_mic();
+        }
         self.active_vt = new_vt;
         if changed {
             self.vt_since = sys::clock_ns();
@@ -1397,6 +1404,9 @@ impl TtyMux {
             }
             if !raw.is_empty() {
                 self.lock.activity(self.active_vt, sys::clock_ns());
+            }
+            if self.mic_input(raw) {
+                return;
             }
         }
         while let Some(b) = raw.pop_front() {
@@ -1651,7 +1661,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     break;
                 };
                 let op = msg.tag;
-                if op == PosixOp::SerialLock as u64 && !is_secondary {
+                if op == PosixOp::SerialMicConsent as u64 && !is_secondary {
+                    let reply = mux.mic_request(&msg);
+                    tx_dirty = true;
+                    let _ = sys::ipc_reply(reply_cap, &reply);
+                } else if op == PosixOp::SerialLock as u64 && !is_secondary {
                     let reply = mux.lock_request(&msg, scratch_va);
                     tx_dirty = true;
                     let _ = sys::ipc_reply(reply_cap, &reply);

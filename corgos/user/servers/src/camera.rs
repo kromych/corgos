@@ -40,7 +40,7 @@ pub(super) struct Owner {
     pub(super) pid: u32,
     aspace: CapId,
     login: u32,
-    uid: u32,
+    pub(super) uid: u32,
     pub(super) generation: u64,
 }
 

@@ -43,12 +43,14 @@ impl PosixState {
                 self.seat_locked = r.words[2] != 0;
                 self.check_camera_vt(r.words[1]);
                 self.check_playback_vt(r.words[1]);
+                self.check_microphone(Some(r.words[1]));
                 self.check_display_owner();
                 Ok(())
             }
             _ => {
                 self.cancel_camera();
                 self.cancel_playback();
+                self.microphone = None;
                 if let Some(owner) = self.display_pid {
                     self.release_display(owner);
                 }
@@ -101,6 +103,7 @@ impl PosixState {
     pub fn check_display_owner(&mut self) {
         self.check_camera_owner();
         self.check_playback_owner();
+        self.check_microphone(None);
         if let Some(pid) = self.display_pid {
             if !self.foreground_console(pid) {
                 self.release_display(pid);
@@ -110,6 +113,7 @@ impl PosixState {
 
     pub(crate) fn release_display(&mut self, pid: u32) {
         self.release_playback(pid);
+        self.release_microphone(pid);
         if self.display_pid != Some(pid) {
             return;
         }

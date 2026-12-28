@@ -1640,6 +1640,10 @@ fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
         let _ = sys::ipc_reply(reply_cap, &reply);
         return;
     }
+    if msg.tag == PosixOp::Microphone as u64 {
+        st.handle_microphone(pid, &msg, reply_cap);
+        return;
+    }
     if msg.tag == PosixOp::AudioStream as u64 {
         st.handle_playback(pid, &msg, reply_cap);
         return;
@@ -1704,6 +1708,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         state.service_console_lock(after, wait_items[0].triggered_badge & (1u64 << WAKE_LOCK_BIT) != 0);
         state.expire_camera(after);
         state.expire_playback(after);
+        state.expire_microphone(after);
         if state.has_timed_futexes() {
             state.expire_timed_futexes(after);
         }

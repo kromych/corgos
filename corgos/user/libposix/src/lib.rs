@@ -579,6 +579,8 @@ mod udp;
 pub use udp::UdpSocket;
 mod playback;
 pub use playback::{AudioStatus, AudioStream};
+mod microphone;
+pub use microphone::{MicStatus, Microphone};
 
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {

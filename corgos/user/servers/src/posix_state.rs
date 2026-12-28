@@ -279,6 +279,8 @@ mod session_lock;
 pub mod camera;
 #[path = "playback.rs"]
 mod playback;
+#[path = "microphone.rs"]
+mod microphone;
 
 /// Weak identities only. A controlling terminal must never hold a pipe open
 /// or delay EOF on disconnect. Pipe IDs are monotonic for the server lifetime.
@@ -615,6 +617,7 @@ pub struct PosixState {
     display_pid: Option<u32>,
     camera: Option<camera::Capture>,
     playback: Option<playback::Playback>,
+    microphone: Option<microphone::Capture>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
     console_lock: session_lock::ConsoleLock,
@@ -707,6 +710,7 @@ impl PosixState {
             display_pid: None,
             camera: None,
             playback: None,
+            microphone: None,
             vt_shell_pids: [0; NUM_VTS],
             console_lock: session_lock::ConsoleLock::new(),
             secondary_shell_pid: 0,
@@ -1036,6 +1040,10 @@ impl PosixState {
             best = Some(best.map_or(rem, |b| b.min(rem)));
         }
         if let Some(stream) = &self.playback {
+            let rem = stream.deadline.saturating_sub(now_ns).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        if let Some(stream) = &self.microphone {
             let rem = stream.deadline.saturating_sub(now_ns).max(1);
             best = Some(best.map_or(rem, |b| b.min(rem)));
         }

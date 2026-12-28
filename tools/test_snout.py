@@ -37,7 +37,7 @@ class Guest:
     prompt = b"corgos:/home/corgi$ "
 
     def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int,
-                 second: socket.socket | None = None):
+                 second: socket.socket | None = None, *, synthetic_input: bool = False):
         cfg = run.ARCH_CONFIG[arch]
         addr = f"192.168.100.{number}/{24 if number == 1 else 25}"
         esp, ovmf, disk = run.assemble_images(
@@ -67,6 +67,10 @@ class Guest:
             fds.append(second.fileno())
             cmd.extend(["-netdev", f"socket,id=net1,fd={second.fileno()}",
                         "-device", f"virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:35:0{number}"])
+        if synthetic_input:
+            # The built-in null backend cannot access host audio devices.
+            cmd.extend(["-audiodev", "none,id=quiet", "-device", "intel-hda",
+                        "-device", "hda-micro,audiodev=quiet"])
         cmd.extend(["-device", "virtio-rng-pci", "-nographic"])
         self.pending = b""
         self.proc = subprocess.Popen(cmd, cwd=ROOT, pass_fds=fds, stdin=subprocess.PIPE,
