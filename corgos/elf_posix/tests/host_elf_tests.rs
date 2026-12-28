@@ -301,6 +301,23 @@ fn freebsd_errno_and_metadata_use_native_field_sizes() {
 }
 
 #[test]
+fn freebsd_rfork_rejects_rfspawn_for_libc_vfork_fallback() {
+    use corgos_abi::posix::EINVAL;
+    use corgos_elf_posix::freebsd_abi::decode;
+    const RFSPAWN: u64 = 1 << 31;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut a = [0; 6];
+        for flags in [RFSPAWN, 0xffff_ffff_8000_0000, RFSPAWN | 0x14] {
+            a[0] = flags;
+            assert_eq!(decode(arch, 251, &mut a), Err(EINVAL));
+        }
+        a[0] = 0x14; // RFPROC | RFFDG is a separate, unsupported operation.
+        assert_eq!(decode(arch, 251, &mut a), Ok(LinuxSyscall::Unknown(251)));
+        assert_eq!(decode(arch, 66, &mut a), Ok(LinuxSyscall::Vfork));
+    }
+}
+
+#[test]
 fn freebsd_numbers_never_fall_through_to_linux() {
     use corgos_elf_posix::freebsd_abi::decode;
     for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {

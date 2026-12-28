@@ -186,6 +186,9 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             }
         }
         240 => NanoSleep,
+        // FreeBSD libc retries posix_spawn with vfork only on EINVAL.
+        // RFSPAWN is unsupported here and is invalid with any other flag.
+        251 if a[0] as u32 & (1 << 31) != 0 => return Err(EINVAL),
         326 => GetCwd,
         475 => Pread64,
         476 => Pwrite64,
