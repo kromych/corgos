@@ -48,7 +48,7 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
 pub use batch::BatchReader;
-pub use checkout::{CheckoutFile, CheckoutStamps};
+pub use checkout::{CheckoutBatch, CheckoutResult};
 pub use cli::USAGE;
 use color::Colors;
 pub use dispatch::{execute, execute_with_color, run};
@@ -349,18 +349,16 @@ pub trait Fs {
     /// all accepted writes, including on transfer failure. The transfer
     /// polls the supplied writer failure flag between network reads. The
     /// owner always joins the writer and returns its specific error.
-    fn checkout_during<T>(
+    fn checkout_during<'a, T>(
         &self,
-        files: &[CheckoutFile<'_>],
+        batch: &CheckoutBatch<'a, '_>,
         next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-    ) -> Result<(T, CheckoutStamps)>
+    ) -> Result<(T, CheckoutResult<'a>)>
     where
         Self: Sized,
     {
-        for file in files {
-            self.create(&file.path, &file.data, file.executable)?;
-        }
-        Ok((next(&|| false)?, alloc::vec![None; files.len()]))
+        let result = batch.write(self, |_| Ok(()))?;
+        Ok((next(&|| false)?, result))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.

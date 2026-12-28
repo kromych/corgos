@@ -405,29 +405,29 @@ impl Fs for Local {
         result
     }
 
-    fn checkout_during<T>(
+    fn checkout_during<'a, T>(
         &self,
-        files: &[corgos_git::CheckoutFile<'_>],
+        batch: &corgos_git::CheckoutBatch<'a, '_>,
         next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-    ) -> Result<(T, corgos_git::CheckoutStamps)> {
-        // The parent retains the mount anchor and the only checkout index.
-        // A complete tail fits one normal sync group. Flush the final file
-        // before reporting success, even when the next request failed.
+    ) -> Result<(T, corgos_git::CheckoutResult<'a>)> {
+        // Use the normal mount barrier and exclusive file creation. CorgOS
+        // lacks subsecond timestamps so only the byte count crosses fork.
         let write = |worker: Option<&dyn corgos_git::PackProducer>| {
-            for (i, f) in files.iter().enumerate() {
-                if let Some(w) = worker {
-                    w.advance(i)?;
-                }
-                self.create_file(&f.path, &f.data, f.executable, i + 1 == files.len())?;
-            }
-            Ok(())
+            batch
+                .write(self, |bytes| {
+                    if let Some(w) = worker {
+                        w.advance(bytes)?;
+                    }
+                    Ok(())
+                })
+                .map(|written| written.bytes)
         };
-        let value = pipeline::write_during(files.len(), write, next, || {
+        let (value, bytes) = pipeline::write_during(batch.file_count(), write, next, || {
             if let Some(progress) = self.clone_progress() {
                 progress.write_status(b"Writing verified files during fetch...\n");
             }
         })?;
-        Ok((value, vec![None; files.len()]))
+        Ok((value, corgos_git::CheckoutResult::without_stamps(bytes)))
     }
 
     fn checkout_files<T>(

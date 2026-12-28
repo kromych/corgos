@@ -163,8 +163,9 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
         rows = bytearray()
         for name, payload, names in (
             ("shared", b"shared data\n", [f"d{i // 128:02}/f{i:04}" for i in range(8192) if i != 8065]),
-            # The compressed pack fits a 1 MiB limit but this deferred file does not.
-            ("expanded", bytes((1 << 20) + 1), ["d63/f8065"]),
+            # The pack fits a 1 MiB limit. The decoded file exceeds even
+            # the old 4 MiB staging buffer and must still run on the worker.
+            ("expanded", bytes((4 << 20) + (64 << 10)), ["d63/f8065"]),
             ("last", b"last file\n", ["last"]),
         ):
             (repo / name).write_bytes(payload)
@@ -391,6 +392,9 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
                             timeout=600)
             assert b"DONE" in lines, lines[-8:]
             assert any(b"Writing verified files during fetch" in line for line in lines) == (name == "overlap")
+            # The repeated 12-byte blob counts once per path. Together
+            # with the larger file this takes the displayed total to 4.1 MiB.
+            assert b"(4.1 MiB checked out), 8193 files" in b"\n".join(lines), lines[-8:]
             assert head in command(f"corgit -C {name} rev-parse HEAD")
             assert samples["tree"] in command(f"corgit -C {name} write-tree", timeout=300)
             # Confirm data around the worker boundary and the final file.

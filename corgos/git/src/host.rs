@@ -313,19 +313,12 @@ impl Fs for Host {
         })
     }
 
-    fn checkout_during<T>(
+    fn checkout_during<'a, T>(
         &self,
-        files: &[corgos_git::CheckoutFile<'_>],
+        batch: &corgos_git::CheckoutBatch<'a, '_>,
         next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-    ) -> Result<(T, corgos_git::CheckoutStamps)> {
-        // One short batch, one worker. The ordinary checkout already
-        // owns its flush pool and the next pack can start delta workers.
-        let write = || -> Result<corgos_git::CheckoutStamps> {
-            files
-                .iter()
-                .map(|f| write_synced(&f.path, &f.data, f.executable))
-                .collect()
-        };
+    ) -> Result<(T, corgos_git::CheckoutResult<'a>)> {
+        let write = || batch.write(self, |_| Ok(()));
         let failed = AtomicBool::new(false);
         thread::scope(|scope| {
             let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || {

@@ -423,14 +423,26 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     };
     let first = git_input(&["hash-object", "-w", "--stdin"], b"first");
     let last = git_input(&["hash-object", "-w", "--stdin"], b"last");
-    // Fill the deferred writer's byte limit before the last file. Earlier
-    // queued paths must drain to the ordinary writer before this one.
-    let large = git_input(&["hash-object", "-w", "--stdin"], &vec![42; 4 << 20]);
+    // A direct link to a later path stays on the owner. Its regular
+    // suffix includes a file larger than the entire decoded blob cache,
+    // so the worker has to open its own pack reader.
+    let target = git_input(&["hash-object", "-w", "--stdin"], b"a8189");
+    let large = git_input(&["hash-object", "-w", "--stdin"], &vec![42; (8 << 20) + 1]);
     let mut entries = Vec::new();
     for i in 0..8192 {
-        let id = if i == 8190 { &large } else { &first };
-        writeln!(entries, "100644 blob {id}\ta{i:04}").unwrap();
+        let (mode, id) = match i {
+            7680 => ("120000", &target),
+            8189 => ("100755", &first),
+            8190 => ("100644", &large),
+            _ => ("100644", &first),
+        };
+        writeln!(entries, "{mode} blob {id}\ta{i:04}").unwrap();
     }
+    let mut repeated = entries.clone();
+    writeln!(repeated, "100644 blob {first}\tb0").unwrap();
+    let repeated_tree = git_input(&["mktree"], &repeated);
+    let repeated_tip = git_input(&["commit-tree", &repeated_tree], b"one response");
+
     writeln!(entries, "100644 blob {last}\tb0").unwrap();
     writeln!(entries, "100755 blob {first}\tb1").unwrap();
     let tree = git_input(&["mktree"], &entries);
@@ -458,8 +470,15 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     let cut = server.0.path.join("cut");
     // The first batch was accepted. Its worker is joined even when the
     // second response contains the entire pack but lacks its final flush.
+    assert_eq!(
+        fs::read_link(cut.join("a7680")).unwrap().to_str(),
+        Some("a8189")
+    );
     assert_eq!(fs::read(cut.join("a8189")).unwrap(), b"first");
-    assert_eq!(fs::metadata(cut.join("a8190")).unwrap().len(), 4 << 20);
+    assert_eq!(
+        fs::metadata(cut.join("a8190")).unwrap().len(),
+        (8 << 20) + 1
+    );
     assert_eq!(fs::read(cut.join("a8191")).unwrap(), b"first");
     server.1.exchanges.clear();
     server.1.collide = true;
@@ -480,6 +499,23 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
         assert!(!collision.join(name).exists(), "{name}");
         assert!(!cut.join(name).exists(), "{name}");
     }
+
+    // No second request if all remaining paths reuse earlier blobs.
+    // The owner must still drain the pending suffix before publishing.
+    server.1 = Session::default();
+    server.0.git(&[
+        "-C",
+        "server",
+        "update-ref",
+        "refs/heads/main",
+        &repeated_tip,
+    ]);
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "reused"])
+        .unwrap();
+    assert_eq!(server.1.exchanges.len(), 3);
+    assert_eq!(fs::read(server.0.path.join("reused/b0")).unwrap(), b"first");
+    assert!(server.git("reused", &["status", "--porcelain"]).is_empty());
 }
 
 #[test]

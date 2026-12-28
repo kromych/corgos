@@ -10,7 +10,6 @@ use crate::{
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    string::String,
     sync::Arc,
     vec::Vec,
 };
@@ -150,97 +149,93 @@ impl Ready {
     }
 }
 
-/// A regular file from an already verified tip pack. Symlinks and
-/// submodules always use the owner's synchronous path checks.
-pub struct CheckoutFile<'a> {
-    pub path: String,
-    pub data: Vec<u8>,
-    pub executable: bool,
-    rel: &'a str,
+/// The regular-file suffix of a verified tip batch. Borrow the path list
+/// and pack metadata, never a writable repository or a transport cursor.
+pub struct CheckoutBatch<'a, 'b> {
+    paths: &'b [(&'a str, u32, Oid)],
+    dest: &'b str,
+    dir: &'b str,
+    ready: &'b Ready,
+    source: &'b BTreeMap<Oid, Option<Oid>>,
+    budget: usize,
 }
 
-pub type CheckoutStamps = Vec<Option<[u32; 10]>>;
-
-fn stamp<'a>(
-    fs: &impl Fs,
-    stats: &mut index::Stats<'a>,
-    rel: &'a str,
-    path: &str,
-    executable: bool,
-    len: usize,
-    value: Option<[u32; 10]>,
-) -> Result<()> {
-    // A path replacement must not stamp another file as matching the blob.
-    if let Some(stamp) = value {
-        let mode = if executable { 0o100755 } else { 0o100644 };
-        if stamp[6] == mode && stamp[9] as usize == len && fs.index_stat(path)? == Some(stamp) {
-            stats.insert(rel, stamp);
-        }
-    }
-    Ok(())
-}
-
+/// Committed file bytes and any reliable index stamps from one writer.
 #[derive(Default)]
-struct Tail<'a> {
-    files: Vec<CheckoutFile<'a>>,
-    bytes: usize,
+pub struct CheckoutResult<'a> {
+    stats: index::Stats<'a>,
+    pub bytes: usize,
 }
 
-impl<'a> Tail<'a> {
-    // With no transfer to overlap, keep using the checkout's writer and
-    // its existing flush workers, including when the byte budget fills.
-    fn flush(
-        &mut self,
-        fs: &impl Fs,
-        stats: &mut index::Stats<'a>,
-        create: &mut crate::IndexedWriter<'_>,
-    ) -> Result<()> {
-        for file in self.files.drain(..) {
-            let value = create(&file.path, &file.data, file.executable)?;
-            file.stamp(fs, stats, value)?;
+impl CheckoutResult<'_> {
+    /// For a process worker on a filesystem without reliable timestamps.
+    pub fn without_stamps(bytes: usize) -> Self {
+        Self {
+            bytes,
+            ..Default::default()
         }
-        self.bytes = 0;
-        Ok(())
+    }
+}
+
+impl<'a> CheckoutBatch<'a, '_> {
+    pub fn file_count(&self) -> usize {
+        self.paths.len()
     }
 
-    fn finish<T>(
-        &mut self,
+    /// Open independent readers for previously verified packs. Decode,
+    /// charge and create in order, with the normal adapter flush barrier.
+    pub fn write(
+        &self,
         fs: &impl Fs,
-        stats: &mut index::Stats<'a>,
-        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-    ) -> Result<T> {
-        if self.files.is_empty() {
-            return next(&|| false);
-        }
-        let (result, stamps) = fs.checkout_during(&self.files, next)?;
-        if stamps.len() != self.files.len() {
-            return Err(Error::Io);
-        }
-        for (file, value) in self.files.drain(..).zip(stamps) {
-            file.stamp(fs, stats, value)?;
-        }
-        self.bytes = 0;
+        mut progress: impl FnMut(usize) -> Result<()>,
+    ) -> Result<CheckoutResult<'a>> {
+        let repo = Repository {
+            fs,
+            dir: self.dir.into(),
+            packs: Default::default(),
+            shallow: Default::default(),
+            io: Default::default(),
+        };
+        let mut result = CheckoutResult::default();
+        let mut left = self.budget;
+        fs.checkout_with_stats(&join(self.dir, "config"), |create| {
+            repo.checkout_entries(
+                self.paths.iter().copied(),
+                self.ready,
+                self.source,
+                &mut |rel, mode, blob| {
+                    let data = crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut left)?;
+                    progress(self.budget - left)?;
+                    let path = join(self.dest, rel);
+                    create_regular(fs, create, &mut result.stats, rel, &path, mode, data)
+                },
+            )
+        })?;
+        result.bytes = self.budget - left;
         Ok(result)
     }
 }
 
-impl<'a> CheckoutFile<'a> {
-    fn stamp(
-        &self,
-        fs: &impl Fs,
-        stats: &mut index::Stats<'a>,
-        value: Option<[u32; 10]>,
-    ) -> Result<()> {
-        stamp(
-            fs,
-            stats,
-            self.rel,
-            &self.path,
-            self.executable,
-            self.data.len(),
-            value,
-        )
+fn create_regular<'a>(
+    fs: &impl Fs,
+    create: &mut crate::IndexedWriter<'_>,
+    stats: &mut index::Stats<'a>,
+    rel: &'a str,
+    path: &str,
+    mode: u32,
+    data: &[u8],
+) -> Result<()> {
+    let value = create(path, data, mode == 0o100755)?;
+    // A path replacement must not stamp another file as matching the blob.
+    if let Some(stamp) = value {
+        if stamp[6] == mode
+            && stamp[9] as usize == data.len()
+            && fs.index_stat(path)? == Some(stamp)
+        {
+            stats.insert(rel, stamp);
+        }
     }
+    Ok(())
 }
 
 type Fetch<'a, R> = dyn FnMut(&mut R, &[Oid], &dyn Fn() -> bool) -> Result<Ready> + 'a;
@@ -281,8 +276,17 @@ impl<F: Fs> Repository<'_, F> {
         }
         drop(progress);
         let mut stats = index::Stats::new();
-        let mut tail = Tail::default();
+        let mut pending = Vec::new();
+        let dir = self.dir.clone();
+        let fs = self.fs;
         let mut previous = "";
+        let mut parents = |rel| -> Result<()> {
+            for parent in tree::new_parents(rel, previous) {
+                fs.mkdir(&join(dest, parent))?;
+            }
+            previous = rel;
+            Ok(())
+        };
         let mut bytes = MAX_CHECKOUT_BYTES;
         let mut done = 0;
         let encoded = self
@@ -308,88 +312,91 @@ impl<F: Fs> Repository<'_, F> {
                             .collect::<BTreeSet<_>>()
                             .into_iter()
                             .collect();
-                        if !ids.is_empty() {
-                            drop(ready);
-                            ready = tail.finish(self.fs, &mut stats, |failed| {
-                                request(self, &ids, failed)
-                            })?;
+                        let batch = CheckoutBatch {
+                            paths: &pending,
+                            dest,
+                            dir: &dir,
+                            ready: &ready,
+                            source: &source,
+                            budget: bytes,
+                        };
+                        let mut next = |failed: &dyn Fn() -> bool| {
+                            if ids.is_empty() {
+                                Ok(None)
+                            } else {
+                                request(self, &ids, failed).map(Some)
+                            }
+                        };
+                        let (new, written) = if pending.is_empty() {
+                            (next(&|| false)?, CheckoutResult::default())
+                        } else if ids.is_empty() {
+                            (None, batch.write(fs, |_| Ok(()))?)
+                        } else {
+                            fs.checkout_during(&batch, next)?
+                        };
+                        done += pending.len();
+                        pending.clear();
+                        stats.extend(written.stats);
+                        bytes = bytes.checked_sub(written.bytes).ok_or(Error::TooLarge)?;
+                        if let Some(new) = new {
+                            ready = new;
                             let pack = ready.pack.ok_or(Error::Invalid("missing tip pack"))?;
                             for id in ids {
                                 source.insert(id, Some(pack));
                             }
                         }
                     }
-                    tail.flush(self.fs, &mut stats, create)?;
-                    // The writer may overlap only a suffix of regular files
-                    // from the previous pack with the next fetch. Stop at
-                    // every link or submodule and before publishing the index.
-                    let defer = if remaining.len() > 0 {
+                    // Only regular files from verified tip responses can
+                    // run ahead. Links, submodules and objects from the
+                    // original checkout store stay with the owner.
+                    let defer = if remaining.len() > 0 && ready.pack.is_some() {
                         paths
                             .clone()
                             .rev()
-                            .take(128)
-                            .take_while(|(_, mode, _)| matches!(mode, 0o100644 | 0o100755))
+                            .take_while(|(_, mode, id)| {
+                                matches!(mode, 0o100644 | 0o100755)
+                                    && matches!(source.get(id), Some(Some(_)))
+                            })
                             .count()
                     } else {
                         0
                     };
-                    let cutoff = done + count - defer;
                     let mut progress = Meter::new(self.fs.clone_progress(), "Checking out files");
-                    self.checkout_entries(paths, &ready, &source, &mut |rel, mode, blob| {
-                        progress.count(done, files.len());
-                        done += 1;
-                        for parent in tree::new_parents(rel, previous) {
-                            self.fs.mkdir(&join(dest, parent))?;
-                        }
-                        previous = rel;
-                        let path = join(dest, rel);
-                        if mode == 0o160000 {
-                            // Retain one excess entry to reject an oversized
-                            // recursive clone without storing unbounded work.
-                            if link_count <= crate::submodule::MAX_MODULES {
-                                links.push((rel.into(), files[rel].1));
-                            }
-                            link_count += 1;
-                            return self.fs.mkdir(&path);
-                        }
-                        let data =
-                            crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut bytes)?;
-                        if mode == 0o120000 {
-                            self.create_link(dest, rel, &path, data, &files)?;
-                        } else {
-                            let executable = mode == 0o100755;
-                            let mut saved = Vec::new();
-                            if done > cutoff
-                                && tail.bytes + data.len() <= 4 << 20
-                                && saved.try_reserve_exact(data.len()).is_ok()
-                                && tail.files.try_reserve(1).is_ok()
-                            {
-                                saved.extend_from_slice(data);
-                                tail.bytes += data.len();
-                                tail.files.push(CheckoutFile {
-                                    path,
-                                    data: saved,
-                                    executable,
-                                    rel,
-                                });
-                            } else {
-                                if !tail.files.is_empty() {
-                                    tail.flush(self.fs, &mut stats, create)?;
+                    self.checkout_entries(
+                        paths.clone().take(count - defer),
+                        &ready,
+                        &source,
+                        &mut |rel, mode, blob| {
+                            progress.count(done, files.len());
+                            done += 1;
+                            parents(rel)?;
+                            let path = join(dest, rel);
+                            if mode == 0o160000 {
+                                // Retain one excess entry to reject an oversized
+                                // recursive clone without storing unbounded work.
+                                if link_count <= crate::submodule::MAX_MODULES {
+                                    links.push((rel.into(), files[rel].1));
                                 }
-                                let value = create(&path, data, executable)?;
-                                stamp(
-                                    self.fs,
-                                    &mut stats,
-                                    rel,
-                                    &path,
-                                    executable,
-                                    data.len(),
-                                    value,
+                                link_count += 1;
+                                return self.fs.mkdir(&path);
+                            }
+                            let data =
+                                crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut bytes)?;
+                            if mode == 0o120000 {
+                                self.create_link(dest, rel, &path, data, &files)?;
+                            } else {
+                                create_regular(
+                                    self.fs, create, &mut stats, rel, &path, mode, data,
                                 )?;
                             }
-                        }
-                        Ok(())
-                    })?;
+                            Ok(())
+                        },
+                    )?;
+                    pending.try_reserve(defer).map_err(|_| Error::OutOfMemory)?;
+                    for entry @ (rel, _, _) in paths.skip(count - defer) {
+                        parents(rel)?;
+                        pending.push(entry);
+                    }
                 }
                 Ok(index::encode_cached(&files, &stats))
             })?;

@@ -17,6 +17,7 @@ const FAILED: Error = Error::IoDuring("waiting for the pack receiver");
 
 struct Shared {
     written: AtomicUsize,
+    progress_ns: AtomicU64,
     scanned: AtomicUsize,
     complete: AtomicU8,
     argument: AtomicU64,
@@ -114,6 +115,7 @@ impl PackProducer for Receiver {
                 return Err(FAILED);
             }
             self.next_check.set(now.saturating_add(SECOND));
+            self.shared.progress_ns.store(now, Ordering::Release);
         }
         self.shared.written.store(written, Ordering::Release);
         Ok(())
@@ -139,10 +141,21 @@ impl PackProducer for Receiver {
 struct Scanner {
     pid: Cell<i32>,
     deadline: u64,
+    checkout: bool,
     shared: Page<Shared>,
 }
 
 impl Scanner {
+    // A full checkout batch can take longer than the old 120-second
+    // suffix deadline on slow storage. Keep the stall bound and enforce
+    // the same overall deadline as for an incoming pack.
+    fn expired(&self, now: u64) -> bool {
+        now >= self.deadline
+            || (self.checkout
+                && now.saturating_sub(self.shared.progress_ns.load(Ordering::Acquire))
+                    >= 120 * SECOND)
+    }
+
     fn reap(&self) -> Result<bool> {
         let pid = self.pid.get();
         loop {
@@ -168,7 +181,7 @@ impl PackConsumer for Scanner {
         // The next pack's receiver may have forked. It can read this
         // page but has no authority to wait for or signal its sibling.
         match self.shared.complete.load(Ordering::Acquire) {
-            PENDING => sys::clock_ns() >= self.deadline,
+            PENDING => self.expired(sys::clock_ns()),
             SUCCESS => false,
             _ => true,
         }
@@ -193,7 +206,7 @@ impl PackConsumer for Scanner {
                 }
                 check = now.saturating_add(SECOND / 4);
             }
-            if now >= self.deadline {
+            if self.expired(now) {
                 return Err(Error::IoDuring(
                     "waiting for the pack receiver (deadline exceeded)",
                 ));
@@ -218,25 +231,29 @@ impl Drop for Scanner {
 }
 
 pub(super) fn split() -> Option<PackSplit> {
-    spawn_worker(stream_seconds("git-upload-pack") + 5, 2)
+    spawn_worker(false)
 }
 
 /// A verified batch can use the same producer lifecycle and error
-/// reporting as an incoming pack. Here the progress counter counts files.
+/// reporting as an incoming pack. Only a final, successful byte count is charged.
 /// A child writes regular files only and never touches the transport.
 pub(super) fn write_during<T>(
     count: usize,
-    write: impl FnOnce(Option<&dyn PackProducer>) -> Result<()>,
+    write: impl FnOnce(Option<&dyn PackProducer>) -> Result<usize>,
     next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     started: impl FnOnce(),
-) -> Result<T> {
+) -> Result<(T, usize)> {
     // Do not spend the last process slot on a small write. The next
     // response may itself want a receiver or delta workers.
-    let split = if count >= 16 { spawn_worker(120, 4) } else { None };
+    let split = if count >= 16 {
+        spawn_worker(true)
+    } else {
+        None
+    };
     match split {
         Some(PackSplit::Receiving(worker)) => {
             let result = write(Some(&*worker));
-            worker.finish(count, result)
+            worker.finish(result.as_ref().copied().unwrap_or(0), result.map(drop))
         }
         Some(PackSplit::Scanning(worker)) => {
             started();
@@ -244,19 +261,21 @@ pub(super) fn write_during<T>(
             // Reap on both success and error, so no more files can appear
             // after the owner reports a failed transfer.
             match worker.available(usize::MAX) {
-                Ok((n, true)) if n == count => result,
+                Ok((bytes, true)) => result.map(|value| (value, bytes)),
                 Err(e) if !matches!(e, Error::Io | Error::IoDuring(_)) => Err(e),
                 _ => Err(Error::IoDuring("writing verified checkout files")),
             }
         }
         None => {
-            write(None)?;
-            next(&|| false)
+            let bytes = write(None)?;
+            Ok((next(&|| false)?, bytes))
         }
     }
 }
 
-fn spawn_worker(seconds: u64, slots: u32) -> Option<PackSplit> {
+fn spawn_worker(checkout: bool) -> Option<PackSplit> {
+    let slots = if checkout { 4 } else { 2 };
+    let seconds = stream_seconds("git-upload-pack") + 5;
     let info = sys::sysinfo().ok()?;
     let limits = posix::get_user_limits(posix::getuid()).ok()?;
     // A tight memory cap should go to the index and decoder, not to
@@ -275,6 +294,7 @@ fn spawn_worker(seconds: u64, slots: u32) -> Option<PackSplit> {
     }
     let shared = Page::new(Shared {
         written: AtomicUsize::new(0),
+        progress_ns: AtomicU64::new(sys::clock_ns()),
         scanned: AtomicUsize::new(0),
         complete: AtomicU8::new(PENDING),
         argument: AtomicU64::new(0),
@@ -290,6 +310,7 @@ fn spawn_worker(seconds: u64, slots: u32) -> Option<PackSplit> {
         pid if pid > 0 => Some(PackSplit::Scanning(Box::new(Scanner {
             pid: Cell::new(pid),
             deadline,
+            checkout,
             shared,
         }))),
         _ => None,

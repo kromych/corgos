@@ -254,9 +254,9 @@ On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also
 
 A working clone can reuse up to 8,192 blobs decoded while indexing and resolving deltas. The cache holds up to 8 MiB of file data. CorgOS keeps the blobs decoded in the parent process. A full clone verifies the pack and its object graph before writing the working tree.
 
-With `--filter=blob:none`, Corgit verifies the checkout tree once and requests missing blobs in batches grouped by checkout path. Each batch can go to disk as soon as its pack passes verification. While the next pack arrives, a worker can write the last regular files of a verified batch. The limit is 128 files or 4 MiB, whichever comes first. CorgOS falls back to serial writes for small groups or if a worker is unavailable. If a later batch fails, an incomplete directory may contain files from earlier verified batches. Corgit publishes the checkout index and refs only after all batches succeed.
+With `--filter=blob:none`, Corgit verifies the checkout tree once. It groups up to 8,192 paths per request and asks for each missing blob once. After a pack passes verification, a worker can read and write the regular files at the end of the batch while the next pack arrives. If a batch contains only regular files from verified tip packs, all of them can overlap the next transfer. The main process handles directories, symbolic links and submodules. CorgOS writes serially for small groups or if a worker is unavailable.
 
-If the checkout writer reports a failure, Corgit stops the next fetch before sending it or when the next response bytes arrive. A blocked network read still uses the transport timeout. Corgit waits for the writer to exit and reports its filesystem error.
+If a checkout write fails, Corgit stops the next fetch before sending it or when the next response bytes arrive. A blocked network read still uses the transport timeout. Corgit waits for the writer to exit and reports its filesystem error. A failed clone may leave files from earlier verified batches. Corgit publishes the index and refs only after all batches succeed.
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
@@ -286,7 +286,7 @@ The SSH guest test sets the OpenSSH `RekeyLimit` to 256 KiB for the default clon
 
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
 
-The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree and file contents on both sides of the worker boundary, then repeats with a 128 MiB memory limit to verify the serial path. A third clone hits a 1 MiB file size limit in the writer. It must report the limit and leave no worker, partial file, staging lock, index or published ref.
+The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree, a file larger than 4 MiB and the checkout byte count including repeated blobs, then repeats with a 128 MiB memory limit to verify the serial path. A third clone hits a 1 MiB file size limit in the writer. It must report the limit and leave no worker, partial file, staging lock, index or published ref.
 
 The `--partial` test starts with one commit, deepens the clone and then retrieves the remaining history. It checks the requested blob IDs, offline reuse and branch switches. A simulated HTTP 503 leaves the original checkout intact. The test also checks that automatic requests never reuse an authorization header.
 
