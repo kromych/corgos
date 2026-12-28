@@ -376,6 +376,9 @@ impl<F: Fs> Repository<'_, F> {
                 break;
             }
             budget -= obj.data.len();
+            if self.is_shallow(tip)? {
+                break;
+            }
             let mut first = None;
             links(&obj, |id, kind| {
                 if kind == Kind::Commit && first.is_none() {
@@ -410,6 +413,9 @@ impl<F: Fs> Repository<'_, F> {
                 return Err(INVALID_LINK);
             }
             bytes = bytes.checked_sub(obj.data.len()).ok_or(Error::TooLarge)?;
+            if self.is_shallow(id)? {
+                continue;
+            }
             links(&obj, |child, kind| {
                 if kind == Kind::Commit {
                     if pending.len() >= MAX_NODES {

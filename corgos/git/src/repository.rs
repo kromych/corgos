@@ -1,9 +1,10 @@
 use super::{join, require, text, Entry, Error, Fs, Kind, Oid, Result};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 
 pub struct Repository<'a, F> {
     pub(crate) fs: &'a F,
     pub(crate) dir: String,
+    pub(crate) shallow: core::cell::OnceCell<BTreeSet<Oid>>,
     pub(crate) packs: core::cell::OnceCell<super::pack::Packs>,
 }
 
@@ -32,6 +33,7 @@ impl<'a, F: Fs> Repository<'a, F> {
             fs,
             dir,
             packs: core::cell::OnceCell::new(),
+            shallow: core::cell::OnceCell::new(),
         };
         for sub in ["objects", "objects/pack", "refs", "refs/heads", "refs/tags"] {
             fs.mkdir(&join(&repo.dir, sub))?;
@@ -54,6 +56,7 @@ impl<'a, F: Fs> Repository<'a, F> {
             fs,
             dir,
             packs: core::cell::OnceCell::new(),
+            shallow: core::cell::OnceCell::new(),
         };
         for sub in ["refs", "objects"] {
             require(fs, &join(&repo.dir, sub), Entry::Directory)?;
@@ -106,6 +109,25 @@ impl<'a, F: Fs> Repository<'a, F> {
             }
         }
         bare.ok_or(Error::Unsupported("missing core.bare setting"))
+    }
+
+    /// Shallow commits are roots for history walks. Keep the original commit
+    /// bytes intact, including parent lines used by object verification.
+    pub(crate) fn is_shallow(&self, id: Oid) -> Result<bool> {
+        Ok(self.shallow_commits()?.contains(&id))
+    }
+
+    pub(crate) fn shallow_commits(&self) -> Result<&BTreeSet<Oid>> {
+        if self.shallow.get().is_none() {
+            let mut roots = BTreeSet::new();
+            if let Some(data) = self.optional("shallow", 41 * super::index::MAX_NODES)? {
+                for line in text(&data)?.lines() {
+                    roots.insert(line.parse()?);
+                }
+            }
+            self.shallow.set(roots).map_err(|_| Error::Io)?;
+        }
+        self.shallow.get().ok_or(Error::Io)
     }
 
     pub(crate) fn current_tree(&self, id: Oid) -> Result<Oid> {

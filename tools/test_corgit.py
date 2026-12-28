@@ -14,15 +14,17 @@ import threading
 import time
 
 from fixture_tls import certificates
+from test_corgit_static import StaticHandler, prepare_static
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # The first upstream Linux commit is a complete repository with no parents.
 LINUX = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"
 CLONE_RESPONSE_LIMIT = 32 * 1024 ** 3 + 8  # Pack and v0 NAK packet
+STACK_REQUESTS = 224  # Keep the complete reply within expect()'s 16 KiB buffer.
 
 
-class Handler(http.server.BaseHTTPRequestHandler):
+class Handler(StaticHandler):
     def log_message(self, *_):
         pass
 
@@ -33,7 +35,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
-        match = re.fullmatch(r"/(src|cut|sink|large|stream|short|quota)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        if self.path == "/static.pack" or self.path.startswith("/static.git/"):
+            return self.serve_static(discovery)
+        match = re.fullmatch(r"/(src|cut|sink|large|stream|short|quota|v2)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
         if not match or bool(match[2]) != discovery:
             return self.send_error(404)
         if match[1] == "sink":
@@ -46,6 +50,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         service = match[3] + "-pack"
         command = ["git", service, "--stateless-rpc"]
+        env = self.server.env
+        if match[1] == "v2":
+            if self.headers.get("Git-Protocol") != "version=2":
+                return self.send_error(400)
+            env = dict(env, GIT_PROTOCOL="version=2")
+            command[1:1] = ["-c", "uploadpack.allowFilter=true"]
         if discovery:
             command.append("--advertise-refs")
             line = f"# service=git-{service}\n"
@@ -62,9 +72,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if n < 1 or n > limit:
                 return self.send_error(400)
             body = self.rfile.read(n)
+            if match[1] == "v2" and b"command=fetch\n" in body:
+                self.server.v2_fetches.append(body)
             response = b""
             kind = "result"
-        response += subprocess.check_output(command + ["."], env=self.server.env,
+        response += subprocess.check_output(command + ["."], env=env,
                                             cwd=self.server.work / repo, input=body, timeout=20)
         if match[1] == "cut":
             response = response[:-1]
@@ -127,6 +139,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
 
     server.work = work
     server.env = env
+    server.v2_fetches = []
     root = work / "target" / f"rootfs-{arch}"
     if large:
         git("init", "-q", "-b", "main")
@@ -173,7 +186,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     (repo / "file").write_bytes(bytes(range(256)) * 8192 + b"corgit")
     git("commit", "-qam", "large binary")
     git("tag", "payload-id", "HEAD:file")
-    (root / "usr/share/stack-requests").write_bytes(git("rev-parse", "HEAD:file") * 96)
+    (root / "usr/share/stack-requests").write_bytes(git("rev-parse", "HEAD:file") * STACK_REQUESTS)
     git("checkout", "-q", "main")
     git("repack", "-ad")
     git("pack-refs", "--all")
@@ -266,12 +279,14 @@ def linux_pair(command, url, disk, samples):
 
 
 def check_stack_map(command):
-    # Keep one ordinary Corgit process busy inflating and checking a 2 MiB
-    # blob. A fresh snapshot may arrive while it is sleeping in an IPC call.
+    # A single short job can finish between snapshots or sleep in IPC.
+    # Run two ordinary readers so a CPU can be sampled in Corgit while
+    # another reader is waiting for the filesystem.
     frame = re.compile(rb"#\d+ 0x[0-9a-f]{16} rva=0x[0-9a-f]+ corgit!.+\+0x[0-9a-f]+")
     for _ in range(2):
-        command("corgit -C /usr/share/fixture.git cat-file --batch-check "
-                "< /usr/share/stack-requests > lookups &")
+        for job in ("a", "b"):
+            command("corgit -C /usr/share/fixture.git cat-file --batch-check "
+                    f"< /usr/share/stack-requests > lookups-{job} &")
         for _ in range(20):
             snapshot = command("sudo cat /proc/stacks")
             found = next((line for line in snapshot if frame.fullmatch(line.strip())), None)
@@ -279,15 +294,16 @@ def check_stack_map(command):
                 break
             time.sleep(0.11)
         command("wait")
-        results = command("cat lookups")
-        assert sum(line.endswith(b" blob 2097158") for line in results) == 96, results[-5:]
+        for job in ("a", "b"):
+            results = command(f"cat lookups-{job}")
+            assert sum(line.endswith(b" blob 2097158") for line in results) == STACK_REQUESTS, results[-5:]
         if found:
             print("Corgit stack frame resolved", found.decode())
             return
     raise AssertionError(("no resolved Corgit frame", snapshot[-24:]))
 
 
-def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
+def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, static_blob=None):
     pending = b""
 
     def expect(marker, timeout=120):
@@ -387,6 +403,18 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         print("CorgOS self-clone branch, stage, commit and reflog passed as corgi")
         return
     check_stack_map(command)
+    lines = command(f"corgit clone --depth 1 --filter=blob:none {url}/v2.git thin && cat thin/file")
+    assert b"second" in lines, lines
+    assert head in command("cat thin/.git/shallow")
+    lines = command("corgit -C thin rev-list HEAD")
+    assert [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)] == [head], lines
+    assert any(line.strip() == b"promisor = true" for line in command("cat thin/.git/config"))
+    print("CorgOS HTTPS Git v2 shallow filtered clone reopened with the tip checked out")
+
+    lines = command(f"corgit clone {url}/static.git resumed && corgit -C resumed hash-object file")
+    assert static_blob in lines, lines
+    print("CorgOS Git v2 static pack checkout matches the original after an interrupted GET")
+
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
     assert head in command("corgit -C checkout rev-parse sample")
@@ -575,13 +603,21 @@ def main():
         if args.self_clone or args.linux_pair or args.large:
             cmd[cmd.index("-m") + 1] = "3072M"
         expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large)
+        static_blob = prepare_static(server, "10.0.2.2") if not samples else None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
-                    exercise(proc, server.server_port, expected, head, samples, disk, args.large)
+                    exercise(proc, server.server_port, expected, head, samples, disk, args.large, static_blob)
+                    if not samples:
+                        assert server.offsets == [0, len(server.static[1]) // 2], server.offsets
+                        initial, blobs = server.v2_fetches
+                        assert b"deepen 1\n" in initial and b"filter blob:none\n" in initial
+                        tip = subprocess.check_output(["git", "rev-parse", "HEAD:file"],
+                                                      cwd=work / "fixture", env=server.env)
+                        assert b"want " + tip in blobs and b"filter " not in blobs
                     if args.large:
                         assert subprocess.check_output(["git", "rev-parse", "HEAD"], env=server.env,
                                                        cwd=work / "sink").strip() == head

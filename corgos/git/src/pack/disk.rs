@@ -176,6 +176,50 @@ impl DiskPack {
         self.data.file.len()
     }
 
+    /// Both inputs are sorted. For a large checkout merge the wanted IDs
+    /// with sequential index pages instead of issuing a read per path.
+    pub(super) fn keep_missing(
+        &mut self,
+        ids: &mut Vec<Oid>,
+        progress: &mut crate::progress::Meter<'_>,
+    ) -> Result<()> {
+        const PAGE_IDS: usize = STRIDE * 32;
+        let mut kept = 0;
+        if ids.len() < self.index.count.div_ceil(PAGE_IDS) {
+            for i in 0..ids.len() {
+                if self.index.lookup(ids[i])?.is_none() {
+                    ids[kept] = ids[i];
+                    kept += 1;
+                }
+                progress.count(i + 1, ids.len());
+            }
+        } else {
+            let mut buf = vec![0; PAGE_IDS * 20];
+            let mut next = 0;
+            for first in (0..self.index.count).step_by(PAGE_IDS) {
+                if next == ids.len() {
+                    break;
+                }
+                let n = PAGE_IDS.min(self.index.count - first);
+                let page = &mut buf[..n * 20];
+                self.index.file.read_at((TABLE + 20 * first) as u64, page)?;
+                let records = page.as_chunks::<20>().0;
+                while next < ids.len() && ids[next].0 <= records[n - 1] {
+                    if records.binary_search(&ids[next].0).is_err() {
+                        ids[kept] = ids[next];
+                        kept += 1;
+                    }
+                    next += 1;
+                }
+                progress.count(next, ids.len());
+            }
+            ids.copy_within(next.., kept);
+            kept += ids.len() - next;
+        }
+        ids.truncate(kept);
+        Ok(())
+    }
+
     /// Abbreviations have at least one complete byte, so their lower and
     /// upper bounds are in the same fanout bucket.
     pub(super) fn prefix(
@@ -508,6 +552,20 @@ mod tests {
         bytes.extend((count as u32).to_be_bytes());
         bytes.resize(12 + count + 20, 0);
         let mut pack = DiskPack::parse(hash, reader(idx), reader(bytes)).unwrap();
+        let mut progress = crate::progress::Meter::new(None, "Checking checkout blobs");
+        let mut sparse = vec![records[0].0];
+        pack.keep_missing(&mut sparse, &mut progress).unwrap();
+        assert!(sparse.is_empty());
+        let mut wanted = Vec::new();
+        let mut omitted = Vec::new();
+        for &(id, _) in &records {
+            let mut gap = id;
+            gap.0[19] = 1;
+            wanted.extend([id, gap]);
+            omitted.push(gap);
+        }
+        pack.keep_missing(&mut wanted, &mut progress).unwrap();
+        assert_eq!(wanted, omitted);
         for (id, off) in records.into_iter().rev() {
             assert_eq!(pack.index.lookup(id), Ok(Some(off)));
             let mut missing = id;

@@ -1,11 +1,11 @@
 //! Join object definitions with typed references as they arrive. Checking
 //! every edge once avoids a second walk of millions of historical trees.
-use super::{Error, Kind, Object, Oid, Result, MISSING, PACK};
-use crate::{index::MAX_NODES, transfer, PackWriter};
+use super::{Error, Graph, Kind, Object, Oid, Result, MISSING, PACK};
+use crate::{index::MAX_NODES, pack::MAX_DISK_OBJECTS, transfer, PackWriter};
 use alloc::{collections::BTreeMap, vec::Vec};
 use corgos_sha1::Sha1;
 
-struct Row {
+pub(super) struct Row {
     id: Oid,
     crc: u32,
     low: u32,
@@ -15,6 +15,51 @@ struct Row {
 }
 
 impl Row {
+    fn mention(id: Oid, kind: Kind) -> Self {
+        Self {
+            id,
+            kind,
+            crc: 0,
+            low: 0,
+            high: 0,
+            defined: false,
+        }
+    }
+
+    // Workers can parse and hash an object independently. The table owner
+    // still checks every definition and typed edge, including duplicates.
+    pub fn definition(obj: &Object, offset: u64, crc: u32) -> Result<Self> {
+        Ok(Self {
+            id: obj.id()?,
+            kind: obj.kind,
+            crc,
+            low: offset as u32,
+            high: (offset >> 32) as u8,
+            defined: true,
+        })
+    }
+
+    pub fn shallow(&self, graph: &Graph) -> bool {
+        self.kind == Kind::Commit
+            && matches!(graph, Graph::Partial { shallow, .. } if shallow.contains(&self.id))
+    }
+
+    pub fn links(
+        obj: &Object,
+        shallow: bool,
+        mut emit: impl FnMut(Self) -> Result<()>,
+    ) -> Result<()> {
+        if obj.kind == Kind::Blob {
+            return Ok(());
+        }
+        transfer::links(obj, |id, kind| {
+            if shallow && kind == Kind::Commit {
+                return Ok(());
+            }
+            emit(Self::mention(id, kind))
+        })
+    }
+
     fn offset(&self) -> u64 {
         u64::from(self.high) << 32 | u64::from(self.low)
     }
@@ -24,20 +69,40 @@ pub(super) struct Table {
     rows: Vec<Row>,
     slots: Vec<u32>,
     limit: usize,
+    pub graph: Graph,
 }
 
 impl Table {
-    pub fn new(count: usize, incremental: bool) -> Result<Self> {
-        // Only an acknowledged fetch may name objects outside the pack.
-        let limit = count + if incremental { MAX_NODES } else { 0 };
+    pub fn new(count: usize, graph: Graph) -> Result<Self> {
+        let limit = match graph {
+            Graph::Complete => count,
+            Graph::Incremental => count + MAX_NODES,
+            Graph::Partial { .. } => MAX_DISK_OBJECTS,
+        };
         let mut rows = Vec::new();
-        rows.try_reserve_exact(limit)
+        rows.try_reserve_exact(count)
             .map_err(|_| Error::OutOfMemory)?;
+        let mut table = Self {
+            rows,
+            slots: Vec::new(),
+            limit,
+            graph,
+        };
+        table.resize_slots(count)?;
+        Ok(table)
+    }
+
+    fn resize_slots(&mut self, count: usize) -> Result<()> {
+        let n = (count + count / 2 + 1).next_power_of_two();
         let mut slots = Vec::new();
-        let n = (limit + limit / 2 + 1).next_power_of_two();
         slots.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
         slots.resize(n, 0);
-        Ok(Self { rows, slots, limit })
+        self.slots = slots;
+        for (at, row) in self.rows.iter().enumerate() {
+            let slot = self.locate(row.id)?;
+            self.slots[slot] = at as u32 + 1;
+        }
+        Ok(())
     }
 
     // A secondary odd stride traverses a power-of-two table. Bound probing
@@ -56,47 +121,50 @@ impl Table {
         Err(Error::TooLarge)
     }
 
-    fn mention(&mut self, id: Oid, kind: Kind) -> Result<usize> {
-        let pos = self.locate(id)?;
+    pub fn apply(&mut self, row: Row) -> Result<u32> {
+        let mut pos = self.locate(row.id)?;
         let n = self.slots[pos];
         if n != 0 {
-            let at = n as usize - 1;
-            return if self.rows[at].kind == kind {
-                Ok(at)
-            } else {
-                Err(MISSING)
-            };
+            let existing = &mut self.rows[n as usize - 1];
+            if existing.kind != row.kind {
+                return Err(MISSING);
+            }
+            if row.defined {
+                if existing.defined {
+                    return Err(PACK);
+                }
+                *existing = row;
+            }
+            return Ok(n - 1);
         }
-        if self.rows.len() == self.limit {
+        let count = self.rows.len();
+        if count == self.limit {
             return Err(MISSING);
         }
-        self.rows.push(Row {
-            id,
-            kind,
-            crc: 0,
-            low: 0,
-            high: 0,
-            defined: false,
-        });
-        self.slots[pos] = self.rows.len() as u32;
-        Ok(self.rows.len() - 1)
+        // Extra references outside the pack are bounded, but most packs
+        // only need space for their own objects.
+        if count == self.rows.capacity() {
+            let extra = count.max(64).min(self.limit - count);
+            self.rows
+                .try_reserve_exact(extra)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        let next = count + 1;
+        if next + next / 2 >= self.slots.len() {
+            self.resize_slots(next)?;
+            pos = self.locate(row.id)?;
+        }
+        self.rows.push(row);
+        self.slots[pos] = next as u32;
+        Ok(count as u32)
     }
 
     pub fn define(&mut self, obj: &Object, offset: u64, crc: u32) -> Result<u32> {
-        let id = obj.id()?;
-        let index = self.mention(id, obj.kind)?;
-        let row = &mut self.rows[index];
-        if row.defined {
-            return Err(PACK);
-        }
-        row.defined = true;
-        row.crc = crc;
-        row.low = offset as u32;
-        row.high = (offset >> 32) as u8;
-        if obj.kind != Kind::Blob {
-            transfer::links(obj, |id, kind| self.mention(id, kind).map(|_| ()))?;
-        }
-        Ok(index as u32)
+        let row = Row::definition(obj, offset, crc)?;
+        let shallow = row.shallow(&self.graph);
+        let index = self.apply(row)?;
+        Row::links(obj, shallow, |row| self.apply(row).map(drop))?;
+        Ok(index)
     }
 
     pub fn len(&self) -> usize {
@@ -114,7 +182,10 @@ impl Table {
     ) -> Result<BTreeMap<Oid, Kind>> {
         for &(id, kind) in roots {
             if let Some(kind) = kind {
-                self.mention(id, kind)?;
+                let pos = self.apply(Row::mention(id, kind))?;
+                if kind == Kind::Blob && !self.rows[pos as usize].defined {
+                    return Err(MISSING);
+                }
             } else {
                 let n = self.slots[self.locate(id)?];
                 if n == 0 || !self.rows[n as usize - 1].defined {
@@ -123,14 +194,24 @@ impl Table {
             }
         }
         self.slots = Vec::new();
+        let omit_blobs = matches!(
+            self.graph,
+            Graph::Partial {
+                omit_blobs: true,
+                ..
+            }
+        );
         let mut missing = BTreeMap::new();
-        self.rows.retain(|row| {
-            if !row.defined {
+        for row in &self.rows {
+            if !row.defined && !(omit_blobs && row.kind == Kind::Blob) {
+                if missing.len() == MAX_NODES {
+                    return Err(MISSING);
+                }
                 missing.insert(row.id, row.kind);
             }
-            row.defined
-        });
-        if self.rows.len() != count || missing.len() > MAX_NODES {
+        }
+        self.rows.retain(|row| row.defined);
+        if self.rows.len() != count {
             return Err(MISSING);
         }
         Ok(missing)
@@ -199,7 +280,7 @@ mod tests {
     fn failed_index_reservation_reports_memory_not_storage() {
         // An impossible capacity fails deterministically without allocating.
         assert!(matches!(
-            Table::new(usize::MAX, false),
+            Table::new(usize::MAX, Graph::Complete),
             Err(Error::OutOfMemory)
         ));
         assert_eq!(format!("{}", Error::OutOfMemory), "cannot allocate memory");
@@ -207,7 +288,7 @@ mod tests {
 
     #[test]
     fn index_preserves_wide_offsets_even_across_four_gib() {
-        let mut table = Table::new(3, false).unwrap();
+        let mut table = Table::new(3, Graph::Complete).unwrap();
         let mut expected = Vec::new();
         for (n, offset) in [0x1_0000_0010u64, 0x7fff_ffff, 0x8000_0000]
             .into_iter()
@@ -260,9 +341,9 @@ mod tests {
             kind: Kind::Commit,
             data: format!("tree {id}\n\n").into_bytes(),
         };
-        let mut fresh = Table::new(1, false).unwrap();
+        let mut fresh = Table::new(1, Graph::Complete).unwrap();
         assert_eq!(fresh.define(&commit, 12, 0), Err(MISSING));
-        let mut update = Table::new(1, true).unwrap();
+        let mut update = Table::new(1, Graph::Incremental).unwrap();
         update.define(&commit, 12, 0).unwrap();
         assert_eq!(update.define(&obj, 24, 0), Err(MISSING));
         assert_eq!(
@@ -274,8 +355,46 @@ mod tests {
     }
 
     #[test]
+    fn partial_clone_skips_only_named_parents_and_promised_blobs() {
+        let mut tree = Object {
+            kind: Kind::Tree,
+            data: Vec::new(),
+        };
+        // Force several growth steps. Existing slot references must still
+        // point at the same rows when new mentions exceed the pack size.
+        for n in 1..=2048u32 {
+            tree.data
+                .extend_from_slice(format!("100644 f{n:04}\0").as_bytes());
+            let mut id = [0; 20];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            tree.data.extend_from_slice(&id);
+        }
+        let parent = Oid([0xff; 20]);
+        let commit = Object {
+            kind: Kind::Commit,
+            data: format!("tree {}\nparent {parent}\n\n", tree.id().unwrap()).into_bytes(),
+        };
+        let head = commit.id().unwrap();
+        let roots = [(head, Some(Kind::Commit))];
+        for (boundary, omit_blobs, missing) in
+            [(head, true, 0), (parent, true, 1), (head, false, 2048)]
+        {
+            let graph = Graph::Partial {
+                shallow: alloc::sync::Arc::new([boundary].into_iter().collect()),
+                omit_blobs,
+            };
+            let mut table = Table::new(2, graph).unwrap();
+            let pos = table.define(&commit, 12, 0).unwrap();
+            table.define(&tree, 24, 0).unwrap();
+            assert_eq!(table.id(pos), head);
+            assert_eq!(table.finish(&roots, 2).unwrap().len(), missing);
+            assert_eq!(table.len(), 2);
+        }
+    }
+
+    #[test]
     fn index_writer_does_not_ignore_a_failed_flush() {
-        let table = Table::new(0, false).unwrap();
+        let table = Table::new(0, Graph::Complete).unwrap();
         assert_eq!(
             table.write(Oid([1; 20]), &mut |_| Err(Error::NoSpace)),
             Err(Error::NoSpace)

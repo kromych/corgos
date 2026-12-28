@@ -1,14 +1,20 @@
 //! Index a received, non-thin pack using space proportional to the number
 //! of records, independent of the compressed or expanded file lengths.
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+mod parallel;
 mod scan;
 mod table;
 
 use super::{
-    delta, Error, Fs, Kind, Object, Oid, Repository, Result, Vec, DELTA, MAX_DELTAS, PACK,
+    delta, Error, Fs, Graph, Kind, Object, Oid, Repository, Result, Vec, DELTA, MAX_DELTAS, PACK,
 };
 use crate::{progress::Meter, Entry, PackReader};
 use alloc::{collections::BTreeMap, format};
-use scan::{Scan, Source};
+use core::sync::atomic::AtomicU64;
+use scan::{Reader, Scan, Source};
 use table::Table;
 
 const MISSING: Error = Error::Invalid("incomplete remote object graph");
@@ -29,8 +35,42 @@ struct Forest {
     refs: Vec<(Oid, u32)>,
 }
 
-impl Forest {
-    fn scan(input: &mut Scan<'_>, table: &mut Table, progress: &mut Meter<'_>) -> Result<Self> {
+/// A single forward scan while the receiver writes the temporary file.
+/// The source withholds the trailing 20 bytes and fills each page until EOF.
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+pub(crate) trait Incoming {
+    fn next(&mut self, page: &mut [u8]) -> Result<usize>;
+    /// Reject any additional body bytes and return the withheld checksum.
+    fn finish(&mut self) -> Result<Oid>;
+}
+
+pub(crate) struct Scanned {
+    forest: Forest,
+    table: Table,
+    size: u64,
+    hash: Oid,
+    remaining: u64,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+pub(crate) fn scan_pack(
+    input: &mut dyn Incoming,
+    graph: Graph,
+    progress: &mut Meter<'_>,
+) -> Result<Scanned> {
+    Scanned::read(Reader::Receiving(input), graph, progress)
+}
+
+impl Scanned {
+    fn read(source: Reader<'_>, graph: Graph, progress: &mut Meter<'_>) -> Result<Self> {
+        let mut input = Scan::new(source)?;
+        let mut table = Table::new(input.count, graph)?;
         let mut nodes: Vec<Node> = Vec::new();
         nodes
             .try_reserve_exact(input.count)
@@ -74,11 +114,19 @@ impl Forest {
             });
             offset = record.end;
         }
-        input.check(offset)?;
+        let (hash, remaining) = input.check(offset)?;
         refs.sort_unstable();
-        Ok(Self { nodes, refs })
+        Ok(Self {
+            forest: Forest { nodes, refs },
+            table,
+            size: offset + 20,
+            hash,
+            remaining,
+        })
     }
+}
 
+impl Forest {
     // Each ID is defined at most once. Join forward REF_DELTA children
     // only when the base has been decoded, regardless of record order.
     fn children(&mut self, pos: usize, id: Oid) -> u32 {
@@ -97,70 +145,116 @@ impl Forest {
     }
 
     fn resolve(
-        mut self,
-        input: &mut Scan<'_>,
+        self,
+        file: &mut dyn PackReader,
         table: &mut Table,
         progress: &mut Meter<'_>,
+        remaining: &AtomicU64,
     ) -> Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+        ))]
+        if parallel::resolve(&self, file, table, progress, remaining)? {
+            return Ok(());
+        }
+        let total = self.nodes.len();
+        let mut input = Scan::reread(file, total, remaining);
         let mut resolved = 0usize;
-        let total = input.count;
         let mut advance = || {
             resolved += 1;
             if resolved.is_multiple_of(256) || resolved == total {
                 progress.count(resolved, total);
             }
         };
+        let mut serial = Serial {
+            forest: self,
+            table,
+            advance: &mut advance,
+        };
         let mut stack = Vec::new();
-        for pos in 0..self.nodes.len() {
-            let n = self.nodes[pos].next;
+        for pos in 0..total {
+            let n = serial.forest.nodes[pos].next;
             if n & ROOT == 0 {
                 continue;
             }
-            advance();
-            let first = self.children(pos, table.id(n & !ROOT));
-            if first == NONE {
-                continue;
-            }
-            let root = input.record(self.nodes[pos].offset)?;
-            let Source::Plain(kind) = root.source else {
-                return Err(DELTA);
-            };
-            let mut live = root.bytes.len();
-            stack.push((root.bytes, first, 0));
-            while let Some((base, child, depth)) = stack.pop() {
-                if depth == MAX_DELTAS {
-                    return Err(Error::TooLarge);
-                }
-                let at = (child - 1) as usize;
-                let node = &self.nodes[at];
-                let offset = node.offset;
-                let record = input.record(offset)?;
-                let data = delta(&base, &record.bytes)?;
-                input.charge(data.len())?;
-                input.recycle(record.bytes);
-                let obj = Object { kind, data };
-                let id = table.define(&obj, offset, record.crc)?;
-                advance();
-                if node.next != NONE {
-                    stack.push((base, node.next, depth));
-                } else {
-                    live -= base.len();
-                    input.recycle(base);
-                }
-                let children = self.children(at, table.id(id));
-                if children != NONE {
-                    live += obj.data.len();
-                    if live > MAX_ANCESTORS {
-                        return Err(Error::TooLarge);
-                    }
-                    stack.push((obj.data, children, depth + 1));
-                } else {
-                    input.recycle(obj.data);
-                }
+            (serial.advance)();
+            let first = serial.forest.children(pos, serial.table.id(n & !ROOT));
+            if first != NONE {
+                serial.family(&mut input, pos, first, &mut stack)?;
             }
         }
-        if resolved != input.count {
+        if resolved != total {
             return Err(DELTA);
+        }
+        Ok(())
+    }
+}
+
+struct Serial<'a> {
+    forest: Forest,
+    table: &'a mut Table,
+    advance: &'a mut dyn FnMut(),
+}
+
+impl Families for Serial<'_> {
+    fn node(&self, pos: usize) -> &Node {
+        &self.forest.nodes[pos]
+    }
+
+    fn define(&mut self, pos: usize, obj: &Object, crc: u32) -> Result<u32> {
+        let id = self.table.define(obj, self.node(pos).offset, crc)?;
+        (self.advance)();
+        Ok(self.forest.children(pos, self.table.id(id)))
+    }
+}
+
+// Both paths enforce the same chain depth, work and live ancestor limits.
+trait Families {
+    fn node(&self, pos: usize) -> &Node;
+    fn define(&mut self, pos: usize, obj: &Object, crc: u32) -> Result<u32>;
+
+    fn family(
+        &mut self,
+        input: &mut Scan<'_>,
+        pos: usize,
+        first: u32,
+        stack: &mut Vec<(Vec<u8>, u32, usize)>,
+    ) -> Result<()> {
+        let root = input.record(self.node(pos).offset)?;
+        let Source::Plain(kind) = root.source else {
+            return Err(DELTA);
+        };
+        let mut live = root.bytes.len();
+        stack.push((root.bytes, first, 0));
+        while let Some((base, child, depth)) = stack.pop() {
+            if depth == MAX_DELTAS {
+                return Err(Error::TooLarge);
+            }
+            let at = (child - 1) as usize;
+            let node = self.node(at);
+            let offset = node.offset;
+            let record = input.record(offset)?;
+            let data = delta(&base, &record.bytes)?;
+            input.charge(data.len())?;
+            input.recycle(record.bytes);
+            let obj = Object { kind, data };
+            if node.next != NONE {
+                stack.push((base, node.next, depth));
+            } else {
+                live -= base.len();
+                input.recycle(base);
+            }
+            let children = self.define(at, &obj, record.crc)?;
+            if children != NONE {
+                live += obj.data.len();
+                if live > MAX_ANCESTORS {
+                    return Err(Error::TooLarge);
+                }
+                stack.push((obj.data, children, depth + 1));
+            } else {
+                input.recycle(obj.data);
+            }
         }
         Ok(())
     }
@@ -169,19 +263,37 @@ impl Forest {
 fn index(
     file: &mut dyn PackReader,
     roots: &[(Oid, Option<Kind>)],
-    incremental: bool,
+    graph: Graph,
     progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
+    scanned: Option<Scanned>,
 ) -> Result<(Oid, Table)> {
-    progress.stage("Indexing objects");
-    let mut scan = Scan::new(file)?;
-    let mut table = Table::new(scan.count, incremental)?;
-    let forest = Forest::scan(&mut scan, &mut table, progress)?;
+    let Scanned {
+        forest,
+        mut table,
+        hash,
+        remaining,
+        ..
+    } = if let Some(scan) = scanned {
+        if scan.size != file.len() || scan.table.graph != graph {
+            return Err(PACK);
+        }
+        let mut trailer = [0; 20];
+        file.read_at(scan.size - 20, &mut trailer)?;
+        if trailer != scan.hash.0 {
+            return Err(PACK);
+        }
+        scan
+    } else {
+        progress.stage("Indexing objects");
+        Scanned::read(Reader::File(file), graph, progress)?
+    };
     progress.stage("Resolving objects");
-    forest.resolve(&mut scan, &mut table, progress)?;
+    let count = forest.nodes.len();
+    forest.resolve(file, &mut table, progress, &AtomicU64::new(remaining))?;
     progress.stage("Verifying object graph");
-    verify(table.finish(roots, scan.count)?)?;
-    Ok((scan.hash, table))
+    verify(table.finish(roots, count)?)?;
+    Ok((hash, table))
 }
 
 fn identical(fs: &impl Fs, left: &str, right: &str) -> Result<bool> {
@@ -241,14 +353,15 @@ pub(crate) fn install(
     repo: &Repository<'_, impl Fs>,
     temp: &str,
     roots: &[(Oid, Option<Kind>)],
-    incremental: bool,
+    graph: Graph,
     progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
+    scanned: Option<Scanned>,
 ) -> Result<()> {
     let mut own_temp = true;
     let result = (|| {
         let mut file = repo.fs.open_pack(temp)?;
-        let (hash, table) = index(&mut *file, roots, incremental, progress, verify)?;
+        let (hash, table) = index(&mut *file, roots, graph, progress, verify, scanned)?;
         let size = file.len();
         drop(file);
         let stem = format!("objects/pack/pack-{hash}");

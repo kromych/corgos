@@ -401,6 +401,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
      [("--color=auto|always|never | --no-color", "Highlight history, changes and refs. Auto colors terminals only. Raw blobs and porcelain output remain unchanged"),
       ("init [--bare] [DIR]", "Create a new repository"),
       ("clone [--bare] SOURCE DEST", "Clone into a new directory. Use --bare to skip checkout"),
+      ("clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST", "Limit default branch history or omit historical file contents. Requires Git protocol v2. A working clone still downloads the files at HEAD"),
       ("clone --packed [--bare] SOURCE DEST", "Copy all packs and indexes from a trusted local mirror, including unreachable objects"),
       ("config user.name|user.email [VALUE]", "Show or set the local commit identity"),
       ("remote [-v | add NAME URL | get-url NAME]", "List or configure remotes. Use -v to show fetch and push URLs"),

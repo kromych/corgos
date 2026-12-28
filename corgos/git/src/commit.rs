@@ -238,7 +238,11 @@ impl<F: Fs> Repository<'_, F> {
         let mut parent_line = String::new();
         let mut writer = identity.clone();
         if let Some(keep_author) = amend {
-            let raw = self.object(parent.ok_or(Error::Invalid("amend without HEAD"))?)?;
+            let previous = parent.ok_or(Error::Invalid("amend without HEAD"))?;
+            if self.is_shallow(previous)? {
+                return Err(Error::Unsupported("amending a shallow boundary"));
+            }
+            let raw = self.object(previous)?;
             let headers = raw
                 .data
                 .split(|&b| b == b'\n')

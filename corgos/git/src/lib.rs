@@ -5,6 +5,11 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+extern crate std;
 
 pub mod advertise;
 mod batch;
@@ -229,6 +234,12 @@ pub trait Fs {
     }
     fn open_pack(&self, _path: &str) -> Result<Box<dyn PackReader>> {
         Err(Error::Unsupported("pack streaming"))
+    }
+    /// Independent cursor for a staging file that is still growing. Reads
+    /// cover only bytes already accepted by the writer, even beyond the
+    /// initial size. Other adapters scan the file after its final flush.
+    fn growing_pack(&self, _path: &str) -> Option<Box<dyn PackReader>> {
+        None
     }
     /// Exclusively create a pack or index. Flush on success and remove
     /// the incomplete file on any error, including a failed checksum.

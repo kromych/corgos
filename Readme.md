@@ -323,6 +323,8 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
 
+For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
+
 The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
 
 ### Users, Limits, PKI, and Jails

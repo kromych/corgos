@@ -1,5 +1,5 @@
 mod incoming;
-use super::{packet, Transport, UPLOAD};
+use super::{packet, v2, CloneOptions, Transport, UPLOAD};
 use crate::{
     advertise::{self, Advertisement},
     index::MAX_NODES,
@@ -9,8 +9,20 @@ use crate::{
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
+    string::String,
     vec::Vec,
 };
+use core::cell::RefCell;
+
+/// A fresh response owns its shallow boundary and URI list. They are populated
+/// by the streaming decoder and consumed only after the final flush packet.
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) depth: Option<u32>,
+    pub(crate) blobs_omitted: bool,
+    pub(crate) shallow: RefCell<BTreeSet<Oid>>,
+    pub(crate) packs: RefCell<Vec<(Oid, String)>>,
+}
 
 const MISSING: Error = Error::Invalid("incomplete remote object graph");
 const BAD_HEAD: Error = Error::Invalid("advertised HEAD");
@@ -49,7 +61,11 @@ fn verify_boundary(
         if missing.is_empty() {
             break;
         }
+        let boundary = obj.kind == Kind::Commit && repo.is_shallow(id)?;
         transfer::links(&obj, |child, kind| {
+            if boundary && kind == Kind::Commit {
+                return Ok(());
+            }
             let shared = missing.remove(&child);
             if let Some(k) = shared {
                 let local = repo.object(child)?;
@@ -102,17 +118,76 @@ fn receive(
         }
         packet(&mut request, &format!("{want}\n"))?;
     }
+    if have.is_some() {
+        // An ACK covers only the history we actually hold. Declare the
+        // boundary before negotiation so the sender includes older blobs
+        // reintroduced after a shallow commit.
+        let shallow = repo.shallow_commits()?;
+        if !shallow.is_empty() && !caps.split_ascii_whitespace().any(|c| c == "shallow") {
+            return Err(Error::Unsupported("server does not support shallow fetch"));
+        }
+        for id in shallow {
+            packet(&mut request, &format!("shallow {id}\n"))?;
+        }
+    }
     request.extend_from_slice(b"0000");
     if let Some(id) = have {
         packet(&mut request, &format!("have {id}\n"))?;
     }
     request.extend_from_slice(b"0009done\n");
-    let mut pending: Vec<_> = wanted
+    let pending = roots(wanted);
+    import(
+        repo,
+        peer,
+        Download {
+            storage,
+            have,
+            pending,
+            url,
+            request: &request,
+            selection: &Selection::default(),
+        },
+    )
+}
+
+fn roots(wanted: &BTreeMap<&str, Oid>) -> Vec<(Oid, Option<Kind>)> {
+    wanted
         .iter()
         .map(|(name, id)| (*id, is_branch(name).then_some(Kind::Commit)))
-        .collect();
-    let Some((base, reply)) =
-        incoming::receive(repo, storage, have, &pending, url, &request, peer)?
+        .collect()
+}
+
+struct Download<'a> {
+    storage: Storage,
+    have: Option<Oid>,
+    pending: Vec<(Oid, Option<Kind>)>,
+    url: &'a str,
+    request: &'a [u8],
+    selection: &'a Selection,
+}
+
+fn import(
+    repo: &mut Repository<'_, impl Fs>,
+    peer: &mut impl Transport,
+    download: Download<'_>,
+) -> Result<()> {
+    let Download {
+        storage,
+        have,
+        mut pending,
+        url,
+        request,
+        selection,
+    } = download;
+    let Some((base, reply)) = incoming::receive(
+        repo,
+        storage,
+        have,
+        &pending,
+        (url, request),
+        peer,
+        selection,
+    )?
     else {
         return Ok(());
     };
@@ -165,12 +240,108 @@ fn receive(
     Ok(())
 }
 
+fn receive_v2(
+    repo: &mut Repository<'_, impl Fs>,
+    pending: Vec<(Oid, Option<Kind>)>,
+    url: &str,
+    peer: &mut impl Transport,
+    selection: &Selection,
+    features: v2::Features,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut reply = v2::Reply::new(peer, selection, features);
+    let request = reply.request(&pending)?;
+    import(
+        repo,
+        &mut reply,
+        Download {
+            storage: Storage::NewClone,
+            have: None,
+            pending,
+            url,
+            request: &request,
+            selection,
+        },
+    )
+}
+
+/// Retrieving only blobs in the tip keeps a useful working tree without
+/// downloading every historical revision of every file.
+fn tip_blobs(
+    repo: &mut Repository<'_, impl Fs>,
+    tip: Oid,
+    url: &str,
+    peer: &mut impl Transport,
+) -> Result<()> {
+    let mut progress =
+        crate::progress::Meter::new(repo.fs.clone_progress(), "Reading checkout tree");
+    let ids: BTreeSet<_> = repo
+        .files_at(tip)?
+        .into_values()
+        .filter_map(|(mode, id)| (mode != 0o160000).then_some(id))
+        .collect();
+    progress.stage("Checking checkout blobs");
+    let missing = repo
+        .packs
+        .get()
+        .ok_or(MISSING)?
+        .missing(ids, &mut progress)?;
+    drop(progress);
+    // Each request stays under 410 KiB even for a large checkout.
+    for batch in missing.chunks(8192) {
+        receive_v2(
+            repo,
+            batch.iter().map(|&id| (id, Some(Kind::Blob))).collect(),
+            url,
+            peer,
+            &Selection::default(),
+            v2::Features::default(),
+        )?;
+    }
+    Ok(())
+}
+
+fn persist_selection(
+    repo: &Repository<'_, impl Fs>,
+    url: &str,
+    bare: bool,
+    selection: Selection,
+) -> Result<()> {
+    let shallow = selection.shallow.into_inner();
+    if !shallow.is_empty() {
+        let mut lines = String::new();
+        for id in shallow {
+            lines.push_str(&format!("{id}\n"));
+        }
+        repo.publish("shallow", lines.as_bytes())?;
+    }
+    if !selection.blobs_omitted {
+        return Ok(());
+    }
+    // This gitdir is new. Only validated packs from this origin are present.
+    for name in repo.fs.list(&repo.path("objects/pack", false)?)? {
+        if let Some(stem) = name.strip_suffix(".idx") {
+            let id: Oid = stem.strip_prefix("pack-").ok_or(MISSING)?.parse()?;
+            repo.publish(&format!("objects/pack/pack-{id}.promisor"), b"")?;
+        }
+    }
+    let old = repo.config()?;
+    let mut config = format!("{old}\n[remote \"origin\"]\n");
+    if bare {
+        config.push_str(&format!("\turl = {url}\n"));
+    }
+    config.push_str("\tpromisor = true\n\tpartialclonefilter = blob:none\n");
+    repo.update_config(&old, &config)
+}
+
 /// A clone materializes advertised heads and tags only. A remote HEAD can
 /// choose an advertised branch, never an arbitrary path or extra command.
 pub(super) fn clone(
     fs: &impl Fs,
     path: &str,
-    bare: bool,
+    options: CloneOptions,
     ad: Advertisement<'_>,
     url: &str,
     peer: &mut impl Transport,
@@ -217,19 +388,41 @@ pub(super) fn clone(
         (None, _) if wanted.is_empty() => Head::Branch("main".into()),
         _ => return Err(BAD_HEAD),
     };
+    let bare = options.bare;
+    if options.depth.is_some() {
+        // Git's --depth implies a single branch. Do not accidentally fetch
+        // unrelated heads or tags that would reopen the truncated history.
+        wanted.retain(|key, _| {
+            *key == "HEAD"
+                || matches!(&head, Head::Branch(name)
+            if key.strip_prefix("refs/heads/") == Some(name.as_str()))
+        });
+    }
     fs.mkdir(path)?;
     let mut dst = Repository::prepare(fs, path, bare)?;
-    receive(
-        &mut dst,
-        Storage::NewClone,
-        None,
-        &wanted,
-        ad.caps,
-        url,
-        peer,
-    )?;
+    let selection = Selection {
+        depth: options.depth,
+        blobs_omitted: options.blobs_omitted,
+        ..Selection::default()
+    };
+    if let Some(features) = options.v2 {
+        receive_v2(&mut dst, roots(&wanted), url, peer, &selection, features)?;
+    } else {
+        receive(
+            &mut dst,
+            Storage::NewClone,
+            None,
+            &wanted,
+            ad.caps,
+            url,
+            peer,
+        )?;
+    }
     if !bare {
         if let Some(id) = tip {
+            if selection.blobs_omitted {
+                tip_blobs(&mut dst, id, url, peer)?;
+            }
             dst.checkout(path, id)?;
         }
     }
@@ -243,6 +436,7 @@ pub(super) fn clone(
     if !bare {
         dst.set_origin(url, &head)?;
     }
+    persist_selection(&dst, url, bare, selection)?;
     let value = match head {
         Head::Branch(name) => format!("ref: refs/heads/{name}\n"),
         Head::Detached(id) => format!("{id}\n"),

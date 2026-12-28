@@ -1,11 +1,105 @@
 //! Keep ordinary small updates cheap. Larger transfers use an exclusive
 //! staging file beside the destination, with no pack-sized allocation.
+use super::Selection;
 use super::{
     advertise, pack, verify_boundary, Error, Fs, Kind, Oid, Repository, Result, Storage, Transport,
     UPLOAD,
 };
+use crate::pack::Graph;
 use crate::{progress::Meter, PackWriter};
-use alloc::{format, vec::Vec};
+use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
+mod pipeline;
+
+#[derive(Default)]
+struct Pipeline {
+    count: Option<usize>,
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    job: Option<pipeline::Job>,
+}
+
+impl Pipeline {
+    fn header(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() < 12 || &bytes[..4] != b"PACK" {
+            return Err(Error::Invalid("pack"));
+        }
+        let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if count > pack::MAX_DISK_OBJECTS {
+            return Err(Error::TooLarge);
+        }
+        self.count = Some(count);
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    fn advance(
+        &mut self,
+        fs: &impl Fs,
+        path: &str,
+        written: usize,
+        graph: impl FnOnce() -> Graph,
+    ) -> Result<()> {
+        // Do not reserve for a forged object count before at least the
+        // minimum possible number of bytes per record is actually on disk.
+        if let Some(count) = self
+            .count
+            .filter(|n| written >= (n * 9 + 32).max(4 * BLOCK))
+        {
+            self.count = None;
+            self.job = fs
+                .growing_pack(path)
+                .and_then(|file| pipeline::Job::start(file, count, graph()));
+        }
+        if let Some(job) = &self.job {
+            job.advance(written)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    )))]
+    fn advance(&mut self, _: &impl Fs, _: &str, _: usize, _: impl FnOnce() -> Graph) -> Result<()> {
+        Ok(())
+    }
+
+    fn count(&self) -> Option<(usize, usize)> {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+        ))]
+        if let Some(job) = &self.job {
+            return Some(job.count());
+        }
+        None
+    }
+
+    fn finish(
+        self,
+        _written: usize,
+        _progress: &mut Meter<'_>,
+    ) -> Result<Option<pack::stream::Scanned>> {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+        ))]
+        if let Some(job) = self.job {
+            return job.finish(_written, _progress).map(Some);
+        }
+        Ok(None)
+    }
+}
 
 const BLOCK: usize = 256 * 1024;
 const BAD: Error = Error::Invalid("upload-pack negotiation");
@@ -67,14 +161,28 @@ impl Spool {
 
 pub(super) type Small = (Option<Oid>, Vec<u8>);
 
+fn graph(selection: &Selection, base: Option<Oid>) -> Graph {
+    if selection.depth.is_some() || selection.blobs_omitted || !selection.packs.borrow().is_empty()
+    {
+        Graph::Partial {
+            shallow: Arc::new(selection.shallow.borrow().clone()),
+            omit_blobs: selection.blobs_omitted,
+        }
+    } else if base.is_some() {
+        Graph::Incremental
+    } else {
+        Graph::Complete
+    }
+}
+
 pub(super) fn receive(
     repo: &mut Repository<'_, impl Fs>,
     storage: Storage,
     have: Option<Oid>,
     roots: &[(Oid, Option<Kind>)],
-    url: &str,
-    request: &[u8],
+    (url, request): (&str, &[u8]),
     peer: &mut impl Transport,
+    selection: &Selection,
 ) -> Result<Option<Small>> {
     let path = repo.path("objects/pack/corgit-incoming.lock", true)?;
     let header = if have.is_some() { 49 } else { 8 };
@@ -91,20 +199,36 @@ pub(super) fn receive(
         },
         "Waiting for pack",
     );
+    // A filtered checkout can request additional packs containing exactly
+    // the tip's blobs. Never replace the existing store with a single pack.
+    let extra = storage == Storage::NewClone && repo.packs.get().is_some();
+    let mut pipeline = Pipeline::default();
     let result = repo.fs.create_pack(&path, |write| {
         started = true;
         let limit = usize::try_from(pack::MAX_DISK_BYTES).unwrap_or(usize::MAX - header) + header;
         let mut received = 0;
         peer.exchange_stream(url, UPLOAD, request, limit, &mut |data| {
-            // A server can send just the negotiation reply before a long
-            // wait while it prepares the actual pack.
             if received <= header as u64 && received + data.len() as u64 > header as u64 {
                 progress.stage("Receiving pack");
             }
-            spool.push(data, have, write)?;
+            let before = spool.written;
+            let mut first = before == 0;
+            spool.push(data, have, &mut |block| {
+                write(block)?;
+                if first {
+                    first = false;
+                    pipeline.header(block)?;
+                }
+                Ok(())
+            })?;
+            if spool.written != before {
+                pipeline.advance(repo.fs, &path, spool.written, || {
+                    graph(selection, spool.base)
+                })?;
+            }
             received += data.len() as u64;
             if received > header as u64 {
-                progress.bytes(received - header as u64);
+                progress.transfer(received - header as u64, pipeline.count());
             }
             Ok(())
         })
@@ -112,13 +236,20 @@ pub(super) fn receive(
         progress.stage("Saving pack");
         if spool.written == 0 {
             spool.base = begin(&mut spool.bytes, have)?;
-            Ok(())
-        } else {
-            spool.flush(write)
+            if !extra
+                && selection.depth.is_none()
+                && !selection.blobs_omitted
+                && selection.packs.borrow().is_empty()
+            {
+                return Ok(());
+            }
         }
+        spool.flush(write)
     });
     if !started && matches!(result, Err(Error::Unsupported(_))) {
-        // A filesystem without streaming support never started a request.
+        if selection.depth.is_some() || selection.blobs_omitted || extra || peer.packfile_uris() {
+            return Err(Error::Unsupported("streaming pack storage"));
+        }
         let mut reply = peer.exchange(url, UPLOAD, request, pack::MAX_PACK_BYTES + header)?;
         return Ok(Some((begin(&mut reply, have)?, reply)));
     }
@@ -133,14 +264,37 @@ pub(super) fn receive(
         repo.fs.remove_file(&path)?;
         return Ok(Some((spool.base, spool.bytes)));
     }
+    let scanned = pipeline
+        .finish(spool.written, &mut progress)
+        .inspect_err(|_| {
+            let _ = repo.fs.remove_file(&path);
+        })?;
+    let graph = graph(selection, spool.base);
+    let packs = selection.packs.take();
+    let split = !packs.is_empty();
+    let mut edges = Edges::default();
+    // A shallow boundary must itself be a real, received commit.
+    let mut required = Vec::new();
+    if !split {
+        required.extend_from_slice(roots);
+        required.extend(
+            selection
+                .shallow
+                .borrow()
+                .iter()
+                .map(|&id| (id, Some(Kind::Commit))),
+        );
+    }
     pack::stream::install(
         repo,
         &path,
-        roots,
-        spool.base.is_some(),
+        &required,
+        graph.clone(),
         &mut progress,
         |missing| {
-            if let Some(id) = spool.base {
+            if split {
+                edges.add(missing)
+            } else if let Some(id) = spool.base {
                 verify_boundary(repo, id, missing)
             } else if missing.is_empty() {
                 Ok(())
@@ -148,14 +302,109 @@ pub(super) fn receive(
                 Err(super::MISSING)
             }
         },
+        scanned,
     )
     .map_err(|e| e.during("indexing the incoming pack"))?;
+    if split {
+        if storage != Storage::NewClone
+            || have.is_some()
+            || extra
+            || selection.depth.is_some()
+            || selection.blobs_omitted
+        {
+            return Err(Error::Invalid("unexpected static pack"));
+        }
+        let mut remaining = pack::MAX_DISK_BYTES - spool.written as u64;
+        for (expected, uri) in packs {
+            progress.stage("Receiving static pack");
+            let mut received = 0;
+            repo.fs.create_pack(&path, |write| {
+                crate::network::static_pack::download(url, &uri, peer, &mut |chunk| {
+                    remaining = remaining
+                        .checked_sub(chunk.len() as u64)
+                        .ok_or(Error::TooLarge)?;
+                    write(chunk).map_err(|e| e.during("writing the static pack"))?;
+                    received += chunk.len() as u64;
+                    progress.bytes(received);
+                    Ok(())
+                })
+            })?;
+            // Check the advertised identity as well as recomputing the pack
+            // checksum during indexing. Never accept a different valid pack.
+            check_trailer(repo.fs, &path, expected).inspect_err(|_| {
+                let _ = repo.fs.remove_file(&path);
+            })?;
+            pack::stream::install(
+                repo,
+                &path,
+                &[],
+                graph.clone(),
+                &mut progress,
+                |missing| edges.add(missing),
+                None,
+            )?;
+        }
+    }
     repo.packs.take();
     if storage == Storage::NewClone {
         repo.load_fresh_packs()
             .map_err(|e| e.during("opening the new pack"))?;
     }
+    if split {
+        progress.stage("Checking static pack links");
+        edges.verify(repo, roots)?;
+    }
     Ok(None)
+}
+
+/// URI packs and the in-band pack can reference each other. Only a fresh,
+/// unpublished clone may verify the union rather than each pack in isolation.
+#[derive(Default)]
+struct Edges(BTreeMap<Oid, Kind>);
+
+impl Edges {
+    fn add(&mut self, missing: BTreeMap<Oid, Kind>) -> Result<()> {
+        for (id, kind) in missing {
+            if self.0.insert(id, kind).is_some_and(|old| old != kind) {
+                return Err(super::MISSING);
+            }
+            if self.0.len() > crate::index::MAX_NODES {
+                return Err(Error::TooLarge);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self, repo: &Repository<'_, impl Fs>, roots: &[(Oid, Option<Kind>)]) -> Result<()> {
+        let mut left = 512usize << 20;
+        for (id, expected) in self
+            .0
+            .iter()
+            .map(|(&id, &kind)| (id, Some(kind)))
+            .chain(roots.iter().copied())
+        {
+            let object = repo.object(id)?;
+            left = left.checked_sub(object.data.len()).ok_or(Error::TooLarge)?;
+            if expected.is_some_and(|kind| kind != object.kind) {
+                return Err(super::MISSING);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_trailer(fs: &impl Fs, path: &str, expected: Oid) -> Result<()> {
+    let mut input = fs.open_pack(path)?;
+    let bad = Error::Invalid("static pack checksum");
+    let mut hash = Oid([0; 20]);
+    input.read_at(
+        input.len().checked_sub(20).ok_or_else(|| bad.clone())?,
+        &mut hash.0,
+    )?;
+    if hash != expected {
+        return Err(bad);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

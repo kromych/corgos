@@ -111,6 +111,8 @@ impl Drop for Secret {
 pub(super) struct Peer<'a> {
     auth: Option<&'a str>,
     ssh: Ssh,
+    v2: bool,
+    static_deadline: Option<u64>,
 }
 
 impl<'a> Peer<'a> {
@@ -118,6 +120,8 @@ impl<'a> Peer<'a> {
         Self {
             auth,
             ssh: Ssh::default(),
+            v2: false,
+            static_deadline: None,
         }
     }
 
@@ -139,6 +143,9 @@ impl<'a> Peer<'a> {
         let accept = format!("application/x-{service}-{kind}");
         let mime = format!("application/x-{service}-request");
         let mut headers = vec![("Accept", accept.as_str())];
+        if self.v2 {
+            headers.push(("Git-Protocol", "version=2"));
+        }
         let secret;
         if let Some(path) = self.auth {
             secret = Secret(
@@ -246,7 +253,59 @@ impl<'a> Peer<'a> {
 }
 
 impl Transport for Peer<'_> {
+    fn protocol_v2(&mut self, enabled: bool) {
+        self.v2 = enabled;
+    }
+
+    fn packfile_uris(&self) -> bool {
+        self.auth.is_none()
+    }
+
+    fn download_pack(
+        &mut self,
+        request: corgos_git::network::static_pack::Request<'_>,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        let now = net_client::unix_seconds().map_err(|_| Error::Invalid("system time"))?;
+        let start = sys::clock_ns();
+        let deadline = *self.static_deadline.get_or_insert_with(||
+            start.saturating_add(stream_seconds("git-upload-pack") * 1_000_000_000));
+        if start >= deadline {
+            return Err(Error::IoDuring("static pack deadline exceeded"));
+        }
+        let wait = Wait {
+            deadline,
+            pack: true,
+            terminal: posix::isatty(1) && posix::isatty(2),
+            failure: Cell::new(None),
+        };
+        let mut failure = None;
+        corgos_net::http::https_get_static(
+            &mut Timed(net_client::Connector, &wait),
+            request.uri(),
+            now,
+            &load_system_trust_store(),
+            request.resume(),
+            |chunk| {
+                write(chunk).map_err(|error| {
+                    failure = Some(error);
+                    HttpError::CallbackFailed
+                })
+            },
+        )
+        .map_err(|e| match e {
+            HttpError::CallbackFailed => failure.unwrap_or(Error::Invalid("static pack response")),
+            HttpError::HttpStatus(code) => Error::HttpStatus(code),
+            HttpError::IoError => Error::Io,
+            HttpError::TlsError(_) => Error::Invalid("TLS session"),
+            HttpError::ConnectFailed => Error::IoDuring("connecting to the static pack server"),
+            _ => Error::Invalid("static pack response"),
+        })?;
+        Ok(())
+    }
+
     fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        self.static_deadline = None;
         if url.starts_with("https://") {
             collect_response(MAX_ADVERTISEMENT, |write| {
                 self.https(url, service, None, MAX_ADVERTISEMENT, 45, write)

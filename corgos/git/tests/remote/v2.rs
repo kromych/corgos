@@ -1,0 +1,327 @@
+//! Real protocol v2 exchanges with a local, stateless Git upload-pack.
+use super::{fs, host, Error, Peer, Result, Stdio, Transport, Write, HTTPS, SSH};
+use corgos_git::PackWriter;
+
+#[derive(Default)]
+struct Session {
+    v2: bool,
+    exchanges: Vec<String>,
+    truncate: bool,
+}
+
+struct Server(Peer, Session);
+
+impl Server {
+    fn new() -> Self {
+        let peer = Peer::new();
+        peer.commit("old");
+        peer.git(&["-C", "source", "tag", "-a", "v1", "-m", "first"]);
+        peer.git(&["-C", "source", "branch", "other/topic"]);
+        peer.commit("middle");
+        peer.commit("tip");
+        peer.git(&[
+            "-C",
+            "source",
+            "push",
+            "-q",
+            "../server",
+            "main",
+            "other/topic",
+            "v1",
+        ]);
+        peer.git(&["-C", "server", "config", "uploadpack.allowFilter", "true"]);
+        Self(peer, Session::default())
+    }
+
+    fn request(&self, data: Option<&[u8]>) -> Vec<u8> {
+        assert!(self.1.v2);
+        let mut command = self.0.cmd();
+        command
+            .env("GIT_PROTOCOL", "version=2")
+            .args(["upload-pack", "--stateless-rpc"]);
+        if data.is_none() {
+            command.arg("--advertise-refs");
+        }
+        let mut child = command
+            .arg("server")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(data) = data {
+            child.stdin.take().unwrap().write_all(data).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    fn run(&mut self, args: &[&str]) -> Result<String> {
+        let path = self.0.path.clone();
+        let mut argv = vec!["-C", path.to_str().unwrap()];
+        argv.extend_from_slice(args);
+        let mut out = Vec::new();
+        let result = corgos_git::execute(
+            &host::Host,
+            &argv,
+            self,
+            false,
+            &mut |_| Ok(0),
+            &mut |data| {
+                out.extend_from_slice(data);
+                Ok(())
+            },
+        );
+        assert!(!self.1.v2);
+        result.map(|_| String::from_utf8(out).unwrap())
+    }
+
+    fn git(&self, repo: &str, args: &[&str]) -> String {
+        let out = self
+            .0
+            .cmd()
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args(["-C", repo])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+}
+
+impl Transport for Server {
+    fn protocol_v2(&mut self, enabled: bool) {
+        self.1.v2 = enabled;
+    }
+
+    fn advertise(&mut self, url: &str, service: &str) -> Result<Vec<u8>> {
+        assert_eq!((url, service), (HTTPS, "git-upload-pack"));
+        let mut bytes = b"001e# service=git-upload-pack\n0000".to_vec();
+        bytes.extend(self.request(None));
+        Ok(bytes)
+    }
+
+    fn exchange(&mut self, url: &str, service: &str, req: &[u8], _: usize) -> Result<Vec<u8>> {
+        assert_eq!((url, service), (HTTPS, "git-upload-pack"));
+        self.1
+            .exchanges
+            .push(String::from_utf8(req.into()).unwrap());
+        Ok(self.request(Some(req)))
+    }
+
+    fn exchange_stream(
+        &mut self,
+        url: &str,
+        service: &str,
+        req: &[u8],
+        limit: usize,
+        write: &mut PackWriter<'_>,
+    ) -> Result<()> {
+        let mut data = self.exchange(url, service, req, limit)?;
+        if self.1.truncate {
+            data.pop();
+        }
+        for chunk in data.chunks(3) {
+            write(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn list_and_clone_preserve_symbolic_head_and_peeled_tags() {
+    let mut server = Server::new();
+    let ad = server.run(&["ls-remote", HTTPS]).unwrap();
+    assert_eq!(
+        ad.trim().replace('\t', " "),
+        server.git("server", &["show-ref", "--head", "--dereference"])
+    );
+    server.run(&["clone", HTTPS, "full"]).unwrap();
+    assert_eq!(
+        server.git("full", &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    server.git("full", &["fsck", "--strict"]);
+    assert_eq!(
+        server.git("full", &["show-ref", "--heads", "--tags"]),
+        server.git("server", &["show-ref"])
+    );
+}
+
+#[test]
+fn depth_selects_only_head_and_allows_history_shorter_than_requested() {
+    let mut server = Server::new();
+    server
+        .run(&["clone", "--depth", "2", HTTPS, "short"])
+        .unwrap();
+    let history = server.git("short", &["rev-list", "HEAD"]);
+    assert_eq!(history.lines().count(), 2);
+    assert_eq!(
+        history,
+        server
+            .0
+            .run_in("short", &["rev-list", "HEAD"])
+            .unwrap()
+            .trim()
+    );
+    assert_eq!(
+        server
+            .git("short", &["show-ref", "--heads", "--tags"])
+            .lines()
+            .count(),
+        1
+    );
+    server.git("short", &["fsck", "--strict"]);
+    server
+        .run(&["clone", "--bare", "--depth=20", HTTPS, "long"])
+        .unwrap();
+    assert_eq!(server.git("long", &["rev-list", "--count", "HEAD"]), "3");
+    assert!(!server.0.path.join("long/shallow").exists());
+}
+
+#[test]
+fn shallow_boundaries_hide_even_locally_present_parents() {
+    let mut server = Server::new();
+    server.run(&["clone", HTTPS, "work"]).unwrap();
+    let tip = server.git("work", &["rev-parse", "HEAD"]);
+    let parent = server.git("work", &["rev-parse", "HEAD^"]);
+    fs::write(server.0.path.join("work/.git/shallow"), format!("{tip}\n")).unwrap();
+    assert_eq!(
+        server
+            .0
+            .run_in("work", &["rev-list", "HEAD"])
+            .unwrap()
+            .trim(),
+        tip
+    );
+    assert!(server.0.run_in("work", &["rev-parse", "HEAD~1"]).is_err());
+    assert!(server.0.run_in("work", &["rev-parse", "HEAD^"]).is_err());
+    assert_eq!(
+        server
+            .0
+            .run_in("work", &["rev-parse", &parent])
+            .unwrap()
+            .trim(),
+        parent
+    );
+}
+
+#[test]
+fn fetching_a_revert_across_a_shallow_boundary_gets_the_old_blob() {
+    let mut server = Server::new();
+    server.run(&["clone", "--depth=1", HTTPS, "work"]).unwrap();
+    let tip = server.git("work", &["rev-parse", "HEAD"]);
+    server.0.commit("old");
+    server
+        .0
+        .git(&["-C", "source", "push", "-q", "../server", "main"]);
+    server
+        .0
+        .run_in("work", &["pull", "origin", "main"])
+        .unwrap();
+    assert!(String::from_utf8_lossy(&server.0.last_request).contains(&format!("shallow {tip}\n")));
+    assert_eq!(server.git("work", &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(
+        fs::read(server.0.path.join("work/file")).unwrap(),
+        fs::read(server.0.path.join("source/file")).unwrap()
+    );
+    server.git("work", &["fsck", "--strict"]);
+}
+
+#[test]
+fn filtered_checkout_fetches_only_tip_blobs_and_marks_promises() {
+    let mut server = Server::new();
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "partial"])
+        .unwrap();
+    assert_eq!(server.1.exchanges.len(), 3);
+    assert!(server.1.exchanges[1].contains("filter blob:none\n"));
+    let tip = server.git("server", &["rev-parse", "HEAD:file"]);
+    let old = server.git("server", &["rev-parse", "HEAD~1:file"]);
+    assert!(server.1.exchanges[2].contains(&format!("want {tip}\n")));
+    assert!(!server.1.exchanges[2].contains(&old));
+    assert_eq!(
+        fs::read(server.0.path.join("partial/file")).unwrap(),
+        fs::read(server.0.path.join("source/file")).unwrap()
+    );
+    assert!(server
+        .git(
+            "partial",
+            &["rev-list", "--objects", "--missing=print", "HEAD"]
+        )
+        .contains(&format!("?{old}")));
+    assert_eq!(
+        server.git("partial", &["config", "remote.origin.promisor"]),
+        "true"
+    );
+    assert_eq!(
+        server.git("partial", &["config", "remote.origin.partialclonefilter"]),
+        "blob:none"
+    );
+    assert!(server.git("partial", &["status", "--porcelain"]).is_empty());
+    server.git("partial", &["fsck", "--strict"]);
+
+    server
+        .run(&[
+            "clone",
+            "--filter=blob:none",
+            "--depth",
+            "1",
+            "--bare",
+            HTTPS,
+            "bare",
+        ])
+        .unwrap();
+    assert_eq!(server.1.exchanges.len(), 5);
+    assert_eq!(server.git("bare", &["config", "remote.origin.url"]), HTTPS);
+    assert!(server
+        .git(
+            "bare",
+            &["rev-list", "--objects", "--missing=print", "HEAD"]
+        )
+        .contains(&format!("?{tip}")));
+    server.git("bare", &["fsck", "--strict"]);
+}
+
+#[test]
+fn requested_limits_never_silently_turn_into_a_full_clone() {
+    let mut server = Server::new();
+    for args in [
+        &["clone", "--depth", "0", HTTPS, "bad"][..],
+        &["clone", "--depth=2147483648", HTTPS, "bad"],
+        &["clone", "--filter=tree:0", HTTPS, "bad"],
+        &["clone", "--depth", "1", SSH, "bad"],
+    ] {
+        assert!(server.run(args).is_err());
+    }
+    // A v0 advertisement still works for ordinary clones. No implicit
+    // full-history fallback when a limited transfer was requested.
+    assert!(matches!(
+        server.0.run(&["clone", "--depth", "1", HTTPS, "bad"]),
+        Err(Error::Unsupported(_))
+    ));
+    server
+        .0
+        .git(&["-C", "server", "config", "uploadpack.allowFilter", "false"]);
+    assert!(matches!(
+        server.run(&["clone", "--filter=blob:none", HTTPS, "bad"]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(!server.0.path.join("bad").exists());
+    assert!(server.1.exchanges.is_empty());
+    server.1.truncate = true;
+    assert!(server.run(&["clone", HTTPS, "cut"]).is_err());
+    assert!(!server.0.path.join("cut/.git/HEAD").exists());
+    assert_eq!(
+        fs::read_dir(server.0.path.join("cut/.git/objects/pack"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

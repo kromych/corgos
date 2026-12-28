@@ -4,6 +4,7 @@ use super::super::{be32, Cursor, MAX_DISK_BYTES, MAX_DISK_OBJECTS, MAX_OBJECT};
 use super::{Error, Kind, Oid, Result, DELTA, PACK};
 use crate::PackReader;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use corgos_sha1::Sha1;
 use zlib_rs::{crc32::crc32, Inflate, InflateFlush, Status};
 
@@ -24,15 +25,34 @@ pub(super) struct Record {
     pub bytes: Vec<u8>,
 }
 
+pub(super) enum Reader<'a> {
+    File(&'a mut dyn PackReader),
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    Receiving(&'a mut dyn super::Incoming),
+}
+
 struct Input<'a> {
-    file: &'a mut dyn PackReader,
+    source: Reader<'a>,
     pages: Vec<(u64, Vec<u8>)>,
     hashed: u64,
     digest: Sha1,
     end: u64,
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
+    fn new(source: Reader<'a>, end: u64, hashed: u64) -> Self {
+        Self {
+            source,
+            end,
+            hashed,
+            digest: Sha1::new(),
+            pages: (0..SLOTS).map(|_| (0, Vec::new())).collect(),
+        }
+    }
+
     // The first pass reads aligned pages in order. Rereading a base
     // during delta resolution must not extend the pack digest.
     fn window(&mut self, at: u64) -> Result<&[u8]> {
@@ -45,14 +65,36 @@ impl Input<'_> {
         if *slot != start || bytes.is_empty() {
             let n = (self.end - start).min(PAGE) as usize;
             bytes.resize(n, 0);
-            self.file.read_at(start, bytes)?;
+            match &mut self.source {
+                Reader::File(file) => file.read_at(start, bytes)?,
+                #[cfg(any(
+                    target_os = "macos",
+                    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+                ))]
+                Reader::Receiving(stream) => {
+                    if self.hashed != start {
+                        return Err(PACK);
+                    }
+                    let read = stream.next(bytes)?;
+                    if read > n {
+                        return Err(PACK);
+                    }
+                    if read < n {
+                        self.end = start + read as u64;
+                        bytes.truncate(read);
+                        if at > self.end {
+                            return Err(PACK);
+                        }
+                    }
+                }
+            }
             *slot = start;
             if self.hashed < start {
                 return Err(PACK);
             }
-            if self.hashed < start + n as u64 {
+            if self.hashed < start + bytes.len() as u64 {
                 self.digest.update(&bytes[(self.hashed - start) as usize..]);
-                self.hashed = start + n as u64;
+                self.hashed = start + bytes.len() as u64;
             }
         }
         Ok(&bytes[(at - start) as usize..])
@@ -63,55 +105,77 @@ pub(super) struct Scan<'a> {
     input: Input<'a>,
     decoder: Inflate,
     pub count: usize,
-    pub hash: Oid,
-    remaining: u64,
+    charged: u64,
+    shared: Option<&'a AtomicU64>,
     cache: Vec<u8>,
 }
 
+// The exact input size is unknown during an overlapped scan. Enforce
+// the absolute ceiling then recheck the ratio at the verified trailer.
+fn allowance(end: u64) -> u64 {
+    (end * 128).clamp(512 << 20, 512 << 30)
+}
+
 impl<'a> Scan<'a> {
-    pub fn new(file: &'a mut dyn PackReader) -> Result<Self> {
-        if file.len() > MAX_DISK_BYTES {
-            return Err(Error::TooLarge);
-        }
-        let end = file.len().checked_sub(20).ok_or(PACK)?;
-        if end < 12 {
-            return Err(PACK);
-        }
-        let mut hash = Oid([0; 20]);
-        file.read_at(end, &mut hash.0)?;
-        let mut input = Input {
-            file,
-            end,
-            hashed: 0,
-            digest: Sha1::new(),
-            pages: (0..SLOTS).map(|_| (0, Vec::new())).collect(),
+    pub fn new(source: Reader<'a>) -> Result<Self> {
+        let end = match &source {
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            ))]
+            Reader::Receiving(_) => MAX_DISK_BYTES - 20,
+            Reader::File(file) => {
+                if file.len() > MAX_DISK_BYTES {
+                    return Err(Error::TooLarge);
+                }
+                file.len().checked_sub(20).ok_or(PACK)?
+            }
         };
+        let mut input = Input::new(source, end, 0);
         let header = input.window(0)?;
-        if &header[..4] != b"PACK" || !matches!(be32(header, 4)?, 2 | 3) {
+        if header.len() < 12 || &header[..4] != b"PACK" || !matches!(be32(header, 4)?, 2 | 3) {
             return Err(PACK);
         }
         let count = be32(header, 8)?;
         // A one-byte header and the shortest possible zlib stream.
-        if count > MAX_DISK_OBJECTS || count as u64 > (end - 12) / 9 {
+        if count > MAX_DISK_OBJECTS || count as u64 > (input.end - 12) / 9 {
             return Err(PACK);
         }
-        // Bound total output, including delta reconstruction and rereads.
-        let remaining = (end * 128).clamp(512 << 20, 512 << 30);
         Ok(Self {
             input,
             decoder: Inflate::new(true, 15),
             count,
-            hash,
-            remaining,
+            charged: 0,
+            shared: None,
             cache: Vec::new(),
         })
     }
 
+    pub fn reread(file: &'a mut dyn PackReader, count: usize, remaining: &'a AtomicU64) -> Self {
+        let end = file.len() - 20;
+        Self {
+            input: Input::new(Reader::File(file), end, end),
+            decoder: Inflate::new(true, 15),
+            count,
+            charged: 0,
+            shared: Some(remaining),
+            cache: Vec::new(),
+        }
+    }
+
     pub fn charge(&mut self, size: usize) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(size as u64)
-            .ok_or(Error::TooLarge)?;
+        if let Some(remaining) = self.shared {
+            remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_sub(size as u64)
+                })
+                .map_err(|_| Error::TooLarge)?;
+        } else {
+            self.charged += size as u64;
+            if self.charged > allowance(self.input.end) {
+                return Err(Error::TooLarge);
+            }
+        }
         Ok(())
     }
 
@@ -126,7 +190,8 @@ impl<'a> Scan<'a> {
         let mut header = [0; 32];
         let end = self.input.end;
         let bytes = self.input.window(offset)?;
-        let bytes = if bytes.len() < header.len() && offset + (bytes.len() as u64) < end {
+        let next = offset + bytes.len() as u64;
+        let bytes = if bytes.len() < header.len() && next < end && next.is_multiple_of(PAGE) {
             let n = bytes.len();
             header[..n].copy_from_slice(bytes);
             let more = self.input.window(offset + n as u64)?;
@@ -188,13 +253,31 @@ impl<'a> Scan<'a> {
         }
     }
 
-    pub fn check(&mut self, at: u64) -> Result<()> {
-        if at != self.input.end
-            || self.input.hashed != at
-            || core::mem::take(&mut self.input.digest).finalize() != self.hash.0
-        {
+    pub fn check(&mut self, at: u64) -> Result<(Oid, u64)> {
+        if self.input.hashed != at {
             return Err(PACK);
         }
-        Ok(())
+        let hash = match &mut self.input.source {
+            Reader::File(file) => {
+                if at != self.input.end {
+                    return Err(PACK);
+                }
+                let mut hash = Oid([0; 20]);
+                file.read_at(at, &mut hash.0)?;
+                hash
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+            ))]
+            Reader::Receiving(stream) => stream.finish()?,
+        };
+        if core::mem::take(&mut self.input.digest).finalize() != hash.0 {
+            return Err(PACK);
+        }
+        let remaining = allowance(at)
+            .checked_sub(self.charged)
+            .ok_or(Error::TooLarge)?;
+        Ok((hash, remaining))
     }
 }

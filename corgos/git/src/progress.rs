@@ -1,6 +1,7 @@
 //! Announce each clone stage immediately. Refresh counters at most once a
 //! second, keeping only the timings of long stages in the scrollback.
 use alloc::{boxed::Box, format, string::String};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub trait Progress {
     /// Monotonic milliseconds. The origin may be arbitrary.
@@ -22,6 +23,7 @@ pub(crate) struct Meter<'a> {
     last_bytes: u64,
     width: usize,
     stop: Option<Box<dyn FnOnce()>>,
+    pub(crate) scanned: Option<&'a AtomicUsize>,
 }
 
 /// Only show a short, printable basename supplied by the caller. Never
@@ -62,6 +64,7 @@ impl<'a> Meter<'a> {
             last_bytes: 0,
             width: 0,
             stop: None,
+            scanned: None,
         };
         meter.stage(phase);
         meter
@@ -108,15 +111,26 @@ impl<'a> Meter<'a> {
     }
 
     pub fn bytes(&mut self, bytes: u64) {
+        self.transfer(bytes, None);
+    }
+
+    pub fn transfer(&mut self, bytes: u64, indexed: Option<(usize, usize)>) {
         let previous = self.last_bytes;
         let phase = self.phase;
         self.update(bytes, |ms| {
             let per_sec = bytes.saturating_sub(previous).saturating_mul(1000) / ms;
-            format!("{phase}  {}  {}/s", size(bytes), size(per_sec))
+            let mut line = format!("{phase}  {}  {}/s", size(bytes), size(per_sec));
+            if let Some((done, total)) = indexed {
+                line.push_str(&format!("  indexed {done}/{total}"));
+            }
+            line
         });
     }
 
     pub fn count(&mut self, done: usize, total: usize) {
+        if let Some(counter) = self.scanned {
+            counter.store(done, Ordering::Relaxed);
+        }
         let phase = self.phase;
         self.update(0, |_| format!("{phase}  {done}/{total}"));
     }

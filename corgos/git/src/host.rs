@@ -210,6 +210,11 @@ impl Fs for Host {
         }))
     }
 
+    #[cfg(unix)]
+    fn growing_pack(&self, path: &str) -> Option<Box<dyn PackReader>> {
+        self.open_pack(path).ok()
+    }
+
     fn create_pack(
         &self,
         path: &str,

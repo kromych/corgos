@@ -15,13 +15,14 @@ pub trait BatchReader {
 }
 
 impl<F: Fs> Repository<'_, F> {
-    /// Clone the verified, sampled file-backed pack cursors for a read
-    /// worker on the same filesystem. No loose lookup is bypassed.
+    /// Share immutable packs and fork file-backed cursors for a worker.
+    /// Only a fresh, unpublished clone can skip loose lookups.
     pub fn batch_worker<'a>(&self, fs: &'a F) -> Option<impl Fn(Oid) -> Result<Object> + 'a> {
         let worker = Repository {
             fs,
             dir: self.dir.clone(),
             packs: self.packs.get()?.fork()?.into(),
+            shallow: Default::default(),
         };
         Some(move |id| worker.object(id))
     }
