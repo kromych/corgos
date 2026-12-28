@@ -3702,40 +3702,17 @@ fn handle_blk_ipc(
                         *slot = core::ptr::read_unaligned(hdr_ptr.add(i));
                     }
                 }
-                let sec_sz = (m.sector_size as usize).max(512);
-                let mut disk = m.disk(host);
-                let payload_base = (scratch_va + 4096) as *const u8;
-                let mut total_written = 0usize;
-                let mut total_ops = 0u64;
-                let mut total_secs = 0u64;
-                let mut batch_res: Result<(), i32> = Ok(());
-                for run in runs.iter().take(run_cnt) {
-                    let off = run.byte_offset as usize;
-                    let cnt = run.sector_count as usize;
-                    let len = cnt.saturating_mul(sec_sz);
-                    if cnt == 0 || cnt > u16::MAX as usize || off.saturating_add(len) > data_bytes {
-                        batch_res = Err(-EINVAL);
-                        break;
-                    }
-                    // SAFETY: `payload_base` maps `data_pages * 4096 >= data_bytes >= off + len` readable.
-                    let src = unsafe { core::slice::from_raw_parts(payload_base.add(off), len) };
-                    match disk.write_sectors(run.rel_lba, cnt as u16, src) {
-                        Ok(w) => {
-                            total_written += w;
-                            total_ops += 1;
-                            total_secs += cnt as u64;
-                        }
-                        Err(e) => {
-                            batch_res = Err(e);
-                            break;
-                        }
-                    }
-                }
+                // SAFETY: page zero contains the descriptors, followed by
+                // data_pages mapped readable pages covering data_bytes.
+                let payload = unsafe {
+                    core::slice::from_raw_parts((scratch_va + 4096) as *const u8, data_bytes)
+                };
+                let result = m.disk(host).write_runs(&runs[..run_cnt], payload);
                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, total_pages);
-                batch_res?;
-                m.w_ops += total_ops;
-                m.w_sec += total_secs;
-                reply.words[0] = total_written as u64;
+                result?;
+                m.w_ops += run_cnt as u64;
+                m.w_sec += data_bytes as u64 / u64::from(m.sector_size);
+                reply.words[0] = data_bytes as u64;
                 Ok(())
             }
             x if x == PosixOp::BlkFlush as u64 => {

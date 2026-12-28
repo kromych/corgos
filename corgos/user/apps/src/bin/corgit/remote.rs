@@ -29,21 +29,11 @@ struct Wait {
 
 struct Timed<'a, T>(T, &'a Wait);
 
-impl<T> Timed<'_, T> {
-    fn check(&self) -> core::result::Result<(), HttpError> {
-        if sys::clock_ns() >= self.1.deadline {
-            Err(HttpError::IoError)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 impl<'a> HttpConnector for Timed<'a, net_client::Connector> {
     type Stream = Timed<'a, net_client::TcpStream>;
     fn connect(&mut self, host: &str, port: u16) -> core::result::Result<Self::Stream, HttpError> {
-        self.check()?;
-        Ok(Timed(self.0.connect(host, port)?, self.1))
+        let stream = self.0.connect_until(host, port, self.1.deadline / 1_000_000)?;
+        Ok(Timed(stream, self.1))
     }
 }
 
@@ -92,8 +82,8 @@ impl HttpStream for Timed<'_, net_client::TcpStream> {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> core::result::Result<(), HttpError> {
-        self.check()?;
-        self.0.write_all(buf).inspect_err(|_| {
+        let deadline = self.1.deadline.min(sys::clock_ns().saturating_add(15_000_000_000));
+        self.0.write_until(buf, deadline / 1_000_000).inspect_err(|_| {
             self.1.failure.set(Some("writing the HTTPS socket"));
         })
     }

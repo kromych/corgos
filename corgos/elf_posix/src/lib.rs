@@ -24,6 +24,7 @@ pub mod line_edit;
 pub mod linux_abi;
 pub mod login_log;
 pub mod pager;
+pub mod pipe;
 pub mod screensaver;
 pub mod stack_symbols;
 pub mod symtab;

@@ -1,0 +1,19 @@
+NSLOOKUP(1)                   CorgOS Manual                   NSLOOKUP(1)
+
+NAME
+    nslookup - query a DNS server
+
+SYNOPSIS
+    nslookup [-type=A|AAAA|CNAME|NS|MX|TXT|PTR] NAME [SERVER]
+
+DESCRIPTION
+    Ask the configured DNS server for A records or look up an IPv4 address in reverse. The shell also accepts nslokkup. Responses must match the source, question and transaction ID. Truncated UDP replies are retried over TCP.
+
+OPTIONS
+    -type=TYPE
+        Choose a record type. AAAA answers can be displayed over IPv4.
+    SERVER
+        Use an IPv4 nameserver, optionally followed by a colon and port. The default is port 53.
+
+SEE ALSO
+    ping(1), ip(8), netstat(1)

@@ -569,27 +569,21 @@ impl HdaHw {
                 STREAM_TAG << 4,
             )?;
 
-            for &(hop_nid, conn_idx) in &p.hops {
-                self.verb(codec, hop_nid, VERB_SET_POWER_STATE, 0x00)?;
-                self.verb(codec, hop_nid, VERB_SET_CONN_SELECT, conn_idx)?;
-                // Unmute input amp on mixer/selector hops.
-                self.send_raw_verb(hda_amp_verb(
-                    codec, hop_nid, false, true, conn_idx, false, 0,
-                ))?;
-                self.send_raw_verb(hda_amp_verb(
-                    codec, hop_nid, true, false, 0, false, 0,
-                ))?;
+            for hop in &p.hops {
+                self.verb(codec, hop.nid, VERB_SET_POWER_STATE, 0x00)?;
+                self.verb(codec, hop.nid, VERB_SET_CONN_SELECT, hop.connection)?;
+                if hop.input_amp {
+                    self.send_raw_verb(hda_amp_verb(
+                        codec, hop.nid, false, true, hop.connection, false, 0,
+                    ))?;
+                }
+                if hop.output_amp && hop.nid != p.pin_nid {
+                    self.send_raw_verb(hda_amp_verb(
+                        codec, hop.nid, true, false, 0, false, 0,
+                    ))?;
+                }
             }
-
-            let (dac_mute, dac_gain) = compute_hw_amp_gain(p.dac_out_amp_cap, volume_pct);
-            self.send_raw_verb(hda_amp_verb(
-                codec, p.dac_nid, true, false, 0, dac_mute, dac_gain,
-            ))?;
-
-            let (pin_mute, pin_gain) = compute_hw_amp_gain(p.pin_out_amp_cap, volume_pct);
-            self.send_raw_verb(hda_amp_verb(
-                codec, p.pin_nid, true, false, 0, pin_mute, pin_gain,
-            ))?;
+            self.set_path_gain(p, volume_pct)?;
 
             let pin_ctrl = 0x40u8 | if p.pin_hp_drive { 0x80 } else { 0 };
             self.verb(codec, p.pin_nid, VERB_SET_PIN_WIDGET_CTRL, pin_ctrl)?;
@@ -600,18 +594,26 @@ impl HdaHw {
         Some(())
     }
 
+    // A pin without an output amplifier needs no gain verb. Some codecs
+    // route a spurious pin gain write to the DAC, silencing the whole mix.
+    fn set_path_gain(&mut self, path: &HdaOutputPath, volume_pct: u32) -> Option<()> {
+        for (nid, cap) in [
+            (path.dac_nid, path.dac_out_amp_cap),
+            (path.pin_nid, path.pin_out_amp_cap),
+        ] {
+            if let Some(cap) = cap {
+                let (mute, gain) = compute_hw_amp_gain(cap, volume_pct);
+                self.send_raw_verb(hda_amp_verb(
+                    self.codec_addr, nid, true, false, 0, mute, gain,
+                ))?;
+            }
+        }
+        Some(())
+    }
+
     fn apply_volume(&mut self, volume_pct: u32) {
-        let codec = self.codec_addr;
-        let paths = self.paths.clone();
-        for p in &paths {
-            let (dac_mute, dac_gain) = compute_hw_amp_gain(p.dac_out_amp_cap, volume_pct);
-            let _ = self.send_raw_verb(hda_amp_verb(
-                codec, p.dac_nid, true, false, 0, dac_mute, dac_gain,
-            ));
-            let (pin_mute, pin_gain) = compute_hw_amp_gain(p.pin_out_amp_cap, volume_pct);
-            let _ = self.send_raw_verb(hda_amp_verb(
-                codec, p.pin_nid, true, false, 0, pin_mute, pin_gain,
-            ));
+        for path in &self.paths.clone() {
+            let _ = self.set_path_gain(path, volume_pct);
         }
     }
 
@@ -927,16 +929,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         rep.words[1] = u64::from(muted);
                     }
                     AUDIO_OP_CLEAR_QUEUE => {
-                        playback.cancel(&mut ring, &mut hw);
-                        ring.clear_queue();
+                        if msg.words[5] == 0 {
+                            playback.cancel(&mut ring, &mut hw);
+                        }
+                        ring.clear_input(msg.words[5]);
                         rep.words[0] = 0;
                     }
                     AUDIO_OP_GET_QUEUED => {
-                        rep.words[0] = ring.queued_frames() as u64;
-                        rep.words[1] = ring.free_frames() as u64;
+                        let (queued, free) = ring.input_frames(msg.words[5]);
+                        rep.words[0] = queued as u64;
+                        rep.words[1] = free as u64;
                     }
                     AUDIO_OP_WRITE_PCM => {
-                        playback.cancel(&mut ring, &mut hw);
                         let byte_len = (msg.words[0] as usize).min(AUDIO_MAX_IPC_BYTES);
                         let src_rate = if msg.words[1] == 0 {
                             AUDIO_OUTPUT_RATE
@@ -949,16 +953,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             msg.words[2] as u32
                         };
                         let mut accepted = 0usize;
-                        if shm0 != 0 && byte_len > 0 {
+                        if shm0 != 0 && matches!(channels, 1 | 2) && byte_len >= channels as usize * 2 {
                             let pages = byte_len.div_ceil(PAGE_SIZE) as u64;
                             if sys::vm_map(CAP_SELF_ASPACE, shm0, scratch_va, VmPerms::READ, pages)
                                 .is_ok()
                             {
+                                // Failed mappings or incomplete frames leave a live call alone.
+                                playback.cancel(&mut ring, &mut hw);
                                 // SAFETY: `scratch_va` maps `shm0` readable for `pages * 4096 >= byte_len` bytes.
                                 let src = unsafe {
                                     core::slice::from_raw_parts(scratch_va as *const u8, byte_len)
                                 };
-                                accepted = ring.push_pcm_bytes(src, src_rate, channels);
+                                accepted = ring.push_input(msg.words[5], src, src_rate, channels);
                                 let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages);
                             }
                         }
@@ -966,10 +972,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             h.refill_completed_periods(&mut ring);
                         }
                         rep.words[0] = accepted as u64;
-                        rep.words[1] = ring.queued_frames() as u64;
+                        rep.words[1] = ring.input_frames(msg.words[5]).0 as u64;
                     }
                     AUDIO_OP_PROC_INFO => {
                         let mut text = format_proc_audio(hw.as_ref(), &ring);
+                        text.push_str(&alloc::format!(
+                            "active_inputs: {}\nmixed_frames: {}\n",
+                            ring.active_inputs(),
+                            ring.mixed_frames
+                        ));
                         text.push_str(if microphone.active() {
                             "microphone: active\n"
                         } else if hw.as_ref().is_some_and(|h| h.microphone.is_some()) {

@@ -461,35 +461,38 @@ const BOOT_LOG_ESP_PATHS: &[&CStr16] = &[
     uefi::cstr16!("boot.log"),
 ];
 
-fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) {
+fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) -> bool {
     let Some(mut root) = open_boot_esp_root() else {
-        return;
+        return false;
     };
     const REPORT_SCRATCH_PAGES: usize = 5;
     let Ok(scratch_ptr) =
         boot::allocate_pages(AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1), MemoryType::LOADER_DATA, REPORT_SCRATCH_PAGES)
     else {
-        return;
+        return false;
     };
     // SAFETY: `scratch_ptr` points to 5 freshly allocated 4 KiB pages owned exclusively here.
     let report_buf = unsafe {
         core::slice::from_raw_parts_mut(scratch_ptr.as_ptr(), REPORT_SCRATCH_PAGES * PAGE_SIZE)
     };
     let n = rec.format_report(report_buf);
+    let mut saved = false;
     if n > 0 {
         for &path in paths {
             if !append {
                 if let Ok(existing) = root.open(path, FileMode::ReadWrite, FileAttribute::empty()) {
-                    let _ = existing.delete();
+                    if existing.delete().is_err() {
+                        continue;
+                    }
                 }
             }
             if let Ok(file) = root.open(path, FileMode::CreateReadWrite, FileAttribute::empty()) {
                 if let Some(mut regular) = file.into_regular_file() {
-                    if append {
-                        let _ = regular.set_position(RegularFile::END_OF_FILE);
+                    if append && regular.set_position(RegularFile::END_OF_FILE).is_err() {
+                        continue;
                     }
-                    if regular.write(&report_buf[..n]).is_ok() {
-                        let _ = regular.flush();
+                    if regular.write(&report_buf[..n]).is_ok() && regular.flush().is_ok() {
+                        saved = true;
                         if append {
                             log::info!(target: boot_logger::PUBLIC, "Archived crash report ({n} bytes) to ESP");
                         } else {
@@ -504,13 +507,14 @@ fn write_report_to_esp(rec: &CrashRecord, paths: &[&CStr16], append: bool) {
     drop(root);
     // SAFETY: `scratch_ptr` was allocated above with `REPORT_SCRATCH_PAGES` and is no longer referenced.
     let _ = unsafe { boot::free_pages(scratch_ptr, REPORT_SCRATCH_PAGES) };
+    saved
 }
 
-fn archive_crash_to_esp(rec: &CrashRecord) {
+fn archive_crash_to_esp(rec: &CrashRecord) -> bool {
     if rec.kind == CrashKind::BootLog as u32 {
-        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false)
     } else {
-        write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+        write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true)
     }
 }
 
@@ -573,18 +577,18 @@ fn check_and_clear_intel_oc_wdt_status() -> Option<(u16, u32)> {
     None
 }
 
-fn write_diagnostic_boot_log(oc_wdt_fired: Option<(u16, u32)>) {
+fn write_diagnostic_boot_log(oc_wdt_fired: Option<(u16, u32)>) -> bool {
     let Ok(rec_ptr) =
         boot::allocate_pages(AllocateType::MaxAddress(MAX_PHYS_MEMORY - 1), MemoryType::LOADER_DATA, CRASH_STORE_PAGES)
     else {
-        return;
+        return false;
     };
     // SAFETY: `rec_ptr` owns `CRASH_STORE_PAGES` 4 KiB pages exclusively here.
     let rec = unsafe { &mut *(rec_ptr.as_ptr() as *mut CrashRecord) };
     rec.clear_in_place();
     // These diagnostics describe missing RAM from an unidentified boot.
     // Do not attribute that event to the loader performing recovery.
-    if let Some((port, ctl)) = oc_wdt_fired {
+    let saved = if let Some((port, ctl)) = oc_wdt_fired {
         rec.kind = CrashKind::WatchdogReset as u32;
         rec.exit_code = -1;
         rec.set_daemon_name(b"intel_oc_wdt");
@@ -592,18 +596,19 @@ fn write_diagnostic_boot_log(oc_wdt_fired: Option<(u16, u32)>) {
         let n = format_oc_wdt_msg(&mut msg, port, ctl);
         rec.set_msg(&msg[..n]);
         rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
-        write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
-        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+        let crash = write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false) || crash
     } else {
         rec.kind = CrashKind::BootLog as u32;
         rec.exit_code = 0;
         rec.set_daemon_name(b"boot_loader");
         rec.set_msg(b"no valid unconsumed CrashRecord in RAM");
         rec.finalize_with_build(corgos_abi::previous::BootBuild::UNKNOWN);
-        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
-    }
+        write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false)
+    };
     // SAFETY: `rec_ptr` was allocated above with `CRASH_STORE_PAGES` and is no longer referenced.
     let _ = unsafe { boot::free_pages(rec_ptr, CRASH_STORE_PAGES) };
+    saved
 }
 
 fn format_oc_wdt_msg(out: &mut [u8], port: u16, ctl: u32) -> usize {
@@ -677,7 +682,7 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
             // Delete one-shot variables before any I/O so firmware cannot enter a boot loop.
             let _ = runtime::delete_variable(COLLECT_ONCE_VAR, &CORGOS_VENDOR);
             let _ = runtime::delete_variable(BOOT_NEXT_VAR, &VariableVendor::GLOBAL_VARIABLE);
-            let mut archived = false;
+            let mut archived = None;
             let mut var_buf = [0u8; 16];
             if let Ok((pbytes, _)) =
                 runtime::get_variable(CRASH_BUF_VAR, &CORGOS_VENDOR, &mut var_buf)
@@ -689,25 +694,31 @@ fn handle_collect_boot_log(config: &BootLoaderConfig) -> Option<Status> {
                     if let Some(mut store) = PreviousStore::claim(prev_pa) {
                         let rec = store.record();
                         if rec.is_valid_unconsumed() {
-                            write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
+                            let mut saved = write_report_to_esp(rec, BOOT_LOG_ESP_PATHS, false);
                             if rec.kind != CrashKind::BootLog as u32 {
-                                write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
+                                saved |= write_report_to_esp(rec, CRASH_LOG_ESP_PATHS, true);
                             }
-                            store.consume();
-                            archived = true;
+                            if saved {
+                                store.consume();
+                            }
+                            archived = Some(saved);
                         }
                     }
                 }
             }
-            if !archived {
-                let oc_fired = check_and_clear_intel_oc_wdt_status();
-                write_diagnostic_boot_log(oc_fired);
+            let saved = archived.unwrap_or_else(|| {
+                write_diagnostic_boot_log(check_and_clear_intel_oc_wdt_status())
+            });
+            if !saved {
+                log::warn!(target: boot_logger::PUBLIC, "Failed to archive boot report to ESP");
             }
             if has_other_default_boot_entry() {
-                log::info!(target: boot_logger::PUBLIC, "Boot log archived; issuing UEFI warm reset to default BootOrder");
+                log::info!(target: boot_logger::PUBLIC, "Issuing UEFI warm reset to default BootOrder");
                 runtime::reset(ResetType::WARM, Status::SUCCESS, None);
             }
-            log::info!(target: boot_logger::PUBLIC, "ARCHIVED_BOOT_LOG_DONE");
+            if saved {
+                log::info!(target: boot_logger::PUBLIC, "ARCHIVED_BOOT_LOG_DONE");
+            }
             return Some(Status::LOAD_ERROR);
         }
     }
@@ -822,11 +833,11 @@ fn recover_and_alloc_crash_store(archive: bool) -> (u64, u64, u16) {
                             );
                         }
                     }
-                    if archive {
-                        archive_crash_to_esp(rec);
+                    let archived = archive && archive_crash_to_esp(rec);
+                    // Only suppress a duplicate after preserving a copy.
+                    if archived || prev_crash_phys != 0 {
+                        store.consume();
                     }
-                    // Mark old RAM buffer consumed so a secondary reset does not duplicate it.
-                    store.consume();
                 }
             }
         }

@@ -154,10 +154,7 @@ impl Receiver {
         {
             return None;
         }
-        Some(crate::playout::Reader {
-            source: self.sound.as_mut()?,
-            ms,
-        })
+        Some(self.sound.as_mut()?.reader(ms))
     }
     /// Only decoded media from the selected participant counts. A track
     /// announcement, a sender report or a queued Opus packet is insufficient.

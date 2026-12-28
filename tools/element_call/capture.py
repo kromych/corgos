@@ -73,23 +73,29 @@ async def controls(page, lab, console):
     answer = await press(b"n", b"Camera off")
     check(b"CAM ON" not in answer, "camera opened after denial")
     lab.mark("Guest cancelled camera sharing without a camera")
-    for confirm in (False, True):
+    async def challenge():
         output = await press(b"m", b"any other key to deny: ")
         digits = re.search(rb"Type ([0-9]{4}) then Enter", output)
         check(digits and b"[MIC ON]" not in output, "missing microphone prompt")
-        if not confirm:
-            # The console acknowledges denial even if it returns before
-            # Snout has presented a new toolbar frame.
-            result = await press(b"n", b"[MIC OFF]")
-            check(b"MIC ON" not in result, "microphone opened after denial")
-            lab.mark("Guest denied microphone access")
-            continue
-        await press(digits[1] + b"\n", b"[MIC ON]")
-        lab.mark("Console granted the synthetic microphone")
+        return digits[1]
+
+    await challenge()
+    # Wait for Snout to observe the console's denial. Sending M on
+    # the earlier MIC OFF alone could cancel the previous request.
+    result = await press(b"n", b"Mic muted")
+    check(b"[MIC OFF]" in result, "missing microphone denial")
+    check(b"MIC ON" not in result, "microphone opened after denial")
+    lab.mark("Guest denied microphone access")
+    baseline_packets, baseline_samples = await received(page, lab)
+    digits = await challenge()
+    await press(digits + b"\n", b"[MIC ON]")
+    lab.mark("Console granted the synthetic microphone")
     async with asyncio.timeout(10):
         while True:
             packets, samples = await received(page, lab)
-            if packets >= 5 and samples:
+            packets -= baseline_packets
+            samples -= baseline_samples
+            if packets >= 5 and samples > 0:
                 break
             await asyncio.sleep(0.5)
     # M is a stop request even when the camera prompt expects Y or N.

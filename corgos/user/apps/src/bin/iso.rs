@@ -18,8 +18,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_SET, S_IFDIR, S_IFMT};
+use corgos_abi::posix::{EIO, ENAMETOOLONG, O_RDONLY, SEEK_SET, S_IFDIR, S_IFMT};
+use corgos_apps::{
+    archive_sink::ArchiveSink,
+    blocking_io::{for_each_name, read},
+};
 use corgos_fs::iso9660::{self, Iso9660Builder, IsoSource};
+use corgos_pkg::FsSink;
 use libposix::{self as posix, pprintln};
 
 struct PosixFileSource {
@@ -33,19 +38,16 @@ impl IsoSource for PosixFileSource {
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
-        if posix::lseek(self.fd, offset as i64, SEEK_SET) < 0 {
-            return Err(-5);
+        if posix::lseek(self.fd, offset as i64, SEEK_SET) != offset as i64 {
+            return Err(-EIO);
         }
         let mut done = 0usize;
         while done < dst.len() {
-            let n = posix::read(self.fd, &mut dst[done..]);
-            if n < 0 {
-                return Err(n as i32);
-            }
+            let n = read(self.fd, &mut dst[done..])?;
             if n == 0 {
                 break;
             }
-            done += n as usize;
+            done += n;
         }
         Ok(done)
     }
@@ -123,31 +125,30 @@ fn unpack_dir(
     buf: &mut [u8],
     files_out: &mut usize,
 ) -> Result<(), i32> {
-    let _ = posix::mkdir(dest_dir, 0o755);
+    let rc = posix::mkdir(dest_dir, 0o755);
+    if rc < 0 && !posix::stat(dest_dir).is_ok_and(|st| st.st_mode & S_IFMT == S_IFDIR) {
+        return Err(rc);
+    }
+    let mut sink = ArchiveSink::new(0);
     let ents = iso9660::read_dir_entries(src, lba, size)?;
     for e in ents {
         let out_path = format!("{dest_dir}/{}", e.name);
         if e.is_dir {
             unpack_dir(src, e.extent_lba, e.size, &out_path, buf, files_out)?;
         } else {
-            let fd = posix::open(&out_path, O_WRONLY | O_CREAT | O_TRUNC, e.mode & 0o777);
-            if fd < 0 {
-                return Err(fd);
-            }
+            let mut file = sink
+                .create_file(&out_path, e.mode & 0o777)
+                .map_err(|_| -EIO)?;
             let mut off = 0u64;
             while off < e.size as u64 {
                 let n = iso9660::read_file_slice(src, &e, off, buf)?;
                 if n == 0 {
-                    break;
+                    return Err(-EIO);
                 }
-                let w = posix::write(fd, &buf[..n]);
-                if w < 0 {
-                    posix::close(fd);
-                    return Err(w as i32);
-                }
+                sink.write_file(&mut file, &buf[..n]).map_err(|_| -EIO)?;
                 off += n as u64;
             }
-            posix::close(fd);
+            sink.finish_file(file).map_err(|_| -EIO)?;
             *files_out += 1;
         }
     }
@@ -172,11 +173,21 @@ fn cmd_unpack(iso_path: &str, dest_dir: &str) -> i32 {
     };
     let mut buf = vec![0u8; 65536];
     let mut count = 0usize;
-    let res = unpack_dir(&src, vol.root_lba, vol.root_size, dest_dir, &mut buf, &mut count);
+    let res = unpack_dir(
+        &src,
+        vol.root_lba,
+        vol.root_size,
+        dest_dir,
+        &mut buf,
+        &mut count,
+    );
     posix::close(src.fd);
     match res {
         Ok(()) => {
-            pprintln!("iso: unpacked {count} files from '{}' into '{dest_dir}'", vol.volume_id);
+            pprintln!(
+                "iso: unpacked {count} files from '{}' into '{dest_dir}'",
+                vol.volume_id
+            );
             0
         }
         Err(e) => {
@@ -186,34 +197,17 @@ fn cmd_unpack(iso_path: &str, dest_dir: &str) -> i32 {
     }
 }
 
-fn read_all_file(path: &str) -> Result<Vec<u8>, i32> {
-    let fd = posix::open(path, O_RDONLY, 0);
-    if fd < 0 {
-        return Err(fd);
-    }
-    let mut data = Vec::new();
-    let mut chunk = vec![0u8; 65536];
-    loop {
-        let n = posix::read(fd, &mut chunk);
-        if n < 0 {
-            posix::close(fd);
-            return Err(n as i32);
-        }
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..n as usize]);
-    }
-    posix::close(fd);
-    Ok(data)
-}
-
-fn walk_pack(builder: &mut Iso9660Builder, host_dir: &str, iso_rel: &str, count: &mut usize) -> Result<(), i32> {
-    let ents = posix::getdents(host_dir)?;
-    for e in ents {
-        let name = core::str::from_utf8(&e.d_name[..e.d_namlen as usize]).unwrap_or("");
-        if name.is_empty() || name == "." || name == ".." {
-            continue;
+fn walk_pack(
+    builder: &mut Iso9660Builder,
+    host_dir: &str,
+    iso_rel: &str,
+    count: &mut usize,
+) -> Result<(), i32> {
+    for_each_name(host_dir, |name| {
+        // ISO directory records have a one-byte even length. The longest
+        // identifier, PX metadata and NM header leave 159 of 254 bytes.
+        if name.len() > 159 {
+            return Err(-ENAMETOOLONG);
         }
         let child_host = format!("{host_dir}/{name}");
         let child_iso = if iso_rel.is_empty() {
@@ -226,12 +220,12 @@ fn walk_pack(builder: &mut Iso9660Builder, host_dir: &str, iso_rel: &str, count:
             builder.add_dir(&child_iso, st.st_mode);
             walk_pack(builder, &child_host, &child_iso, count)?;
         } else {
-            let data = read_all_file(&child_host)?;
+            let data = posix::read_file_bytes(&child_host)?;
             builder.add_file(&child_iso, st.st_mode, data);
             *count += 1;
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 fn cmd_pack(args: &[String]) -> i32 {
@@ -255,7 +249,7 @@ fn cmd_pack(args: &[String]) -> i32 {
             }
         }
     }
-    if pos.len() < 2 {
+    if pos.len() != 2 {
         pprintln!("Usage: iso pack [--label VOLID] [--efi efi.img] <src_dir> <out.iso>");
         return 1;
     }
@@ -263,7 +257,7 @@ fn cmd_pack(args: &[String]) -> i32 {
     let out_iso = pos[1];
     let mut builder = Iso9660Builder::new(label);
     if let Some(ep) = efi_path {
-        match read_all_file(ep) {
+        match posix::read_file_bytes(ep) {
             Ok(img) => builder.set_efi_boot_image(img),
             Err(e) => {
                 pprintln!("iso: cannot read EFI image '{ep}' (err={e})");
@@ -277,18 +271,14 @@ fn cmd_pack(args: &[String]) -> i32 {
         return 1;
     }
     let image = builder.build();
-    let fd = posix::open(out_iso, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if fd < 0 {
-        pprintln!("iso: cannot create '{out_iso}' (err={fd})");
+    if let Err(e) = ArchiveSink::new(0).put(out_iso, &image, 0o644) {
+        pprintln!("iso: cannot write '{out_iso}' ({e:?})");
         return 1;
     }
-    let w = posix::write(fd, &image);
-    posix::close(fd);
-    if w < 0 || w as usize != image.len() {
-        pprintln!("iso: write failed (wrote {w} / {} bytes)", image.len());
-        return 1;
-    }
-    pprintln!("iso: packed {count} files into '{out_iso}' ({} bytes)", image.len());
+    pprintln!(
+        "iso: packed {count} files into '{out_iso}' ({} bytes)",
+        image.len()
+    );
     0
 }
 

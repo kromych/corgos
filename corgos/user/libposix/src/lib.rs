@@ -1502,7 +1502,7 @@ pub fn net_ping(dst_ip_be: u32, seq: u16) -> bool {
     let mut req = posix_msg(PosixOp::NetPing);
     req.words[0] = dst_ip_be as u64;
     req.words[1] = seq as u64;
-    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] != 0)
+    sys::ipc_call(CAP_POSIX_ENDPOINT, &req).is_ok_and(|r| r.words[0] == 1)
 }
 
 // Keep the extent of each reservation, including across a partial unmap.
@@ -1912,7 +1912,7 @@ pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, i32> {
 
 pub fn read_file_to_string(path: &str) -> Result<String, i32> {
     let out = read_file_bytes(path)?;
-    Ok(String::from(core::str::from_utf8(&out).unwrap_or("")))
+    String::from_utf8(out).map_err(|_| -EINVAL)
 }
 
 pub struct StdoutWriter;

@@ -7,7 +7,7 @@ SYNOPSIS
     xxd [-c cols] [-g group] [-l len] [-s offset] [-p] [-r] [-u] [file]
 
 DESCRIPTION
-    Formats binary input into canonical hexadecimal and ASCII columns or reconstructs binary output with -r.
+    Formats binary input into canonical hexadecimal and ASCII columns or reconstructs binary output with -r. Canonical reverse input accepts lines up to 8 MiB. Use -r -p for a continuous stream of hex pairs.
 
 OPTIONS
     -c cols

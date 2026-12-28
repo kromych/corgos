@@ -73,48 +73,31 @@ pub struct XhciDbcTransport<'a, M: MmioSpace> {
     mmio: &'a M,
     tx_buf: Vec<u8>,
     rx_fifo: VecDeque<u8>,
-    rx_armed: bool,
 }
 
 impl<'a, M: MmioSpace> XhciDbcTransport<'a, M> {
     pub fn new(dbc: &'a mut XhciDbc, mmio: &'a M) -> Self {
-        let mut t = Self {
+        dbc.post_rx_buffer(mmio, 0, 512);
+        Self {
             dbc,
             mmio,
             tx_buf: Vec::with_capacity(256),
             rx_fifo: VecDeque::with_capacity(512),
-            rx_armed: false,
-        };
-        t.ensure_rx_armed();
-        t
-    }
-
-    fn ensure_rx_armed(&mut self) {
-        if !self.rx_armed {
-            self.dbc.post_rx_buffer(self.mmio, 0, 512);
-            self.rx_armed = true;
         }
     }
 
     fn poll_dbc_rx(&mut self) {
-        self.ensure_rx_armed();
-        let rx_fifo = &mut self.rx_fifo;
-        let mut got_rx = false;
-        let _ = self.dbc.drain_events(self.mmio, |bytes| {
-            for &b in bytes {
-                rx_fifo.push_back(b);
-            }
-            got_rx = true;
-        });
-        if got_rx {
-            self.rx_armed = false;
-            self.ensure_rx_armed();
-        }
+        let fifo = &mut self.rx_fifo;
+        self.dbc.drain_events(self.mmio, |bytes| fifo.extend(bytes));
+        self.dbc.post_rx_buffer(self.mmio, 0, 512);
     }
 }
 
 impl<M: MmioSpace> DebugByteTransport for XhciDbcTransport<'_, M> {
     fn write_byte(&mut self, byte: u8) -> Result<(), TransportError> {
+        if self.tx_buf.len() >= 256 {
+            self.flush()?;
+        }
         self.tx_buf.push(byte);
         if self.tx_buf.len() >= 256 {
             self.flush()?;
@@ -123,21 +106,13 @@ impl<M: MmioSpace> DebugByteTransport for XhciDbcTransport<'_, M> {
     }
 
     fn flush(&mut self) -> Result<(), TransportError> {
+        self.poll_dbc_rx();
         if !self.tx_buf.is_empty() {
-            let mut off = 0usize;
-            while off < self.tx_buf.len() {
-                let n = self.dbc.write_bytes(self.mmio, &self.tx_buf[off..]);
-                if n == 0 {
-                    break;
-                }
-                off += n;
+            let n = self.dbc.write_bytes(self.mmio, &self.tx_buf);
+            self.tx_buf.drain(..n);
+            if !self.tx_buf.is_empty() {
+                return Err(TransportError);
             }
-            self.tx_buf.clear();
-            let _ = self.dbc.drain_events(self.mmio, |bytes| {
-                for &b in bytes {
-                    self.rx_fifo.push_back(b);
-                }
-            });
         }
         Ok(())
     }

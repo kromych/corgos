@@ -27,6 +27,12 @@ impl<D: BlockDevice> BlockDevice for Staged<'_, D> {
         self.base.block_count()
     }
 
+    fn flush(&mut self) -> Result<(), i32> {
+        // Retirements from before the transaction may still be cached.
+        // The staged changes themselves must stay private until publish.
+        self.base.flush()
+    }
+
     fn read_block(&self, number: u32, dst: &mut Block) -> Result<(), i32> {
         if let Some(change) = self.changes.iter().find(|c| c.number == number) {
             dst.copy_from_slice(change.after.as_slice());
@@ -56,26 +62,49 @@ impl<D: BlockDevice> BlockDevice for Staged<'_, D> {
 }
 
 impl<D: BlockDevice> Staged<'_, D> {
-    fn publish(self) -> Result<(), i32> {
+    fn publish(mut self, switch: Option<u32>) -> Result<(), i32> {
+        // The staged file must be durable before publishing its inode.
+        // Persist the directory switch before reclaiming the old inode or
+        // blocks, even when writeback sorts by block number.
+        if let Some(number) = switch {
+            let index = self.changes.iter().position(|c| c.number == number).ok_or(-EIO)?;
+            self.changes.swap(0, index);
+            self.base.flush()?;
+        }
         let mut touched = 0;
         let result = (|| {
             for change in &self.changes {
                 // The failed block itself may have been partially transferred.
                 touched += 1;
                 self.base.write_block(change.number, &change.after)?;
+                if switch == Some(change.number) {
+                    self.base.flush()?;
+                }
             }
             // The cache may accept every write above, then fail midway
             // through a batch. Do not release the before-images yet.
             self.base.writeback()
         })();
-        if let Err(mut error) = result {
+        if let Err(error) = result {
+            // The switch may already be durable even if its flush failed.
+            // Restore its inode and allocation metadata before pointing
+            // the directory entry back to it, then commit the name itself.
+            let mut failed = false;
             for undo in self.changes[..touched].iter().rev() {
-                if self.base.write_block(undo.number, &undo.before).is_err() && error != -EROFS {
-                    error = -EIO;
+                if switch == Some(undo.number) && touched > 1 {
+                    if failed {
+                        return Err(-EIO);
+                    }
+                    self.base.flush()?;
                 }
+                failed |= self.base.write_block(undo.number, &undo.before).is_err();
             }
-            self.base.writeback().map_err(|_| -EIO)?;
-            return Err(error);
+            if switch.is_some() {
+                self.base.flush()?;
+            } else {
+                self.base.writeback().map_err(|_| -EIO)?;
+            }
+            return Err(if failed && error != -EROFS { -EIO } else { error });
         }
         Ok(())
     }
@@ -113,9 +142,9 @@ impl<D: BlockDevice> ExtFs<D> {
                 if is_dir != dst_dir {
                     return Err(if is_dir { -ENOTDIR } else { -EISDIR });
                 }
-                true
+                Some(ino)
             }
-            Err(e) if e == -ENOENT => false,
+            Err(e) if e == -ENOENT => None,
             Err(e) => return Err(e),
         };
         for parent in [old_parent, new_parent] {
@@ -140,17 +169,22 @@ impl<D: BlockDevice> ExtFs<D> {
             dirty_groups: self.dirty_groups.clone(),
             last_alloc_group: self.last_alloc_group,
             meta_dirty: self.meta_dirty,
+            retired: self.retired,
+            allocation_fenced: self.allocation_fenced,
             now_unix: self.now_unix,
         };
-        if dst {
-            if is_dir {
-                tx.rmdir(new_path)?;
-            } else {
-                tx.unlink(new_path)?;
-            }
+        // Check the original destination for emptiness while it still
+        // contains every child, including the source of a possible move.
+        if let (true, Some(ino)) = (is_dir, dst) {
+            tx.unlink_inner(new_parent, new_name, ino, true, None)?;
         }
-        let kind = tx.remove_dir_entry(old_parent, old_name, src)?;
-        tx.add_dir_entry(new_parent, src, kind, new_name)?;
+        let (kind, _) = tx.edit_dir_entry(old_parent, old_name, src, None)?;
+        let switch = if let (false, Some(ino)) = (is_dir, dst) {
+            Some(tx.unlink_inner(new_parent, new_name, ino, false, Some((src, kind)))?)
+        } else {
+            tx.add_dir_entry(new_parent, src, kind, new_name)?;
+            None
+        };
         if is_dir && old_parent != new_parent {
             tx.update_dotdot(src, new_parent)?;
             let mut old = tx.read_inode(old_parent)?;
@@ -164,13 +198,14 @@ impl<D: BlockDevice> ExtFs<D> {
             new.ctime = tx.now_unix;
             tx.write_inode(&new)?;
         }
-        tx.dev.publish()?;
+        tx.dev.publish(switch)?;
         self.sb = tx.sb;
         self.groups = tx.groups;
         self.group_next_bit = tx.group_next_bit;
         self.dirty_groups = tx.dirty_groups;
         self.last_alloc_group = tx.last_alloc_group;
         self.meta_dirty = tx.meta_dirty;
+        self.retired |= tx.retired;
         Ok(true)
     }
 

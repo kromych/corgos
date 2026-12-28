@@ -434,7 +434,8 @@ pub enum DesktopAction {
     SaveSnout,
     SnoutLan { answer: bool, peer: String },
     SnoutMatrix { server: String, room: String, protected: bool, action: MatrixAction },
-    SaveFile { path: String, data: Vec<u8> },
+    SaveText,
+    PasteText { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),
     DeletePath(String),
@@ -505,6 +506,8 @@ impl ExplorerState {
 }
 
 pub struct TextPadState {
+    /// Last contents actually read or saved. A new note must not replace an existing file.
+    pub original: Option<String>,
     pub path: String,
     pub text: String,
     pub scroll_y: usize,
@@ -515,6 +518,7 @@ pub struct TextPadState {
 impl TextPadState {
     fn new() -> Self {
         Self {
+            original: None,
             path: String::from("/tmp/notes.txt"),
             text: String::from(
                 "CorgOS Wayland Text Pad\n\nUse Ctrl+C to copy to the Wayland clipboard\nand Ctrl+V to paste across windows.\n",
@@ -531,6 +535,7 @@ impl TextPadState {
 
     pub fn set_text(&mut self, path: String, text: String) {
         self.path = path;
+        self.original = Some(text.clone());
         self.text = text;
         self.scroll_y = 0;
         self.dirty = false;
@@ -1610,12 +1615,7 @@ impl DesktopShell {
                         }
                         "Paste" => self.textpad_paste(),
                         "Save" => {
-                            self.textpad.dirty = false;
-                            self.textpad.status_msg = format!("Saved {}", self.textpad.path);
-                            actions.push(DesktopAction::SaveFile {
-                                path: self.textpad.path.clone(),
-                                data: self.textpad.text.as_bytes().to_vec(),
-                            });
+                            actions.push(DesktopAction::SaveText);
                         }
                         "Clear" => {
                             self.textpad.text.clear();
@@ -1999,12 +1999,7 @@ impl DesktopShell {
                     self.mark_window_dirty(WindowKind::TextPad);
                 }
                 b's' => {
-                    self.textpad.dirty = false;
-                    self.textpad.status_msg = format!("Saved {}", self.textpad.path);
-                    actions.push(DesktopAction::SaveFile {
-                        path: self.textpad.path.clone(),
-                        data: self.textpad.text.as_bytes().to_vec(),
-                    });
+                    actions.push(DesktopAction::SaveText);
                     self.mark_window_dirty(WindowKind::TextPad);
                 }
                 _ => {}
@@ -2184,8 +2179,7 @@ impl DesktopShell {
             }
         } else if mime == CLIP_MIME_TEXT && !self.clipboard.data.is_empty() {
             let dst = join_path(&self.explorer.cwd, "pasted.txt");
-            self.explorer.status_msg = format!("Pasted text to {dst}");
-            actions.push(DesktopAction::SaveFile {
+            actions.push(DesktopAction::PasteText {
                 path: dst,
                 data: self.clipboard.data.clone(),
             });

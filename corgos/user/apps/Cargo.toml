@@ -86,6 +86,14 @@ name = "ip"
 path = "src/bin/ip.rs"
 
 [[bin]]
+name = "nslookup"
+path = "src/bin/nslookup.rs"
+
+[[bin]]
+name = "iperf"
+path = "src/bin/iperf.rs"
+
+[[bin]]
 name = "ping"
 path = "src/bin/ping.rs"
 
@@ -216,6 +224,10 @@ path = "src/bin/volume.rs"
 [[bin]]
 name = "aynid"
 path = "src/bin/aynid.rs"
+
+[[bin]]
+name = "record"
+path = "src/bin/record.rs"
 
 [[bin]]
 name = "bark"

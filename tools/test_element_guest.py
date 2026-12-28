@@ -226,6 +226,9 @@ async def exercise(args):
                     voice = re.search(rb"voice_blocks=(\d+)", output)
                     check(voice and int(voice[1]) > 0, "no guest voice blocks")
                     media["voice_blocks"] = int(voice[1])
+                    overlap = re.search(rb"duplex_frames=(\d+)", output)
+                    check(overlap and int(overlap[1]) > 0, "no simultaneous speaker and microphone audio")
+                    media["duplex_frames"] = int(overlap[1])
                 media["returned_chart"] = args.chart
                 media["protected"] = args.protected
                 media.update(zip(["decoded", "displayed", "dropped", "duplicates"], map(int, stats.groups())))

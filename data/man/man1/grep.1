@@ -7,7 +7,7 @@ SYNOPSIS
     grep [-E|-F] [-i] [-v] [-n] [-c] [-l] [-r|-R] [-o] [-H|-h] [-q] [-e pattern] <pattern> [file...]
 
 DESCRIPTION
-    Searches files or standard input for lines matching pattern. Exits 0 on match, 1 on no match, 2 on error.
+    Searches files or standard input one line at a time. A line larger than 16 MiB reports an error. Exits 0 on match, 1 on no match, 2 on error.
 
 OPTIONS
     -E

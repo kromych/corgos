@@ -11,7 +11,7 @@ use crate::{BlockDevice, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::posix::{EIO, EROFS};
+use corgos_abi::posix::EROFS;
 use spin::Mutex;
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -358,16 +358,6 @@ impl<D: BlockDevice> CachedBlockDev<D> {
         }
     }
 
-    // Validate a complete span before admitting a prefix, evicting any
-    // dirty page, or narrowing offsets to the device's u32 block numbers.
-    fn check_span(&self, first: u32, count: usize) -> Result<(), i32> {
-        let limit = self.total_blocks.min(u64::from(u32::MAX) + 1);
-        if count as u64 > limit.saturating_sub(u64::from(first)) {
-            return Err(-EIO);
-        }
-        Ok(())
-    }
-
     /// One-way fence for a damaged mount. Reject writes at cache admission
     /// and writeback, including eviction caused by a reader.
     pub(crate) fn make_read_only(&self) {
@@ -560,6 +550,22 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+    use corgos_abi::posix::EIO;
+
+    #[test]
+    fn default_io_rejects_the_whole_bad_batch_before_a_prefix() {
+        let mut disk = crate::mkfs::tests::SparseBlockDev::new(u64::MAX);
+        let mut pages = [[42; BLOCK_SIZE]; 2];
+        assert_eq!(disk.read_blocks(u32::MAX, &mut pages), Err(-EIO));
+        assert_eq!(pages, [[42; BLOCK_SIZE]; 2]);
+        assert_eq!(disk.write_blocks(u32::MAX, &pages), Err(-EIO));
+        assert_eq!(disk.write_block_runs(&[(0, 1), (u32::MAX, 2)], &[[42; BLOCK_SIZE]; 3]), Err(-EIO));
+        assert_eq!(disk.write_block_runs(&[(0, 1), (1, usize::MAX)], &pages), Err(-EIO));
+        assert_eq!(disk.write_block_runs(&[(0, 1)], &pages), Err(-EIO));
+        disk.read_block(0, &mut pages[0]).unwrap();
+        disk.read_block(u32::MAX, &mut pages[1]).unwrap();
+        assert_eq!(pages, [[0; BLOCK_SIZE]; 2]);
+    }
 
     #[test]
     fn invalid_span_does_not_evict_or_cache_a_prefix() {

@@ -1,4 +1,4 @@
-//! A single, explicitly authorized point-to-point video call.
+//! A single, explicitly authorized point-to-point call.
 mod plain;
 mod video;
 use super::peer::{self, hex, key, Socket, END, MS};
@@ -12,13 +12,13 @@ use corgos_net::snout::{Call, Frame, LIMIT_MS, MAX_FRAMES, MAX_JPEG};
 type Result<T> = core::result::Result<T, &'static str>;
 
 const LOCAL: &str = "calling requires the active local console in the foreground";
-const KEY_TAG: &[u8] = b"snout-key-v1 ";
+pub(super) const KEY_TAG: &[u8] = b"snout-key-v1 ";
 
-fn console() -> Result<()> {
+pub(super) fn console() -> Result<()> {
     posix::console_idle_timeout().map(|_| ()).ok_or(LOCAL)
 }
 
-fn display(text: &str) -> Result<()> {
+pub(super) fn display(text: &str) -> Result<()> {
     write_frame(text.as_bytes())
         .then_some(())
         .ok_or("cannot show call status")
@@ -158,7 +158,7 @@ pub(super) fn unencrypted(camera: (u8, u8), answering: bool, address: &str) -> R
     })
 }
 
-fn confirmed(
+pub(super) fn confirmed(
     ip: Option<Ipv4Addr>,
     port: u16,
     prompt: &str,

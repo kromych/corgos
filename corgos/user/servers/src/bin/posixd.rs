@@ -531,7 +531,16 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                         })
                     }
                 }
-                _ => match st.check_vfs_open_capacity(pid).and_then(|_| st.check_open_perm(pid, &norm, flags)) {
+                _ => match st.check_vfs_open_capacity(pid)
+                    .and_then(|_| st.check_open_perm(pid, &norm, flags))
+                    .and_then(|path| {
+                        if st.is_host_root(pid) {
+                            st.native_descriptor_path(pid, &path, flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL)
+                        } else {
+                            Ok(path)
+                        }
+                    })
+                {
                     Err(e) => Err(e),
                     Ok(eff_path) => match st.vfs_call_owned(
                         PosixOp::Open,
@@ -547,7 +556,11 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 },
             };
             reply.words[0] = match kind_res {
-                Ok(k) => match st.procs.get_mut(&pid).ok_or(-ESRCH).and_then(|p| p.alloc_fd(k)) {
+                Ok(k) => match st.procs.get_mut(&pid).ok_or(-ESRCH).and_then(|p| {
+                    let fd = p.alloc_fd_with_cloexec(k, flags & O_CLOEXEC != 0)?;
+                    p.fd_nonblock[fd as usize] = flags & O_NONBLOCK != 0;
+                    Ok(fd)
+                }) {
                     Ok(fd) => fd as u64,
                     Err(e) => (e as i64) as u64,
                 },
@@ -606,6 +619,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let nonblock = proc.and_then(|p| p.fd_nonblock.get(fd)).copied().unwrap_or(false);
             match kind {
                 None | Some(FdKind::PipeWrite(_)) => reply.words[0] = (-EBADF as i64) as u64,
+                Some(_) if max_len == 0 => reply.words[0] = 0,
                 Some(FdKind::NullDev) => reply.words[0] = 0,
                 Some(FdKind::ZeroDev) => reply.words[0] = st.write_client_bytes(shm0, &vec![0u8; max_len]) as u64,
                 Some(FdKind::RandomDev) => {
@@ -621,13 +635,14 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 }
                 Some(FdKind::VirtualFile { content, offset }) => {
                     let take = content.len().saturating_sub(offset).min(max_len);
-                    if take > 0 {
-                        st.write_client_bytes(shm0, &content[offset..offset + take]);
+                    if take > 0 && st.write_client_bytes(shm0, &content[offset..offset + take]) != take {
+                        reply.words[0] = (-EFAULT as i64) as u64;
+                    } else {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.fds[fd] = Some(FdKind::VirtualFile { content, offset: offset + take });
+                        }
+                        reply.words[0] = take as u64;
                     }
-                    if let Some(p) = st.procs.get_mut(&pid) {
-                        p.fds[fd] = Some(FdKind::VirtualFile { content, offset: offset + take });
-                    }
-                    reply.words[0] = take as u64;
                 }
                 Some(FdKind::SerialTty(tty)) => {
                     let tty_len = max_len.min(4096);
@@ -841,7 +856,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 return Some(reply);
             }
             let result = if matches!(op, PosixOp::Unlink | PosixOp::Rmdir) {
-                st.vfs_remove(op, &norm)
+                st.native_descriptor_path(pid, &norm, false).and_then(|path| st.vfs_remove(op, &path))
             } else {
                 st.vfs_call_owned(op, &norm, w1, w2, w3)
             };
@@ -919,13 +934,68 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 reply.words[0] = (e as i64) as u64;
                 return Some(reply);
             }
-            reply.words[0] = st
-                .vfs_call_two_paths_owned(op, &p1, &p2, w3)
-                .map_or_else(|e| (e as i64) as u64, |r| r.words[0]);
+            let result = if matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) {
+                st.native_descriptor_path(pid, &p1, false).and_then(|src| {
+                    let dst = st.native_descriptor_path(pid, &p2, false)?;
+                    st.vfs_call_two_paths(op, &src, &dst)
+                })
+            } else {
+                st.vfs_call_two_paths_owned(op, &p1, &p2, w3)
+            };
+            reply.words[0] = result.map_or_else(|e| (e as i64) as u64, |r| r.words[0]);
             Some(reply)
         }
         _ => None,
     }
+}
+
+fn handle_dns(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> (IpcMsg, bool, bool) {
+    let mut reply = IpcMsg::default();
+    let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
+    let limit = sys::clock_ns().saturating_add(corgos_net::stack::DNS_TIMEOUT_NS);
+    let deadline_ns = if msg.words[5] == 0 { limit } else { limit.min(msg.words[5]) };
+    if deadline_ns <= sys::clock_ns() {
+        reply.words[0] = (-ETIMEDOUT as i64) as u64;
+        return (reply, false, false);
+    }
+    if jid != 0 {
+        let info_req = IpcMsg {
+            tag: PosixOp::NetInfo as u64,
+            ..IpcMsg::default()
+        };
+        let dns_ip = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &info_req)
+            .map_or(u32::from_be_bytes([10, 0, 2, 3]), |r| (r.words[5] >> 32) as u32);
+        let eff_dns = if dns_ip == 0 { u32::from_be_bytes([10, 0, 2, 3]) } else { dns_ip };
+        if !st.jails.check_net_egress(jid, FILTER_PROTO_UDP, eff_dns, 53) {
+            reply.words[0] = (-EACCES as i64) as u64;
+            return (reply, false, false);
+        }
+    }
+    // One opaque ticket per blocking call, including concurrent
+    // requests for the same hostname from the same process.
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
+    let owner = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
+    let mut req = msg;
+    req.words[1] = owner;
+    req.words[2] = 0;
+    req.words[5] = deadline_ns;
+    match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
+        Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
+            st.deferred_io.push(DeferredIo::NetDns {
+                owner,
+                deadline_ns,
+                pid,
+                reply_cap,
+                shm_cap: shm0,
+                len: msg.words[0] as usize,
+            });
+            return (reply, true, true);
+        }
+        Ok(r) => reply = r,
+        Err(_) => reply.words[0] = (-ENOENT as i64) as u64,
+    }
+    (reply, false, false)
 }
 
 fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, reply_cap: CapId) -> (IpcMsg, bool, bool) {
@@ -1253,42 +1323,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 .vfs_call(PosixOp::Sync, "/", 0, 0)
                 .map_or((-EIO as i64) as u64, |r| r.words[0]);
         }
-        x if x == PosixOp::DnsResolve as u64 => {
-            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            let deadline_ns = if msg.words[5] == 0 { u64::MAX } else { msg.words[5] };
-            if deadline_ns <= sys::clock_ns() {
-                reply.words[0] = (-ETIMEDOUT as i64) as u64;
-                return (reply, false, false);
-            }
-            if jid != 0 {
-                let info_req = IpcMsg {
-                    tag: PosixOp::NetInfo as u64,
-                    ..IpcMsg::default()
-                };
-                let dns_ip = corgos_servers::ipc_call_resilient(SLOT_NET_EP, &info_req)
-                    .map_or(u32::from_be_bytes([10, 0, 2, 3]), |r| (r.words[5] >> 32) as u32);
-                let eff_dns = if dns_ip == 0 { u32::from_be_bytes([10, 0, 2, 3]) } else { dns_ip };
-                if !st.jails.check_net_egress(jid, FILTER_PROTO_UDP, eff_dns, 53) {
-                    reply.words[0] = (-EACCES as i64) as u64;
-                    return (reply, false, false);
-                }
-            }
-            match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
-                Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                    st.deferred_io.push(DeferredIo::NetDns {
-                        deadline_ns,
-                        pid,
-                        reply_cap,
-                        shm_cap: shm0,
-                        len: msg.words[0] as usize,
-                    });
-                    deferred = true;
-                    keep_shm0 = true;
-                }
-                Ok(r) => reply = r,
-                Err(_) => reply.words[0] = (-ENOENT as i64) as u64,
-            }
-        }
+        x if x == PosixOp::DnsResolve as u64 => return handle_dns(st, pid, msg, shm0, reply_cap),
         x if x == PosixOp::NtpSync as u64 => {
             if !st.is_host_root(pid) {
                 reply.words[0] = (-EPERM as i64) as u64;
@@ -1400,7 +1435,8 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 return (reply, false, false);
             }
             let mut req = msg;
-            req.words[2] = 1;
+            req.words[2] = 1; // submit once, subsequent polls only collect
+            req.words[3] = pid as u64;
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetPing {
@@ -1408,6 +1444,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         dst_ip: msg.words[0] as u32,
                         seq: msg.words[1] as u16,
                         reply_cap,
+                        deadline_ns: sys::clock_ns().saturating_add(corgos_net::stack::PING_TIMEOUT_NS),
                     });
                     deferred = true;
                 }

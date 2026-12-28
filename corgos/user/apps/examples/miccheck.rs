@@ -33,6 +33,9 @@ fn test(mode: &str) -> Result<(), i32> {
         return Ok(());
     }
     check!(matches!(mode, "idle" | "exit" | "switch"));
+    // A live call must keep its incoming PCM lease even while the prompt
+    // and the independent input stream are active.
+    let mut speaker = posix::AudioStream::open()?;
     let mut input = Microphone::request()?;
     check!(input.try_read(&mut samples) == Err(-EPERM));
     check!(samples == [42; mic::FRAMES]);
@@ -66,9 +69,19 @@ fn test(mode: &str) -> Result<(), i32> {
         previous = status.sample_ns;
         let n = encoder.encode(&samples, &mut packet).map_err(|_| -EIO)?;
         check!(decoder.decode(&packet[..n], &mut stereo) == Ok(960));
+        speaker.try_write(&stereo)?;
         blocks += 1;
     }
     check!(blocks == 5);
+    // DMA completion may lag the fifth capture block. Keep both streams
+    // active and require playback to advance before the input closes.
+    while speaker.status()?.played_frames == 0 && sys::clock_ns() < until {
+        sys::thread_sleep_ns(3_000_000);
+    }
+    check!(speaker.status()?.played_frames > 0);
+    let next = input.try_read(&mut samples);
+    check!(next.is_ok() || next == Err(-EAGAIN));
+    drop(speaker);
     pprintln!("miccheck five synthetic blocks");
     if mode == "exit" {
         core::mem::forget(input);

@@ -77,6 +77,11 @@ fn user_history_path() -> String {
 }
 
 fn resolve_cmd_path(cmd: &str) -> String {
+    let cmd = match cmd {
+        "iperf3" | "ipperf" => "iperf",
+        "nslokkup" => "nslookup",
+        _ => cmd,
+    };
     if cmd.contains('/') {
         String::from(cmd)
     } else {
@@ -767,24 +772,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let result = execute_line(line, &mut history, &mut jobs, &mut saver);
         posix::exit(result.code);
     }
-    if !needs_login {
-        if let Some(path) = args.get(1).filter(|arg| !arg.starts_with('-')) {
-            let Ok(script) = posix::read_file_to_string(path) else {
-                pprintln!("sh: cannot read '{path}'");
-                posix::exit(1);
-            };
-            let mut result = Outcome::exit(0);
-            for line in script.lines().map(str::trim) {
-                if !line.is_empty() && !line.starts_with('#') {
-                    result = execute_line(line, &mut history, &mut jobs, &mut saver);
-                    if result.stop {
-                        break;
-                    }
-                }
-            }
-            posix::exit(result.code);
-        }
-    }
     let is_tty1 = args.iter().any(|a| a == "--tty1");
     let force_pty = args.iter().any(|a| a == "--pty");
     let vt_num: Option<u8> = args
@@ -813,6 +800,34 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     if needs_login {
         login(&args);
     }
+    let script = args.get(1).filter(|arg| !arg.starts_with('-'));
+    if script.is_some() || (!force_pty && !posix::isatty(0)) {
+        let fd = match script {
+            Some(path) => posix::open(path, O_RDONLY | corgos_abi::posix::O_CLOEXEC, 0),
+            None => 0,
+        };
+        if fd < 0 {
+            let _ = posix::write(2, format!("sh: cannot open '{}' ({fd})\n", args[1]).as_bytes());
+            posix::exit(1);
+        }
+        let mut result = Outcome::exit(0);
+        let read = corgos_apps::blocking_io::for_each_line(fd, 1024 * 1024, |line| {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                result = execute_line(line, &mut history, &mut jobs, &mut saver);
+            }
+            Ok(!result.stop)
+        });
+        if script.is_some() {
+            posix::close(fd);
+        }
+        if let Err(e) = read {
+            let name = script.map_or("stdin", String::as_str);
+            let _ = posix::write(2, format!("sh: cannot read '{name}' ({e})\n").as_bytes());
+            posix::exit(1);
+        }
+        posix::exit(result.code);
+    }
     if is_tty1 {
         pprintln!("\nCorgOS tty1");
         pprintln!("Type 'perf top' or 'perf stacks 3' to inspect stack backtraces.");
@@ -828,14 +843,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         history.load_from_text(&saved);
     }
 
-    let interactive_tty = force_pty || posix::isatty(0);
     let mut editor = LineEditor::new();
     let mut pending_in: VecDeque<u8> = VecDeque::new();
-    let mut raw_buf = [0u8; 256];
-    let mut plain_line = String::new();
 
     loop {
-        reap_background_jobs(&mut jobs, interactive_tty);
+        reap_background_jobs(&mut jobs, true);
         let cwd = posix::getcwd();
         let host = posix::gethostname();
         let sigil = if posix::geteuid() == 0 { '#' } else { '$' };
@@ -848,39 +860,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         pprint!("{prompt}");
 
-        let submitted = if interactive_tty {
-            let Some(line) = read_line_interactive(
-                &prompt,
-                &mut editor,
-                &history,
-                &mut pending_in,
-                saver,
-            ) else {
-                pprintln!("");
-                posix::exit(0);
-            };
-            line
-        } else {
-            plain_line.clear();
-            let mut eof = false;
-            loop {
-                let n = posix::read(0, &mut raw_buf);
-                if n <= 0 {
-                    eof = true;
-                    break;
-                }
-                let chunk = core::str::from_utf8(&raw_buf[..n as usize]).unwrap_or("");
-                plain_line.push_str(chunk);
-                if plain_line.ends_with('\n') {
-                    break;
-                }
-            }
-            if eof && plain_line.is_empty() {
-                posix::exit(0);
-            }
-            plain_line.clone()
+        let Some(submitted) = read_line_interactive(
+            &prompt, &mut editor, &history, &mut pending_in, saver,
+        ) else {
+            pprintln!("");
+            posix::exit(0);
         };
-
         let trimmed = submitted.trim();
         let effective = if let Some(expanded) = history.expand(trimmed) {
             pprintln!("{expanded}");

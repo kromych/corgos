@@ -1,6 +1,32 @@
 use super::{fs, Scratch, AUTHOR};
 
 #[test]
+fn untracked_status_respects_path_depth_and_last_option() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    fs::create_dir_all(repo.0.join("src/deep")).unwrap();
+    fs::write(repo.0.join("src/deep/new"), "new").unwrap();
+    for path in [".", "src", "src/deep", "src/deep/new"] {
+        repo.same(&["status", "--porcelain", "--", path]);
+    }
+    repo.same(&["status", "--porcelain", "-uno", "-uall"]);
+    repo.same(&["status", "--porcelain", "-uall", "-uno"]);
+}
+
+#[test]
+fn ignore_bom_and_escaped_spaces_match_native_git() {
+    let repo = Scratch::new();
+    repo.corgit(&["init"]);
+    fs::write(repo.0.join(".gitignore"), "\u{feff}first\nspace\\   \nplain   \n").unwrap();
+    for name in ["first", "space", "space ", "plain", "plain "] {
+        fs::write(repo.0.join(name), "file").unwrap();
+    }
+    repo.same(&["status", "--porcelain"]);
+    repo.corgit(&["add", "."]);
+    assert_eq!(repo.git(&["ls-files"]), b".gitignore\nplain \nspace\n");
+}
+
+#[test]
 fn stage_then_edit_commits_the_index_and_keeps_the_worktree() {
     let repo = Scratch::new();
     repo.corgit(&["init"]);

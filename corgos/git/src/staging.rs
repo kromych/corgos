@@ -581,7 +581,10 @@ impl<F: Fs> Repository<'_, F> {
                 }
                 "--no-renames" => renames = false,
                 "-uno" | "--untracked-files=no" => untracked = false,
-                "-u" | "-uall" | "--untracked-files=all" => all = true,
+                "-u" | "-uall" | "--untracked-files=all" => {
+                    untracked = true;
+                    all = true;
+                }
                 _ => break,
             }
             args = rest;
@@ -673,6 +676,9 @@ impl<F: Fs> Repository<'_, F> {
                 let mut name = path.as_str();
                 if !all {
                     for (i, _) in path.match_indices('/') {
+                        if !paths.contains(&path[..i]) {
+                            continue;
+                        }
                         let dir = &path[..=i];
                         if !state
                             .files

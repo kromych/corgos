@@ -39,7 +39,7 @@ use corgos_net::router::{
     NeighborTable, RouteTable,
 };
 use corgos_net::stack::{
-    parse_ipv4_literal, CorgosNetStack, DnsQueryHandle, DEFAULT_GATEWAY_IP, DEFAULT_LOCAL_IP,
+    parse_ipv4_literal, CorgosNetStack, DEFAULT_GATEWAY_IP, DEFAULT_LOCAL_IP,
     LOOPBACK_IP,
 };
 use corgos_servers::net_capture::{parse_ipv4_cidr, parse_mac_addr, CaptureTap};
@@ -83,7 +83,7 @@ struct NicSlot {
     stack: CorgosNetStack,
     mac: [u8; 6],
     link_up: bool,
-    dhcp_logged: bool,
+    dhcp_route: Option<([u8; 4], u8, [u8; 4])>,
     is_static_cfg: bool,
     fwd_rx_pkts: u64,
     fwd_tx_pkts: u64,
@@ -217,8 +217,6 @@ struct NetServer {
     nics: Vec<NicSlot>,
     socks: Vec<Option<GlobalSock>>,
     hostname: String,
-    sent_pings: Vec<(u16, u64, usize)>,
-    pending_dns: BTreeMap<String, (usize, DnsQueryHandle, u64)>,
     pending_mdns: BTreeMap<String, (u64, u64)>,
     sntp: SntpClient,
     sntp_nic: Option<usize>,
@@ -672,7 +670,11 @@ impl NetServer {
         String::from(core::str::from_utf8(&bytes).unwrap_or("").trim())
     }
 
-    fn handle_dns_resolve(&mut self, host: &str, now: u64) -> i64 {
+    fn pending_dns(&self) -> bool {
+        self.nics.iter().any(|nic| nic.stack.has_lookups())
+    }
+
+    fn handle_dns_resolve(&mut self, host: &str, owner: u64, deadline: u64, now: u64) -> i64 {
         if host == "localhost" {
             return u32::from_be_bytes(LOOPBACK_IP) as i64;
         }
@@ -697,6 +699,7 @@ impl NetServer {
                 }
             }
             let (should_send, timed_out) = match self.pending_mdns.get_mut(&fqdn) {
+                None if deadline == 0 => return -ENOENT as i64,
                 None => {
                     self.pending_mdns.insert(fqdn.clone(), (now, now));
                     (true, false)
@@ -727,36 +730,13 @@ impl NetServer {
             return -EAGAIN as i64;
         }
 
-        let p = self.primary_nic_idx();
-        let qh_res = if let Some((ni, existing, last)) = self.pending_dns.get_mut(host) {
-            *last = now;
-            Ok((*ni, *existing))
-        } else {
-            match self.nics[p].stack.dns_start(host, now) {
-                Ok(qh) => {
-                    self.pending_dns.insert(String::from(host), (p, qh, now));
-                    self.flush_nic_tx(p, now);
-                    Ok((p, qh))
-                }
-                Err(e) => Err(e),
-            }
-        };
-        match qh_res {
-            Ok((ni, qh)) => match self.nics[ni].stack.dns_poll(qh, now) {
-                Ok(Some(ip)) => {
-                    self.pending_dns.remove(host);
-                    self.nics[ni].stack.dns_cache_insert(host, ip, now);
-                    ip as i64
-                }
-                Ok(None) => {
-                    self.flush_nic_tx(ni, now);
-                    -EAGAIN as i64
-                }
-                Err(e) => {
-                    self.pending_dns.remove(host);
-                    e as i64
-                }
-            },
+        let ni = self.nics.iter().position(|n| n.stack.resolving(host))
+            .unwrap_or_else(|| self.primary_nic_idx());
+        let result = self.nics[ni].stack.resolve_dns(host, owner, deadline, now);
+        self.flush_nic_tx(ni, now);
+        match result {
+            Ok(Some(ip)) => ip as i64,
+            Ok(None) => -EAGAIN as i64,
             Err(e) => e as i64,
         }
     }
@@ -860,32 +840,18 @@ impl NetServer {
             }
             x if x == PosixOp::NetPing as u64 => {
                 let dst_be = msg.words[0] as u32;
-                let dst = dst_be.to_be_bytes();
                 let seq = msg.words[1] as u16;
-                if !self.any_hw_link() {
-                    reply.words[0] = 0;
-                } else if self.nics.iter_mut().any(|n| n.stack.take_ping_reply(seq)) {
-                    self.sent_pings.retain(|(s, _, _)| *s != seq);
-                    reply.words[0] = 1;
+                let ni = self.nic_for_dst_ip(dst_be);
+                let owner = msg.words[3];
+                reply.words[0] = if !self.nics[ni].has_hw_link() {
+                    0
+                } else if msg.words[2] != 0 {
+                    self.nics[ni].stack.begin_ping(owner, dst_be.to_be_bytes(), seq, now);
+                    self.flush_nic_tx(ni, now);
+                    -EAGAIN as u64
                 } else {
-                    let ni = self.nic_for_dst_ip(dst_be);
-                    let should_send = match self.sent_pings.iter_mut().find(|(s, _, _)| *s == seq) {
-                        None => {
-                            self.sent_pings.push((seq, now, ni));
-                            true
-                        }
-                        Some((_, last_ns, _)) if now.saturating_sub(*last_ns) >= 200_000_000 => {
-                            *last_ns = now;
-                            true
-                        }
-                        Some(_) => false,
-                    };
-                    if should_send {
-                        self.nics[ni].stack.send_icmp_ping(dst, seq, now);
-                        self.flush_nic_tx(ni, now);
-                    }
-                    reply.words[0] = (-EAGAIN as i64) as u64;
-                }
+                    self.nics[ni].stack.ping_result(owner, seq).map_or(-EAGAIN as u64, u64::from)
+                };
             }
             x if x == PosixOp::Socket as u64 => {
                 let stype = msg.words[0] as i32;
@@ -945,9 +911,20 @@ impl NetServer {
                 Err(e) => reply.words[0] = (e as i64) as u64,
             },
             x if x == PosixOp::DnsResolve as u64 => {
-                let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                let host = self.read_ipc_str(shm, msg.words[0] as usize);
-                reply.words[0] = self.handle_dns_resolve(&host, now) as u64;
+                let owner = msg.words[1];
+                let rc = if msg.words[2] != 0 {
+                    0 // Explicit cancellation, including process exit.
+                } else {
+                    let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+                    let host = self.read_ipc_str(shm, msg.words[0] as usize);
+                    self.handle_dns_resolve(&host, owner, msg.words[5], now)
+                };
+                if rc != -EAGAIN as i64 {
+                    for nic in &mut self.nics {
+                        nic.stack.cancel_lookup(owner);
+                    }
+                }
+                reply.words[0] = rc as u64;
             }
             x if x == PosixOp::NtpSync as u64 => {
                 let shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -995,7 +972,7 @@ impl NetServer {
                 } else {
                     let target_nic = self.nic_for_dst_ip(dst_ip);
                     reply.words[0] = match self.materialize_single(gsid, target_nic) {
-                        Ok((ni, is)) => match self.nics[ni].stack.connect(is, dst_ip, dst_port, now) {
+                        Ok((ni, is)) => match self.nics[ni].stack.connect_until(is, dst_ip, dst_port, now, msg.words[5]) {
                             Ok(()) => {
                                 self.flush_nic_tx(ni, now);
                                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
@@ -1624,7 +1601,7 @@ impl NetServer {
             self.nics[nic_idx].stack.set_mdns_responder_enabled(false);
             self.nics[nic_idx].stack.deactivate_external_link();
             self.nics[nic_idx].link_up = false;
-            self.nics[nic_idx].dhcp_logged = false;
+            self.nics[nic_idx].dhcp_route = None;
             self.sync_nic_route(nic_idx);
             self.recompute_mdns_responders(now, true);
             activity = true;
@@ -1638,7 +1615,7 @@ impl NetServer {
                 let host = self.hostname.clone();
                 self.nics[nic_idx].mac = mac;
                 self.nics[nic_idx].link_up = true;
-                self.nics[nic_idx].dhcp_logged = false;
+                self.nics[nic_idx].dhcp_route = None;
                 // Keep mDNS responder suppressed until DHCP configures an IP and
                 // `recompute_mdns_responders` elects the subnet's sole responder.
                 self.nics[nic_idx].stack.set_mdns_responder_enabled(false);
@@ -1996,15 +1973,6 @@ impl NetServer {
 
     fn post_poll_housekeeping(&mut self, now: u64) {
         self.captures.reap_inactive();
-        // A killed resolver no longer polls for its answer. Drop abandoned
-        // queries so they cannot keep the 100 ms housekeeping timer armed.
-        self.pending_dns.retain(|_, (ni, qh, last)| {
-            if now.saturating_sub(*last) < 30_000_000_000 {
-                return true;
-            }
-            self.nics[*ni].stack.dns_cancel(*qh);
-            false
-        });
         self.pending_mdns.retain(|_, (start, _)| now.saturating_sub(*start) < 30_000_000_000);
         let mut new_dhcp = false;
         let mut sync_mask = 0u8;
@@ -2012,12 +1980,17 @@ impl NetServer {
             if !nic.has_hw_link() {
                 continue;
             }
-            if nic.stack.dhcp_configured() && !nic.dhcp_logged {
-                nic.dhcp_logged = true;
-                new_dhcp = true;
+            // A lease can change subnet or lose its gateway without carrier loss.
+            let ip = nic.stack.local_ip();
+            let gw = nic.stack.gateway_ip();
+            let route = nic.stack.dhcp_configured().then_some((ip, nic.stack.prefix_len(), gw));
+            let changed = route != nic.dhcp_route;
+            if changed {
+                nic.dhcp_route = route;
                 sync_mask |= 1u8 << ni.min(7);
-                let ip = nic.stack.local_ip();
-                let gw = nic.stack.gateway_ip();
+            }
+            if changed && route.is_some() {
+                new_dhcp = true;
                 let dns = nic.stack.primary_dns();
                 uprintln!(
                     "[netd] DHCPv4 lease acquired on {}: IP={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} (mDNS={})",
@@ -2053,11 +2026,10 @@ impl NetServer {
             if p < self.nics.len() && self.nics[p].stack.dhcp_configured() {
                 self.sntp_nic = Some(p);
                 self.sntp.maybe_start_auto(&mut self.nics[p].stack, now);
-                if self.sntp.step(&mut self.nics[p].stack, now) {
-                    self.flush_nic_tx(p, now);
+                let changed = self.sntp.step(&mut self.nics[p].stack, now);
+                self.flush_nic_tx(p, now);
+                if changed {
                     let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);
-                } else {
-                    self.flush_nic_tx(p, now);
                 }
             }
         }
@@ -2102,8 +2074,7 @@ impl NetServer {
                 }
             }
         }
-        if (!self.sent_pings.is_empty()
-            || !self.pending_dns.is_empty()
+        if (self.pending_dns()
             || !self.pending_mdns.is_empty()
             || self.sntp.is_active())
             && (timeout_ns == 0 || timeout_ns > 100_000_000)
@@ -2250,7 +2221,7 @@ fn new_shm_nic_slot(
         stack,
         mac: default_mac,
         link_up: false,
-        dhcp_logged: false,
+        dhcp_route: None,
         is_static_cfg: false,
         fwd_rx_pkts: 0,
         fwd_tx_pkts: 0,
@@ -2372,7 +2343,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             stack: stack0,
             mac: mac0,
             link_up: true,
-            dhcp_logged: false,
+            dhcp_route: None,
             is_static_cfg: false,
             fwd_rx_pkts: 0,
             fwd_tx_pkts: 0,
@@ -2416,7 +2387,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 stack,
                 mac,
                 link_up: true,
-                dhcp_logged: false,
+                dhcp_route: None,
                 is_static_cfg: false,
                 fwd_rx_pkts: 0,
                 fwd_tx_pkts: 0,
@@ -2472,7 +2443,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 stack: CorgosNetStack::new(default_mac, LOOPBACK_IP, LOOPBACK_IP),
                 mac: [0; 6],
                 link_up: false,
-                dhcp_logged: false,
+                dhcp_route: None,
                 is_static_cfg: false,
                 fwd_rx_pkts: 0,
                 fwd_tx_pkts: 0,
@@ -2504,8 +2475,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         nics,
         socks: Vec::new(),
         hostname: String::from("corgos"),
-        sent_pings: Vec::new(),
-        pending_dns: BTreeMap::new(),
         pending_mdns: BTreeMap::new(),
         sntp: SntpClient::new(),
         sntp_nic: None,
@@ -2656,8 +2625,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             changed |= srv.step_sntp(after_now);
             if changed
-                || !srv.sent_pings.is_empty()
-                || !srv.pending_dns.is_empty()
+                || srv.pending_dns()
                 || !srv.pending_mdns.is_empty()
             {
                 let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 2);

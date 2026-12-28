@@ -105,7 +105,8 @@ fn format_with_uuid<D: BlockDevice>(
     now_unix: u32,
     uuid: Option<[u8; 16]>,
 ) -> Result<MkfsStats, i32> {
-    let raw_blocks = dev.block_count().min(u32::MAX as u64) as u32;
+    // Never format a prefix of a device too large for the ext2 block count.
+    let raw_blocks = u32::try_from(dev.block_count()).map_err(|_| -EINVAL)?;
     if raw_blocks < 128 {
         return Err(-ENOSPC);
     }
@@ -242,21 +243,21 @@ fn format_with_uuid<D: BlockDevice>(
 
     let zeros: Vec<[u8; BLOCK_SIZE]> = vec![[0u8; BLOCK_SIZE]; ZERO_BATCH_BLOCKS];
 
-    // Write per-group metadata (superblock + GDT backups, block/inode bitmaps, zeroed inode tables).
+    // Invalidate a previous primary before reusing its metadata. A cut during
+    // formatting must leave an unmountable volume, never a valid superblock
+    // pointing at a mixture of old and new allocation tables.
+    dev.write_block(0, &[0; BLOCK_SIZE])?;
+    dev.flush()?;
+
     for (g_idx, gl) in groups.iter().enumerate() {
         if gl.has_super {
-            let mut sb_blk = [0u8; BLOCK_SIZE];
-            let mut sb_copy = sb_raw;
-            w16(&mut sb_copy, 90, g_idx as u16);
-            if g_idx == 0 {
-                // Primary superblock sits at byte offset 1024 in block 0 (first 1024 bytes zeroed
-                // so any stale MBR/GPT signature on sector 0..1 is wiped).
-                sb_blk[1024..2048].copy_from_slice(&sb_copy);
-            } else {
+            if g_idx != 0 {
                 // Backup superblocks in 4 KiB-block ext2 sit at offset 0 of `gl.base`.
-                sb_blk[0..1024].copy_from_slice(&sb_copy);
+                let mut backup = [0; BLOCK_SIZE];
+                backup[..1024].copy_from_slice(&sb_raw);
+                w16(&mut backup, 90, g_idx as u16);
+                dev.write_block(gl.base, &backup)?;
             }
-            dev.write_block(gl.base, &sb_blk)?;
             dev.write_blocks(gl.base + 1, &gdt_buf)?;
         }
 
@@ -319,10 +320,13 @@ fn format_with_uuid<D: BlockDevice>(
 
     // Zero the trailing 2 blocks of the physical device so any stale backup GPT header
     // from a prior partition table is cleared without touching ext2 metadata.
-    if raw_blocks >= 128 {
-        write_zero_blocks(dev, raw_blocks - 2, 2, &zeros)?;
-    }
+    write_zero_blocks(dev, raw_blocks - 2, 2, &zeros)?;
 
+    dev.flush()?;
+    // Publish the primary only once the root and all group metadata are durable.
+    let mut primary = [0; BLOCK_SIZE];
+    primary[1024..2048].copy_from_slice(&sb_raw);
+    dev.write_block(0, &primary)?;
     dev.flush()?;
 
     Ok(MkfsStats {
@@ -382,6 +386,13 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn oversized_device_is_rejected_before_writing() {
+        let mut dev = SparseBlockDev::new(u64::from(u32::MAX) + 1);
+        assert_eq!(format_ext2(&mut dev, "BIG", 0).err(), Some(-EINVAL));
+        assert!(dev.blocks.lock().is_empty());
     }
 
     #[test]

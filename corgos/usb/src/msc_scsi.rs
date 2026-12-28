@@ -16,7 +16,7 @@ use crate::descriptors::{
     USB_MSC_SUBCLASS_SCSI,
 };
 use alloc::string::String;
-use corgos_abi::posix::{EIO, ENODEV, ETIMEDOUT};
+use corgos_abi::posix::{BlkBatchRun, EINVAL, EIO, ENODEV, ETIMEDOUT};
 
 fn probe_aborted(err: i32) -> bool {
     err == -ENODEV || err == -ETIMEDOUT
@@ -294,7 +294,7 @@ impl ReadCapacity16 {
             return None;
         }
         Some(Self {
-            block_count: last_lba.saturating_add(1),
+            block_count: last_lba.checked_add(1)?,
             block_size,
         })
     }
@@ -614,20 +614,46 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
         Ok(())
     }
 
-    pub fn read_sectors(&mut self, lba: u64, count: u16, dst: &mut [u8]) -> Result<usize, i32> {
-        let expected = (count as usize) * (self.sector_size as usize);
-        if count == 0
-            || dst.len() < expected
-            || lba.saturating_add(count as u64) > self.sector_count
+    fn transfer_len(&self, lba: u64, count: u32) -> Result<usize, i32> {
+        if count == 0 || count > u32::from(u16::MAX)
+            || u64::from(count) > self.sector_count.saturating_sub(lba)
         {
-            return Err(-22);
+            return Err(-EINVAL);
         }
-        let (cb, cb_len) = if lba <= u32::MAX as u64 && lba + (count as u64) <= u32::MAX as u64 {
+        // The BOT transfer length is a 32-bit byte count.
+        count.checked_mul(self.sector_size).filter(|&n| n > 0).map(|n| n as usize).ok_or(-EINVAL)
+    }
+
+    /// Validate the entire packed batch before submitting the first command.
+    pub fn write_runs(&mut self, runs: &[BlkBatchRun], payload: &[u8]) -> Result<(), i32> {
+        let mut offset = 0;
+        let mut next_lba = 0;
+        for run in runs {
+            let len = self.transfer_len(run.rel_lba, run.sector_count)?;
+            if run.rel_lba < next_lba || run.byte_offset as usize != offset || len > payload.len() - offset {
+                return Err(-EINVAL);
+            }
+            offset += len;
+            next_lba = run.rel_lba + u64::from(run.sector_count);
+        }
+        if offset != payload.len() {
+            return Err(-EINVAL);
+        }
+        for run in runs {
+            self.write_sectors(run.rel_lba, run.sector_count as u16, &payload[run.byte_offset as usize..])?;
+        }
+        Ok(())
+    }
+
+    pub fn read_sectors(&mut self, lba: u64, count: u16, dst: &mut [u8]) -> Result<usize, i32> {
+        let expected = self.transfer_len(lba, u32::from(count))?;
+        let dst = dst.get_mut(..expected).ok_or(-EINVAL)?;
+        let (cb, cb_len) = if lba + u64::from(count) <= u64::from(u32::MAX) {
             build_cdb_read_10(lba as u32, count)
         } else {
             build_cdb_read_16(lba, count as u32)
         };
-        let csw = self.execute_bot(cb, cb_len, true, Some(&mut dst[..expected]), None)?;
+        let csw = self.execute_bot(cb, cb_len, true, Some(dst), None)?;
         if csw.status != CSW_STATUS_PASSED {
             let _ = self.request_sense();
             return Err(-5);
@@ -639,19 +665,14 @@ impl<T: UsbBulkTransport> UsbScsiDisk<T> {
     }
 
     pub fn write_sectors(&mut self, lba: u64, count: u16, src: &[u8]) -> Result<usize, i32> {
-        let expected = (count as usize) * (self.sector_size as usize);
-        if count == 0
-            || src.len() < expected
-            || lba.saturating_add(count as u64) > self.sector_count
-        {
-            return Err(-22);
-        }
-        let (cb, cb_len) = if lba <= u32::MAX as u64 && lba + (count as u64) <= u32::MAX as u64 {
+        let expected = self.transfer_len(lba, u32::from(count))?;
+        let src = src.get(..expected).ok_or(-EINVAL)?;
+        let (cb, cb_len) = if lba + u64::from(count) <= u64::from(u32::MAX) {
             build_cdb_write_10(lba as u32, count)
         } else {
             build_cdb_write_16(lba, count as u32)
         };
-        let csw = self.execute_bot(cb, cb_len, false, None, Some(&src[..expected]))?;
+        let csw = self.execute_bot(cb, cb_len, false, None, Some(src))?;
         if csw.status != CSW_STATUS_PASSED {
             let _ = self.request_sense();
             return Err(-5);
@@ -746,6 +767,24 @@ mod tests {
 
     fn reader(reject: u8, asc: u8, fault: Option<i32>) -> UsbScsiDisk<Reader> {
         UsbScsiDisk::new(Reader { last: None, reject, asc, fault, attempts: 0, delays: 0 })
+    }
+
+    #[test]
+    fn invalid_batch_tail_never_submits_the_first_scsi_write() {
+        let mut disk = reader(0, 0, None);
+        disk.sector_count = 32;
+        let run = |rel_lba, sector_count, byte_offset| BlkBatchRun { rel_lba, sector_count, byte_offset };
+        for bad in [
+            run(32, 1, 512), run(8, 2, 512), run(8, 1, 0), run(8, 1, 256),
+            run(1, 1, 512), run(8, 0, 512), run(8, u32::MAX, 512),
+        ] {
+            assert_eq!(disk.write_runs(&[run(1, 1, 0), bad], &[0; 1024]), Err(-EINVAL));
+        }
+        assert_eq!(disk.write_runs(&[run(1, 1, 0)], &[0; 1024]), Err(-EINVAL));
+        disk.sector_count = u64::MAX;
+        assert_eq!(disk.write_sectors(u64::MAX, 1, &[0; 512]), Err(-EINVAL));
+        assert_eq!(disk.read_sectors(u64::MAX - 1, 2, &mut [0; 1024]), Err(-EINVAL));
+        assert!(disk.transport.last.is_none());
     }
 
     #[test]

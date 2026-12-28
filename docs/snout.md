@@ -11,6 +11,19 @@ Each camera has a USB bus and slot, followed by the vendor and product IDs. Matc
 
 The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
 
+## Voice notes
+
+Run either command in the foreground on the active local console. The camera stays off.
+
+```sh
+record --seconds 10 note.wav
+snout --record --seconds 15 note.mp3
+```
+
+The microphone requires an HDA analog input route. Enter the four digits shown by the system and press Enter. Press **Q** at the prompt to cancel. Each grant covers one recording of 1 to 59 seconds, with 10 seconds as the default. Brief overruns are reported and filled with silence. Switching consoles or losing input discards the take. Capture ends before encoding and saving.
+
+Choose a new name in your home directory. Both formats use mono 48 kHz audio and mode `0600`. WAV preserves every 16-bit sample. The voice MP3 encoder retains frequencies up to about 12 kHz, uses 192 kbit/s and adds a short filter delay and final padding. Play an MP3 with Bark. No call audio is saved.
+
 ## Desktop camera
 
 Open **Start > Snout Camera** or run `desktop --snout` on the local console. The camera starts off. With one MJPEG camera connected, select **Preview** or press **P**. A red **ON** indicator shows the time remaining. The preview stays local.
@@ -49,10 +62,10 @@ For an existing call, have the peer start Element in the encrypted room and publ
 | --- | --- |
 | **T** | Send a generated moving test chart, or pause it. The camera stays off. |
 | **C**, then **Y** | Share the default MJPEG camera for up to 60 seconds. **C** stops sharing. **N** declines. |
-| **M** | Request the microphone. Enter the four digits from the local console prompt and press Enter. **M** mutes and releases it. Playback pauses during transmission. |
+| **M** | Request the microphone. Enter the four digits from the local console prompt and press Enter. **M** mutes and releases it. Playback continues while you speak. |
 | **Q** | Hang up locally and request removal from the room call. Check for an unconfirmed leave if connectivity failed. |
 
-Capture requires verified media keys, foreground ownership and publication permission. Each 60-second capture window needs fresh consent. Microphone input requires a supported HDA microphone route. Requesting the microphone stops an active camera before the challenge. Press **C**, then **Y** to share the camera again. Voice is half duplex. Keep the camera covered until you want to share.
+Capture requires verified media keys, foreground ownership and publication permission. Each 60-second capture window needs fresh consent. Microphone input requires a supported HDA microphone route. Requesting the microphone stops an active camera before the challenge. Press **C**, then **Y** to share the camera again. Use a headset for full-duplex voice. Snout has no acoustic echo cancellation. Keep the camera covered until you want to share.
 
 ### Ring or answer in an encrypted room
 
@@ -121,7 +134,7 @@ If several cameras are attached, select one using the bus and slot from the list
 
 On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
-Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive`, `--answer` and `--lan-answer` open a network listener.
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive`, `--answer`, `--voice-answer` and `--lan-answer` open a network listener.
 
 ## Preview before saving
 
@@ -160,7 +173,7 @@ Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets 
 
 ## Video calls on a LAN
 
-Use two CorgOS machines on a trusted private IPv4 network. For two-way video, check `snout --preview test.jpg` on each machine and quit with **Q**. Both cameras must support MJPEG. For one-way snapshots only the sender needs a camera. Direct LAN calls use no microphone and make no recording.
+Use two CorgOS machines on a trusted private IPv4 network. For two-way video, check `snout --preview test.jpg` on each machine and quit with **Q**. Both cameras must support MJPEG. For one-way snapshots only the sender needs a camera. The video modes leave the microphone closed. Choose a separate voice call to talk without a camera.
 
 At each active local console, run this once in your home directory.
 
@@ -169,6 +182,24 @@ snout --identity snout.key
 ```
 
 This creates a private P-256 key file with mode `0600`. Repeating the command displays the same public fingerprint. Keep the file private. Compare the entire 64-digit SHA-256 fingerprint of each device with its owner over a trusted channel. If a key changes, verify it again. Each call takes the other device's fingerprint on the command line.
+
+### Direct voice calls
+
+After verifying the fingerprints above, start the listener first. Substitute the other person's fingerprint on each side.
+
+```sh
+snout --voice-answer 4433 snout.key CALLER_PIN
+```
+
+On the caller, use the address of the answering machine.
+
+```sh
+snout --voice-call 192.168.1.2:4433 snout.key ANSWER_PIN
+```
+
+Press **Y** on each console to confirm. Both microphones start muted. Press **M**, enter the four digits shown on your console and press Enter to speak. **M** again releases your input. Both people can talk at the same time. A peer without a supported microphone can keep listening. Use headphones to prevent echo. **Q** hangs up. The call lasts at most 60 seconds.
+
+This mode exchanges 20 ms Opus packets over a mutually authenticated TLS connection on a low-latency LAN. It uses the same identity files as video with a distinct protocol. Neither camera opens. The call summary counts sent and received blocks and the number of exchanges with audio in both directions. It also shows how many decoded frames were submitted to the speaker.
 
 ### Two-way video
 
@@ -283,6 +314,8 @@ Build release images first. The following example uses two disposable x86-64 gue
 
 ```sh
 python3 run.py -a x86_64 -r --build-only
+python3 tools/test_voice.py -a x86_64
+python3 tools/test_voice.py -a x86_64 --listen-only
 python3 tools/test_snout.py -a x86_64 --frames 30
 ```
 
@@ -314,6 +347,6 @@ On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both end
 
 ## Further work
 
-Direct LAN video still uses TCP. The separate Matrix path supports half-duplex HDA input. Full-duplex speakerphone operation needs echo control and hardware validation.
+Direct LAN calls have separate video and full-duplex voice modes over TCP. Use verified Matrix calls for simultaneous voice and video.
 
 The Matrix path uses direct UDP connectivity checks. [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) would extend support to networks that block the direct path.

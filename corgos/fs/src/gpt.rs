@@ -626,6 +626,23 @@ pub struct EncodedGptUpdate {
     pub backup_hdr_lba: u64,
 }
 
+impl EncodedGptUpdate {
+    /// Keep the old primary intact until the backup has reached its barrier.
+    /// The caller may start formatting only after the primary barrier succeeds.
+    pub fn write_to<E>(
+        &self,
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+        mut flush: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        write(self.backup_entries_lba, &self.entries)?;
+        write(self.backup_hdr_lba, &self.backup_hdr)?;
+        flush()?;
+        write(self.primary_entries_lba, &self.entries)?;
+        write(1, &self.primary_hdr)?;
+        flush()
+    }
+}
+
 /// Add a new GPT partition entry into a previously unused slot inside unallocated space,
 /// re-computing primary and backup GPT header CRC32 and entry array CRC32 without touching
 /// any existing partition entry.
@@ -776,6 +793,114 @@ mod tests {
         let hcrc = crc32_ieee(&hdr[0..92]);
         hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
         (hdr, entries)
+    }
+
+    #[test]
+    fn power_loss_gpt_preserves_at_least_one_complete_copy() {
+        const DISK: u64 = 512;
+        let (hdr, entries) = make_synthetic_gpt(DISK, &[]);
+        let add = |h: &[u8], e: &[u8], slot: usize, first_lba, kind, name| {
+            let table = parse_gpt_table(h, e).unwrap();
+            encode_add_gpt_partition(
+                &table, slot, kind, [slot as u8; 16],
+                GptPartitionBounds { first_lba, last_lba: first_lba + 63, sector_count: 64 },
+                name, DISK,
+            ).unwrap()
+        };
+        let old = add(&hdr, &entries, 1, 64, EFI_SYSTEM_PART_GUID, "ESP");
+        let new = add(&old.primary_hdr, &old.entries, 2, 128, LINUX_FS_TYPE_GUID, "ROOT");
+        let mut initial = vec![0xa5; DISK as usize * 512];
+        old.write_to::<()>(|lba, bytes| {
+            let at = lba as usize * 512;
+            initial[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }, || Ok(())).unwrap();
+        let writes = core::cell::RefCell::new(Vec::new());
+        new.write_to::<()>(|lba, bytes| {
+            for (i, sector) in bytes.as_chunks::<512>().0.iter().enumerate() {
+                writes.borrow_mut().push(Some(((lba as usize + i)*512, sector.to_vec())));
+            }
+            Ok(())
+        }, || {
+            writes.borrow_mut().push(None);
+            Ok(())
+        }).unwrap();
+
+        let mut cuts = 0;
+        let mut backup_only = 0;
+        let mut writes = writes.into_inner();
+        for reverse in [false, true] {
+            let mut media = initial.clone();
+            if reverse {
+                for batch in writes.split_mut(Option::is_none) {
+                    batch.reverse();
+                }
+            }
+            for event in &writes {
+                if let Some((at, bytes)) = event {
+                    media[*at..*at+512].copy_from_slice(bytes);
+                }
+                let primary = parse_gpt_table(&media[512..1024], &media[1024..34*512]);
+                let bh = new.backup_hdr_lba as usize * 512;
+                let be = new.backup_entries_lba as usize * 512;
+                let valid_backup = media[bh..] == new.backup_hdr && media[be..bh] == new.entries;
+                match primary {
+                    Ok(table) => assert!(table.raw_entries == old.entries || table.raw_entries == new.entries),
+                    Err(_) => {
+                        assert!(valid_backup);
+                        backup_only += 1;
+                    }
+                }
+                assert!(media[34*512..be] == initial[34*512..be]);
+                cuts += 1;
+            }
+            assert!(media[512..1024] == new.primary_hdr && media[1024..34*512] == new.entries);
+        }
+        println!("GPT {cuts} sector/barrier cuts, {backup_only} require backup");
+        assert!(backup_only > 0);
+        let mut checked = 0;
+        let mut damaged = new.clone();
+        for i in 0..(92 + 256) {
+            for bit in 0..8 {
+                let flip = |d: &mut EncodedGptUpdate| {
+                    if i < 92 {
+                        d.primary_hdr[i] ^= 1 << bit;
+                    } else {
+                        d.entries[i-92] ^= 1 << bit;
+                    }
+                };
+                flip(&mut damaged);
+                assert!(parse_gpt_table(&damaged.primary_hdr, &damaged.entries).is_err());
+                flip(&mut damaged);
+                checked += 1;
+            }
+        }
+        println!("GPT {checked} single-bit corruptions refused");
+    }
+
+    #[test]
+    fn gpt_stops_at_each_failed_write_or_barrier() {
+        let update = EncodedGptUpdate {
+            primary_hdr: [1; 512],
+            backup_hdr: [2; 512],
+            entries: vec![3; 16384],
+            primary_entries_lba: 2,
+            backup_entries_lba: 9967,
+            backup_hdr_lba: 9999,
+        };
+        let order = [(9967, 3), (9999, 2), (0, 0), (2, 3), (1, 1), (0, 0)];
+        for fail_at in 0..=order.len() {
+            let step = core::cell::Cell::new(0);
+            let op = |lba, value| {
+                let i = step.get();
+                assert_eq!(order[i], (lba, value));
+                step.set(i + 1);
+                if i == fail_at { Err(i) } else { Ok(()) }
+            };
+            let result = update.write_to(|lba, bytes| op(lba, bytes[0]), || op(0, 0));
+            assert_eq!(step.get(), (fail_at + 1).min(order.len()));
+            assert_eq!(result.err(), (fail_at < order.len()).then_some(fail_at));
+        }
     }
 
     #[test]

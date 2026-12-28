@@ -11,8 +11,6 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
-use alloc::rc::Rc;
-use core::cell::RefCell;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -42,6 +40,7 @@ use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
 };
 use corgos_elf_posix::linux_abi::*;
+use corgos_elf_posix::pipe;
 use crate::jail_mgr::JailManager;
 use crate::{
     serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_AUDIO_EP, SLOT_GFX_EP,
@@ -53,8 +52,10 @@ pub const MAX_FDS: usize = 256;
 pub const MAX_PROCS: usize = 256;
 pub const MAX_PIPES: usize = 512;
 pub const MAX_OPEN_FILES: usize = 4096;
-const MAX_UNLINKED_BYTES: usize = 16 * 1024 * 1024;
-type UnlinkedFile = Rc<RefCell<Vec<u8>>>;
+#[path = "open_file.rs"]
+mod open_file;
+pub use open_file::OpenFileDesc;
+use open_file::MAX_UNLINKED_BYTES;
 pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
 pub const IPC_SHM_MAX: usize = 262_144;
 pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
@@ -99,20 +100,6 @@ pub enum FdKind {
     PipeRead(u64),
     PipeWrite(u64),
     Socket(u32),
-}
-
-/// Shared POSIX Open File Description (`struct file`) referenced by one or more FDs across processes.
-pub struct OpenFileDesc {
-    pub private: bool,
-    pub path: String,
-    /// Attachment or mount selected at Open. Shared by dup/fork, zero on the built-in filesystems.
-    pub media_id: u64,
-    pub offset: usize,
-    pub flags: u32,
-    pub refs: usize,
-    /// When unlinked while still open (`tmpfile()`, shell here-docs), holds the live file payload
-    /// in memory until the final referencing FD closes.
-    pub unlinked_data: Option<UnlinkedFile>,
 }
 
 pub struct ThreadMeta {
@@ -161,37 +148,50 @@ impl Pipe {
             pty_echo: true,
         }
     }
-    /// Bulk-append as many bytes of `src` as fit within `PIPE_BUF_CAP` using slice copies.
-    pub fn push_slice(&mut self, src: &[u8]) -> usize {
-        let avail = PIPE_BUF_CAP.saturating_sub(self.buf.len());
-        let n = src.len().min(avail);
-        if n > 0 {
-            // Jump directly to `PIPE_BUF_CAP` on bulk writes (>= 16 KiB) to avoid repeated
-            // geometric `VecDeque` reallocations while keeping small command pipes tiny.
-            if n >= 16384 && self.buf.capacity() < PIPE_BUF_CAP {
-                self.buf.reserve_exact(PIPE_BUF_CAP - self.buf.len());
+    pub fn read_linux(&mut self, limit: usize, aspace: CapId, dst_va: u64) -> i64 {
+        let result = pipe::read(&mut self.buf, limit, |first, second| {
+            let mut addr = dst_va;
+            for part in [first, second] {
+                if !part.is_empty() {
+                    if sys::vm_write(aspace, addr, part).ok() != Some(part.len()) {
+                        return Err(-EFAULT);
+                    }
+                    addr = addr.checked_add(part.len() as u64).ok_or(-EFAULT)?;
+                }
             }
-            self.buf.extend(&src[..n]);
-        }
-        n
+            Ok(())
+        });
+        result.map_or_else(i64::from, |n| n as i64)
     }
 
-    /// Bulk-pop up to `dst.len()` bytes from the pipe ring into `dst` using at most two memcpys.
-    pub fn pop_into_slice(&mut self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.buf.len());
-        if n == 0 {
-            return 0;
+    fn write(&mut self, data: &[u8]) -> Result<(usize, Option<i32>), i32> {
+        if self.readers == 0 {
+            return Err(-EPIPE);
         }
-        let (s1, s2) = self.buf.as_slices();
-        let n1 = n.min(s1.len());
-        dst[..n1].copy_from_slice(&s1[..n1]);
-        let n2 = n - n1;
-        if n2 > 0 {
-            dst[n1..n].copy_from_slice(&s2[..n2]);
-        }
-        self.buf.drain(..n);
-        n
+        pipe::write(&mut self.buf, PIPE_BUF_CAP, data, self.is_pty && self.pty_canonical)
     }
+}
+
+/// Return a byte count only after the caller's window accepted the data.
+/// A mapping failure must neither imply EOF nor consume queued input.
+pub fn read_queue_to_shm(
+    buf: &mut VecDeque<u8>, limit: usize, shm: CapId, scratch_va: u64,
+) -> i64 {
+    let result = pipe::read(buf, limit.min(IPC_SHM_MAX), |first, second| {
+        if shm == 0 {
+            return Err(-EFAULT);
+        }
+        let n = first.len() + second.len();
+        let pages = n.div_ceil(4096) as u64;
+        sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ | VmPerms::WRITE, pages)
+            .map_err(|_| -EFAULT)?;
+        // SAFETY: scratch_va is mapped RW for at least n bytes until unmap.
+        let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, n) };
+        dst[..first.len()].copy_from_slice(first);
+        dst[first.len()..].copy_from_slice(second);
+        sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages).map_err(|_| -EIO)
+    });
+    result.map_or_else(i64::from, |n| n as i64)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -216,13 +216,20 @@ pub enum DeferredIo {
     NetConnect { pid: u32, sid: u32, reply_cap: CapId, deadline_ns: u64 },
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
-    NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
-    NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
+    NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId, deadline_ns: u64 },
+    NetDns { pid: u32, owner: u64, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
     /// Blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
     PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
+}
+
+fn cancel_dns(owner: u64) {
+    let mut req = IpcMsg { tag: PosixOp::DnsResolve as u64, ..IpcMsg::default() };
+    req.words[1] = owner;
+    req.words[2] = 1;
+    let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
 }
 
 impl DeferredIo {
@@ -243,6 +250,9 @@ impl DeferredIo {
 
     /// Release capability slots held by a cancelled deferred I/O operation.
     pub fn discard_caps(self) {
+        if let DeferredIo::NetDns { owner, .. } = self {
+            cancel_dns(owner);
+        }
         match self {
             DeferredIo::SerialRead { reply_cap, shm_cap, .. }
             | DeferredIo::NetSend { reply_cap, shm_cap, .. }
@@ -948,23 +958,20 @@ impl PosixState {
     }
 
     pub fn vfs_remove(&mut self, op: PosixOp, path: &str) -> Result<IpcMsg, i32> {
-        let snapshot = if op == PosixOp::Unlink {
-            self.snapshot_open_file(path)?
-        } else {
-            None
-        };
+        let plan = self.prepare_removal(path)?;
         let charge = self.jails.find_by_host_path(path).and_then(|jid| {
-            let rep = self.vfs_call(PosixOp::Stat, path, 0, 0).ok()?;
+            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
             if (rep.words[0] as i64) < 0 {
                 return None;
             }
             let st = self.read_shm_stat();
-            ((st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0).then_some((jid, st.st_size as u64))
+            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
+                .then_some((jid, st.st_size as u64))
         });
         let rep = self.vfs_call(op, path, 0, 0)?;
         if (rep.words[0] as i64) >= 0 {
             self.invalidate_symlink_cache();
-            self.detach_open_file(path, snapshot);
+            open_file::commit(&mut self.open_files, None, path, plan);
             if let Some((jid, size)) = charge {
                 self.jails.release_disk(jid, size);
             }
@@ -996,6 +1003,7 @@ impl PosixState {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. }
                     if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
@@ -1020,7 +1028,7 @@ impl PosixState {
             best = Some(rem);
         }
         if self.has_timed_futexes() {
-            best = Some(5_000_000);
+            best = Some(best.map_or(5_000_000, |b| b.min(5_000_000)));
         }
         for item in &self.deferred_io {
             match item {
@@ -1029,6 +1037,7 @@ impl PosixState {
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
                     let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
@@ -1151,6 +1160,11 @@ impl PosixState {
         target
     }
 
+    pub fn native_descriptor_path(&mut self, pid: u32, path: &str, follow: bool) -> Result<String, i32> {
+        let root = self.procs.get(&pid).and_then(|p| p.jail_root.clone());
+        open_file::native_path(root.as_deref().unwrap_or("/"), path, follow, |p| self.readlink_host_cached(p))
+    }
+
     /// Two-path VFS RPC (`Rename`, `Symlink`, `Link`) placing `path1` in `shm_path` and `path2` in `shm_data`.
     pub fn vfs_call_two_paths(&mut self, op: PosixOp, path1: &str, path2: &str) -> Result<IpcMsg, i32> {
         self.vfs_call_two_paths_owned(op, path1, path2, 0)
@@ -1168,7 +1182,7 @@ impl PosixState {
             return Err(-ENAMETOOLONG);
         }
         let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
-        let snapshot = if rename { self.snapshot_open_file(path2)? } else { None };
+        let plan = if rename { self.prepare_removal(path2)? } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
         let len2 = self.write_shm_data(path2.as_bytes());
@@ -1185,18 +1199,9 @@ impl PosixState {
         let rep = crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)?;
         // A rename between hard links to one inode changes neither path.
         if rename && (rep.words[0] as i64) >= 0 && rep.words[1] == 0 {
-            self.detach_open_file(path2, snapshot);
-            // Open descriptions are path-backed. Follow the source and its children.
-            let move_path = |path: &mut String| {
-                if path.strip_prefix(path1).is_some_and(|tail| tail.is_empty() || tail.starts_with('/')) {
-                    path.replace_range(..path1.len(), path2);
-                }
-            };
-            for f in self.open_files.values_mut().filter(|f| f.unlinked_data.is_none()) {
-                move_path(&mut f.path);
-            }
+            open_file::commit(&mut self.open_files, Some(path1), path2, plan);
             for proc in self.procs.values_mut().filter(|p| p.jail_root.is_none()) {
-                move_path(&mut proc.cwd);
+                open_file::move_path(&mut proc.cwd, path1, path2);
             }
         }
         Ok(rep)
@@ -1822,100 +1827,50 @@ impl PosixState {
     }
 
     /// Zero-allocation pipe read directly from `Pipe::buf` into `client_shm`.
-    pub fn pipe_read_to_shm(&mut self, pipe_id: u64, max_len: usize, client_shm: CapId) -> usize {
+    pub fn pipe_read_to_shm(&mut self, pipe_id: u64, max_len: usize, client_shm: CapId) -> i64 {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
-            return 0;
+            return -EBADF as i64;
         };
-        let take = max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
-        if take == 0 || client_shm == 0 {
-            return 0;
-        }
-        let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-        if sys::vm_map(
-            CAP_SELF_ASPACE,
-            client_shm,
-            self.scratch_va,
-            VmPerms::READ | VmPerms::WRITE,
-            pages,
-        )
-        .is_ok()
-        {
-            // SAFETY: `self.scratch_va` maps `client_shm` RW for `pages * 4096 >= take` bytes.
-            let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take) };
-            // Even a partial read makes a previously full pipe writable.
-            self.pipe_poll_pending |= pipe.buf.len() == PIPE_BUF_CAP;
-            let got = pipe.pop_into_slice(dst);
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-            return got;
-        }
-        0
+        let full = pipe.buf.len() == PIPE_BUF_CAP;
+        let got = read_queue_to_shm(&mut pipe.buf, max_len, client_shm, self.scratch_va);
+        self.pipe_poll_pending |= full && got > 0;
+        got
     }
 
-    /// Zero-allocation pipe write directly from `client_shm` into `Pipe::buf`, then wakes readers.
+    /// Unmap the source before notifying readers that reuse the same scratch VA.
     pub fn pipe_write_from_shm(&mut self, pipe_id: u64, client_shm: CapId, len: usize) -> i64 {
-        let n = len.min(IPC_SHM_MAX);
-        let mut pty_sig: Option<i32> = None;
-        let res = match self.pipes.get_mut(&pipe_id) {
-            None => Err(-EBADF),
-            Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
-            Some(pipe) => {
-                let avail = PIPE_BUF_CAP.saturating_sub(pipe.buf.len());
-                let to_copy = n.min(avail);
-                if to_copy == 0 {
-                    if n > 0 {
-                        Err(-EAGAIN)
-                    } else {
-                        Ok(0)
-                    }
-                } else if client_shm != 0 {
-                    let pages = to_copy.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-                    if sys::vm_map(CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages)
-                        .is_ok()
-                    {
-                        // SAFETY: `self.scratch_va` maps `client_shm` RO for `pages * 4096 >= to_copy` bytes.
-                        let src = unsafe {
-                            core::slice::from_raw_parts(self.scratch_va as *const u8, to_copy)
-                        };
-                        let written = if pipe.is_pty && pipe.pty_canonical {
-                            let mut filtered = Vec::with_capacity(src.len());
-                            for &b in src {
-                                if b == 0x03 {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGINT);
-                                } else if b == 0x1A {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGTSTP);
-                                } else {
-                                    filtered.push(b);
-                                }
-                            }
-                            if !filtered.is_empty() {
-                                let _ = pipe.push_slice(&filtered);
-                            }
-                            to_copy
-                        } else {
-                            pipe.push_slice(src)
-                        };
-                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-                        Ok(written)
-                    } else {
-                        Err(-EIO)
-                    }
-                } else {
-                    Ok(0)
-                }
-            }
+        let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
+            return -EBADF as i64;
         };
-        if let Some(sig) = pty_sig {
-            let _ = self.signal_pty_foreground(pipe_id, sig);
+        if pipe.readers == 0 {
+            return -EPIPE as i64;
         }
-        if res.is_ok() {
-            self.flush_pipe_readers(pipe_id);
+        let n = len.min(IPC_SHM_MAX).min(PIPE_BUF_CAP.saturating_sub(pipe.buf.len()));
+        if n == 0 {
+            return if len == 0 { 0 } else { -EAGAIN as i64 };
         }
-        match res {
-            Ok(w) => w as i64,
+        let pages = n.div_ceil(4096) as u64;
+        if client_shm == 0 || sys::vm_map(
+            CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages,
+        ).is_err() {
+            return -EFAULT as i64;
+        }
+        // SAFETY: self.scratch_va maps the caller's n bytes read-only until unmap.
+        let src = unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, n) };
+        let result = pipe.write(src);
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+        self.finish_pipe_write(pipe_id, result)
+    }
+
+    fn finish_pipe_write(&mut self, pipe_id: u64, result: Result<(usize, Option<i32>), i32>) -> i64 {
+        match result {
+            Ok((written, signal)) => {
+                if let Some(sig) = signal {
+                    let _ = self.signal_pty_foreground(pipe_id, sig);
+                }
+                self.flush_pipe_readers(pipe_id);
+                written as i64
+            }
             Err(e) => e as i64,
         }
     }
@@ -1982,7 +1937,7 @@ impl PosixState {
             if let Some(oid) = out_pipe_id {
                 let echo: &[u8] = if sig == SIGTSTP { b"^Z\n" } else { b"^C\n" };
                 if let Some(op) = self.pipes.get_mut(&oid) {
-                    let _ = op.push_slice(echo);
+                    let _ = pipe::write(&mut op.buf, PIPE_BUF_CAP, echo, false);
                 }
                 self.flush_pipe_readers(oid);
             }
@@ -2149,36 +2104,15 @@ impl PosixState {
         self.pipe_poll_pending = true;
         while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
             let pr = pipe.waiting_reads.pop_front().unwrap();
-            let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
-            if take > 0 {
-                let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-                if let Some((aspace, dst_va)) = pr.linux_dst {
-                    let mut tmp = vec![0u8; take];
-                    let got = pipe.pop_into_slice(&mut tmp);
-                    let _ = sys::vm_write(aspace, dst_va, &tmp[..got]);
-                } else if pr.shm_cap != 0
-                    && sys::vm_map(
-                        CAP_SELF_ASPACE,
-                        pr.shm_cap,
-                        self.scratch_va,
-                        VmPerms::READ | VmPerms::WRITE,
-                        pages,
-                    )
-                    .is_ok()
-                {
-                    // SAFETY: `self.scratch_va` maps `pr.shm_cap` RW for `pages * 4096 >= take` bytes.
-                    let dst = unsafe {
-                        core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take)
-                    };
-                    let _ = pipe.pop_into_slice(dst);
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-                }
-            }
+            let got = match pr.linux_dst {
+                Some((aspace, dst_va)) => pipe.read_linux(pr.max_len, aspace, dst_va),
+                None => read_queue_to_shm(&mut pipe.buf, pr.max_len, pr.shm_cap, self.scratch_va),
+            };
             if pr.shm_cap != 0 {
                 let _ = sys::cap_delete(pr.shm_cap);
             }
             let mut reply = IpcMsg::default();
-            reply.words[0] = take as u64;
+            reply.words[0] = got as u64;
             let _ = sys::ipc_reply(pr.reply_cap, &reply);
         }
     }
@@ -2359,10 +2293,9 @@ impl PosixState {
         if self.open_files.len() >= MAX_OPEN_FILES {
             return Err(-EMFILE);
         }
-        let fid = self.next_file_id;
-        self.next_file_id += 1;
-        self.open_files.insert(
-            fid,
+        let fid = open_file::insert(
+            &mut self.open_files,
+            &mut self.next_file_id,
             OpenFileDesc {
                 private: crate::posix_auth::host_private(&path),
                 path,
@@ -2390,9 +2323,7 @@ impl PosixState {
     pub fn dup_fd_kind(&mut self, kind: &FdKind) {
         match kind {
             FdKind::VfsFile(fid) => {
-                if let Some(f) = self.open_files.get_mut(fid) {
-                    f.refs += 1;
-                }
+                open_file::retain(&mut self.open_files, *fid);
             }
             FdKind::PipeRead(id) => {
                 if let Some(p) = self.pipes.get_mut(id) {
@@ -2411,43 +2342,46 @@ impl PosixState {
         }
     }
 
-    /// Snapshot once per path. Commit it only after the VFS confirms removal.
-    fn snapshot_open_file(&self, path: &str) -> Result<Option<UnlinkedFile>, i32> {
-        if !self.open_files.values().any(|f| f.unlinked_data.is_none() && f.path == path) {
-            return Ok(None);
-        }
-        let rep = self.vfs_call(PosixOp::Stat, path, 0, 0)?;
-        if (rep.words[0] as i64) < 0 {
-            return Err(rep.words[0] as i64 as i32);
-        }
-        let st = self.read_shm_stat();
-        if (st.st_mode & S_IFMT) != S_IFREG {
-            return Ok(None);
-        }
-        let size = st.st_size.max(0) as usize;
-        if size > MAX_UNLINKED_BYTES {
-            return Err(-ENOSPC);
-        }
-        let mut buf = Vec::with_capacity(size);
-        while buf.len() < size {
-            let chunk = (size - buf.len()).min(IPC_SHM_MAX);
-            let rep = self.vfs_call(PosixOp::Read, path, buf.len() as u64, chunk as u64)?;
-            let got = rep.words[0] as usize;
-            if got == 0 || got > chunk {
-                return Err(-EIO);
-            }
-            buf.extend_from_slice(self.read_shm_data(got));
-        }
-        Ok(Some(Rc::new(RefCell::new(buf))))
-    }
-
-    fn detach_open_file(&mut self, path: &str, snapshot: Option<UnlinkedFile>) {
-        let Some(data) = snapshot else { return };
-        for f in self.open_files.values_mut() {
-            if f.unlinked_data.is_none() && f.path == path {
-                f.unlinked_data = Some(data.clone());
-            }
-        }
+    fn prepare_removal(&self, path: &str) -> Result<Option<open_file::Removal>, i32> {
+        open_file::prepare(
+            &self.open_files,
+            path,
+            || {
+                let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0)?;
+                if (rep.words[0] as i64) < 0 {
+                    return Err(rep.words[0] as i32);
+                }
+                Ok((self.read_shm_stat(), rep.words[1]))
+            },
+            |media_id| {
+                let rep = self.vfs_call_owned(PosixOp::FindHardLink, path, 0, 0, media_id)?;
+                let len = rep.words[0] as i64;
+                if len < 0 {
+                    return Err(len as i32);
+                }
+                if !(1..=4095).contains(&len) {
+                    return Err(-EIO);
+                }
+                let alias = core::str::from_utf8(self.read_shm_data(len as usize)).map_err(|_| -EIO)?;
+                if self.jails.find_by_host_path(path) != self.jails.find_by_host_path(alias) {
+                    return Err(-EBUSY);
+                }
+                Ok(String::from(alias))
+            },
+            |media_id, size| {
+                let mut buf = Vec::with_capacity(size);
+                while buf.len() < size {
+                    let chunk = (size - buf.len()).min(IPC_SHM_MAX);
+                    let rep = self.vfs_call_owned(PosixOp::Read, path, buf.len() as u64, chunk as u64, media_id)?;
+                    let got = rep.words[0] as usize;
+                    if got == 0 || got > chunk {
+                        return Err(-EIO);
+                    }
+                    buf.extend_from_slice(self.read_shm_data(got));
+                }
+                Ok(buf)
+            },
+        )
     }
 
     pub fn vfs_file_read(
@@ -2465,7 +2399,10 @@ impl PosixState {
                 }
                 let off = explicit_off.unwrap_or(f.offset);
                 if let Some(ref data) = f.unlinked_data {
-                    let data = data.borrow();
+                    if data.is_dir() {
+                        return Err(-EISDIR);
+                    }
+                    let data = data.bytes.borrow();
                     if off >= data.len() {
                         return Ok(Vec::new());
                     }
@@ -2511,7 +2448,10 @@ impl PosixState {
         }
         let off = explicit_off.unwrap_or(f.offset);
         let n = if let Some(data) = &f.unlinked_data {
-            let data = data.borrow();
+            if data.is_dir() {
+                return -EISDIR as i64;
+            }
+            let data = data.bytes.borrow();
             if off >= data.len() {
                 return 0;
             }
@@ -2629,29 +2569,7 @@ impl PosixState {
                     return -EBADF as i64;
                 }
                 if let Some(ref buf) = f.unlinked_data {
-                    let mut buf = buf.borrow_mut();
-                    let pos = if let Some(eo) = explicit_off {
-                        eo
-                    } else if (f.flags & O_APPEND) != 0 {
-                        buf.len()
-                    } else {
-                        f.offset
-                    };
-                    if data.is_empty() {
-                        return 0;
-                    }
-                    let end = pos.saturating_add(data.len());
-                    if end > MAX_UNLINKED_BYTES {
-                        return -ENOSPC as i64;
-                    }
-                    if end > buf.len() {
-                        buf.resize(end, 0);
-                    }
-                    buf[pos..end].copy_from_slice(data);
-                    if explicit_off.is_none() {
-                        f.offset = end;
-                    }
-                    return data.len() as i64;
+                    return buf.write(&mut f.offset, explicit_off, f.flags, data);
                 }
                 (f.path.clone(), explicit_off.unwrap_or(f.offset), f.flags, f.media_id)
             }
@@ -2774,15 +2692,7 @@ impl PosixState {
     pub fn vfs_file_stat(&self, fid: u32) -> Result<PosixStat, i32> {
         let f = self.open_files.get(&fid).ok_or(-EBADF)?;
         if let Some(ref data) = f.unlinked_data {
-            return Ok(PosixStat {
-                st_dev: 1,
-                st_ino: (fid as u64) | 0x8000_0000,
-                st_mode: S_IFREG | 0o600,
-                st_nlink: 0,
-                st_size: data.borrow().len() as i64,
-                st_blksize: 4096,
-                ..PosixStat::default()
-            });
+            return Ok(data.stat());
         }
         match self.vfs_call_owned(PosixOp::Stat, &f.path, 0, 0, f.media_id) {
             Ok(r) if (r.words[0] as i64) >= 0 => Ok(self.read_shm_stat()),
@@ -2803,7 +2713,7 @@ impl PosixState {
                     if new_size > MAX_UNLINKED_BYTES as u64 {
                         return -ENOSPC as i64;
                     }
-                    data.borrow_mut().resize(new_size as usize, 0);
+                    data.bytes.borrow_mut().resize(new_size as usize, 0);
                     return 0;
                 }
                 (f.path.clone(), f.media_id)
@@ -2828,15 +2738,7 @@ impl PosixState {
     pub fn close_fd_kind(&mut self, kind: FdKind) {
         match kind {
             FdKind::VfsFile(fid) => {
-                let remove = if let Some(f) = self.open_files.get_mut(&fid) {
-                    f.refs = f.refs.saturating_sub(1);
-                    f.refs == 0
-                } else {
-                    false
-                };
-                if remove {
-                    self.open_files.remove(&fid);
-                }
+                open_file::close(&mut self.open_files, fid);
             }
             FdKind::PipeRead(id) => {
                 let remove = if let Some(p) = self.pipes.get_mut(&id) {
@@ -3520,7 +3422,7 @@ impl PosixState {
         if self.deferred_io.is_empty() || wake_mask == 0 {
             return;
         }
-        let now_ns = if (wake_mask & WAKE_TIMER) != 0 {
+        let now_ns = if (wake_mask & (WAKE_TIMER | WAKE_NET)) != 0 {
             sys::clock_ns()
         } else {
             0
@@ -3673,7 +3575,7 @@ impl PosixState {
                     }
                 }
                 item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
-                    let expired = do_timer && now_ns >= deadline_ns;
+                    let expired = now_ns >= deadline_ns;
                     if !do_net && !expired {
                         self.deferred_io.push(item);
                         continue;
@@ -3754,8 +3656,9 @@ impl PosixState {
                         }
                     }
                 }
-                item @ DeferredIo::NetDns { reply_cap, shm_cap, len, deadline_ns, .. } => {
+                item @ DeferredIo::NetDns { owner, reply_cap, shm_cap, len, deadline_ns, .. } => {
                     if now_ns >= deadline_ns {
+                        cancel_dns(owner);
                         if shm_cap != 0 {
                             let _ = sys::cap_delete(shm_cap);
                         }
@@ -3773,6 +3676,7 @@ impl PosixState {
                         ..IpcMsg::default()
                     };
                     req.words[0] = len as u64;
+                    req.words[1] = owner;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
@@ -3846,9 +3750,13 @@ impl PosixState {
                         });
                     }
                 }
-                DeferredIo::NetPing { pid, dst_ip, seq, reply_cap } => {
+                item @ DeferredIo::NetPing { pid, dst_ip, seq, reply_cap, deadline_ns } => {
+                    if now_ns >= deadline_ns {
+                        let _ = sys::ipc_reply(reply_cap, &IpcMsg::default());
+                        continue;
+                    }
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
+                        self.deferred_io.push(item);
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -3857,10 +3765,10 @@ impl PosixState {
                     };
                     req.words[0] = dst_ip as u64;
                     req.words[1] = seq as u64;
-                    req.words[2] = 1;
+                    req.words[3] = pid as u64;
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
+                            self.deferred_io.push(item);
                         }
                         Ok(r) => { let _ = sys::ipc_reply(reply_cap, &r); }
                         Err(_) => {
@@ -4022,50 +3930,8 @@ impl PosixState {
             }
             Some(FdKind::VfsFile(fid)) => self.vfs_file_write(fid, None, data),
             Some(FdKind::PipeWrite(pipe_id)) => {
-                let mut pty_sig: Option<i32> = None;
-                let res = match self.pipes.get_mut(&pipe_id) {
-                    None => Err(-EBADF),
-                    Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
-                    Some(pipe) => {
-                        let written = if pipe.is_pty && pipe.pty_canonical {
-                            let mut filtered = Vec::with_capacity(data.len());
-                            for &b in data {
-                                if b == 0x03 {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGINT);
-                                } else if b == 0x1A {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGTSTP);
-                                } else {
-                                    filtered.push(b);
-                                }
-                            }
-                            if !filtered.is_empty() {
-                                let _ = pipe.push_slice(&filtered);
-                            }
-                            data.len()
-                        } else {
-                            pipe.push_slice(data)
-                        };
-                        if written == 0 && !data.is_empty() {
-                            Err(-EAGAIN)
-                        } else {
-                            Ok(written)
-                        }
-                    }
-                };
-                if let Some(sig) = pty_sig {
-                    let _ = self.signal_pty_foreground(pipe_id, sig);
-                }
-                if res.is_ok() {
-                    self.flush_pipe_readers(pipe_id);
-                }
-                match res {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
+                let result = self.pipes.get_mut(&pipe_id).ok_or(-EBADF).and_then(|p| p.write(data));
+                self.finish_pipe_write(pipe_id, result)
             }
             Some(FdKind::Socket(sid)) => {
                 let jid = self.procs.get(&pid).map_or(0, |p| p.jail_id);

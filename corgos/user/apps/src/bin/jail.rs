@@ -15,10 +15,9 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeSet;
+use corgos_apps::archive_sink::{archive_root, ArchiveSink};
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::jail::{
     parse_ipv4_cidr, parse_port_range, JailFilterPolicy, JailFilterRule, JailInfo, JailRlimits,
@@ -27,158 +26,14 @@ use corgos_abi::jail::{
     FILTER_PROTO_UDP,
 };
 use corgos_abi::posix::*;
-use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
-use corgos_apps::load_system_trust_store;
+use corgos_net::http::{http_get_stream_with_options, HttpError};
+use corgos_apps::{load_system_trust_store, net_client::Connector};
 use corgos_net::pki::TlsVerifyMode;
 use corgos_pkg::archive::extract_tar_stream;
 use corgos_pkg::decompress::{detect_compression, AutoDecompressor};
-use corgos_pkg::{FsSink, PkgError};
+use corgos_pkg::FsSink;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
-
-struct PosixTcpStream {
-    fd: i32,
-}
-
-impl Drop for PosixTcpStream {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            posix::close(self.fd);
-        }
-    }
-}
-
-impl HttpStream for PosixTcpStream {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-        let n = posix::read(self.fd, buf);
-        if n < 0 { Err(HttpError::IoError) } else { Ok(n as usize) }
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        let mut off = 0;
-        while off < buf.len() {
-            let n = posix::write(self.fd, &buf[off..]);
-            if n <= 0 {
-                return Err(HttpError::IoError);
-            }
-            off += n as usize;
-        }
-        Ok(())
-    }
-}
-
-struct PosixConnector;
-impl HttpConnector for PosixConnector {
-    type Stream = PosixTcpStream;
-    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
-        let ip = posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?;
-        let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if fd < 0 {
-            return Err(HttpError::ConnectFailed);
-        }
-        if posix::connect(fd, ip, port) != 0 {
-            posix::close(fd);
-            return Err(HttpError::ConnectFailed);
-        }
-        Ok(PosixTcpStream { fd })
-    }
-}
-
-struct QuotaFsSink {
-    known_dirs: BTreeSet<String>,
-    written_bytes: u64,
-    max_disk_bytes: u64,
-}
-
-impl QuotaFsSink {
-    fn new(max_disk_bytes: u64) -> Self {
-        Self {
-            known_dirs: BTreeSet::new(),
-            written_bytes: 0,
-            max_disk_bytes,
-        }
-    }
-}
-
-impl FsSink for QuotaFsSink {
-    type FileHandle = i32;
-
-    fn mkdir_p(&mut self, host_path: &str, mode: u32) -> Result<(), PkgError> {
-        if self.known_dirs.contains(host_path) {
-            return Ok(());
-        }
-        let mut cur = String::new();
-        for comp in host_path.split('/').filter(|s| !s.is_empty()) {
-            cur.push('/');
-            cur.push_str(comp);
-            if !self.known_dirs.contains(&cur) {
-                let rc = posix::mkdir(&cur, if mode == 0 { 0o755 } else { mode });
-                if rc == 0 || rc == -EEXIST || posix::stat(&cur).is_ok() {
-                    self.known_dirs.insert(cur.clone());
-                } else {
-                    return Err(PkgError::IoError(format!("mkdir {cur} failed: {rc}")));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn create_file(&mut self, host_path: &str, mode: u32) -> Result<i32, PkgError> {
-        let _ = posix::unlink(host_path);
-        let fd = posix::open(
-            host_path,
-            O_WRONLY | O_CREAT | O_TRUNC,
-            if mode == 0 { 0o644 } else { mode },
-        );
-        if fd < 0 {
-            Err(PkgError::IoError(format!("open {host_path} failed: {fd}")))
-        } else {
-            Ok(fd)
-        }
-    }
-
-    fn write_file(&mut self, handle: &mut i32, data: &[u8]) -> Result<(), PkgError> {
-        let next = self.written_bytes.saturating_add(data.len() as u64);
-        if self.max_disk_bytes > 0 && next > self.max_disk_bytes {
-            return Err(PkgError::IoError(String::from("jail disk quota exceeded during rootfs extract")));
-        }
-        let mut off = 0;
-        while off < data.len() {
-            let n = posix::write(*handle, &data[off..]);
-            if n <= 0 {
-                return Err(PkgError::IoError(format!("write failed: {n}")));
-            }
-            off += n as usize;
-        }
-        self.written_bytes = next;
-        Ok(())
-    }
-
-    fn finish_file(&mut self, handle: i32) -> Result<(), PkgError> {
-        posix::close(handle);
-        Ok(())
-    }
-
-    fn create_symlink(&mut self, host_path: &str, target: &str) -> Result<(), PkgError> {
-        let _ = posix::unlink(host_path);
-        let rc = posix::symlink(target, host_path);
-        if rc == 0 || rc == -EEXIST {
-            Ok(())
-        } else {
-            Err(PkgError::IoError(format!("symlink {host_path} -> {target}: {rc}")))
-        }
-    }
-
-    fn create_hard_link(&mut self, existing: &str, new: &str) -> Result<(), PkgError> {
-        let _ = posix::unlink(new);
-        let rc = posix::link(existing, new);
-        if rc == 0 || rc == -EEXIST {
-            Ok(())
-        } else {
-            Err(PkgError::IoError(format!("link {existing} -> {new}: {rc}")))
-        }
-    }
-}
 
 fn parse_size(s: &str) -> Option<u64> {
     let t = s.trim();
@@ -459,7 +314,7 @@ fn read_archive_source(src: &str, verify_mode: TlsVerifyMode) -> Result<Vec<u8>,
         if verify_mode == TlsVerifyMode::InsecureNoVerify {
             pprintln!("[jail] warning: TLS certificate verification disabled (-k/--insecure)");
         }
-        let mut conn = PosixConnector;
+        let mut conn = Connector;
         let mut out = Vec::new();
         let unix_secs = sys::clock_realtime_ns() / 1_000_000_000;
         let store = load_system_trust_store();
@@ -485,21 +340,7 @@ fn read_archive_source(src: &str, verify_mode: TlsVerifyMode) -> Result<Vec<u8>,
         })?;
         Ok(out)
     } else {
-        let fd = posix::open(src, O_RDONLY, 0);
-        if fd < 0 {
-            return Err(format!("cannot open archive '{src}': errno={fd}"));
-        }
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 32768];
-        loop {
-            let n = posix::read(fd, &mut buf);
-            if n <= 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-        }
-        posix::close(fd);
-        Ok(out)
+        posix::read_file_bytes(src).map_err(|e| format!("cannot read archive '{src}': errno={e}"))
     }
 }
 
@@ -516,7 +357,7 @@ fn cmd_create(args: &[String]) -> i32 {
         TlsVerifyMode::Strict
     };
     let (limits, fw_opt, root_opt, strip) = parse_rlimit_flags(&args[2..], JailRlimits::UNLIMITED);
-    let root_path = root_opt.unwrap_or_else(|| format!("/jails/{name}"));
+    let root_path = archive_root(&root_opt.unwrap_or_else(|| format!("/jails/{name}")));
 
     let archive = match read_archive_source(archive_src, verify_mode) {
         Ok(b) => b,
@@ -531,13 +372,10 @@ fn cmd_create(args: &[String]) -> i32 {
         archive.len()
     );
 
-    let mut sink = QuotaFsSink::new(limits.max_disk_bytes);
-    for sub in ["", "/bin", "/etc", "/dev", "/proc", "/tmp"] {
-        let dir = format!("{root_path}{sub}");
-        if let Err(e) = sink.mkdir_p(&dir, 0o755) {
-            pprintln!("[jail] mkdir {dir} failed: {e:?}");
-            return 1;
-        }
+    let mut sink = ArchiveSink::new(limits.max_disk_bytes);
+    if let Err(e) = sink.mkdir_p(&root_path, 0o755) {
+        pprintln!("[jail] mkdir {root_path} failed: {e:?}");
+        return 1;
     }
     let mut decomp = match AutoDecompressor::new(&archive) {
         Ok(d) => d,
@@ -554,6 +392,15 @@ fn cmd_create(args: &[String]) -> i32 {
         }
     };
 
+    // A merged rootfs may supply bin as a link to usr/bin.
+    // Fill in missing mount points only after the archive defines its layout.
+    for sub in ["/bin", "/etc", "/dev", "/proc", "/tmp"] {
+        let dir = format!("{root_path}{sub}");
+        if let Err(e) = sink.mkdir_p(&dir, 0o755) {
+            pprintln!("[jail] mkdir {dir} failed: {e:?}");
+            return 1;
+        }
+    }
     match posix::jail_create(name, &root_path, &limits) {
         Ok(id) => {
             if let Some(ref fw) = fw_opt {

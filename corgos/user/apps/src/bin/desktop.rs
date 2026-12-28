@@ -12,6 +12,9 @@
 
 extern crate alloc;
 
+#[path = "bark/sink.rs"]
+mod sink;
+use sink::{AudioSink, Feed};
 #[path = "desktop/snout.rs"]
 mod snout;
 
@@ -20,7 +23,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{
-    CapId, CapKind, CapRights, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_PERF_READER,
+    CapId, CapKind, CapRights, CAP_GFX_ENDPOINT, CAP_PERF_READER,
     CAP_SELF_ASPACE,
 };
 use corgos_abi::input::{
@@ -29,14 +32,11 @@ use corgos_abi::input::{
 };
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    PollFd, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, SIGKILL, S_IFDIR,
+    PollFd, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_WRONLY, POLLERR, POLLHUP, POLLIN, SEEK_SET, SIGKILL, S_IFDIR,
     S_IFMT,
 };
+use corgos_apps::{blocking_io, text_file};
 use corgos_audio::mp3::{parse_mp3_metadata, Mp3StreamDecoder};
-use corgos_audio::protocol::{
-    AudioInfo, AUDIO_MAX_IPC_BYTES, AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_CLEAR_QUEUE,
-    AUDIO_OP_GET_INFO, AUDIO_OP_GET_QUEUED, AUDIO_OP_TOGGLE_MUTE, AUDIO_OP_WRITE_PCM,
-};
 
 const WNOHANG: i32 = 1;
 use corgos_abi::vm::VmPerms;
@@ -779,46 +779,84 @@ fn copy_file_vfs(src: &str, dst_dir: &str, is_cut: bool) -> Result<String, &'sta
         }
         dst = join_path(dst_dir, &format!("{base}.copy"));
     }
+    let source = text_file::metadata(src).ok().flatten().ok_or("Expected a regular source file")?;
     let rfd = posix::open(src, O_RDONLY, 0);
     if rfd < 0 {
-        return Err("open source failed");
+        return Err("Open source failed");
     }
-    let wfd = posix::open(&dst, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    // Paste has no replace confirmation. Never truncate an existing file,
+    // including a hard link or an alternate spelling of the source.
+    let access = if is_cut { O_RDWR } else { O_WRONLY };
+    let wfd = posix::open(&dst, access | O_CREAT | O_EXCL, source.st_mode & 0o777);
     if wfd < 0 {
         let _ = posix::close(rfd);
-        return Err("create destination failed");
+        return Err(if wfd == -corgos_abi::posix::EEXIST {
+            "Destination already exists"
+        } else {
+            "Create destination failed"
+        });
     }
-    let mut buf = vec![0u8; 16384];
-    let mut ok = true;
-    loop {
-        let n = posix::read(rfd, &mut buf);
-        if n < 0 {
-            ok = false;
-            break;
-        }
-        if n == 0 {
-            break;
-        }
-        let mut written = 0usize;
-        while written < n as usize {
-            let w = posix::write(wfd, &buf[written..n as usize]);
-            if w <= 0 {
-                ok = false;
+    let created = posix::lstat(&dst).ok();
+    let still_ours = |st: &corgos_abi::posix::PosixStat| {
+        created.is_some_and(|new| st.st_dev == new.st_dev && st.st_ino == new.st_ino)
+    };
+    let result = (|| {
+        let mut buf = vec![0u8; 16384];
+        let mut remaining = source.st_size;
+        loop {
+            let n = blocking_io::read(rfd, &mut buf).map_err(|_| "Read failed")?;
+            if n == 0 {
                 break;
             }
-            written += w as usize;
+            if n as i64 > remaining {
+                return Err("Source changed during copy");
+            }
+            blocking_io::write_all(wfd, &buf[..n]).map_err(|_| "Write failed")?;
+            remaining -= n as i64;
         }
-        if !ok {
-            break;
+        if remaining != 0 || posix::fsync(wfd) < 0 {
+            return Err("Incomplete copy");
         }
+        if is_cut {
+            // Same-size rewrites can share a timestamp. Compare the bytes on
+            // both descriptors before allowing Cut to remove the original.
+            if posix::lseek(rfd, 0, SEEK_SET) != 0 || posix::lseek(wfd, 0, SEEK_SET) != 0 {
+                return Err("Cannot verify copy");
+            }
+            let (left, right) = buf.split_at_mut(8192);
+            loop {
+                let n = blocking_io::read(rfd, left).map_err(|_| "Cannot reread source")?;
+                if n == 0 {
+                    if blocking_io::read(wfd, right) != Ok(0) {
+                        return Err("File changed during copy");
+                    }
+                    break;
+                }
+                if blocking_io::read_exact(wfd, &mut right[..n]).is_err() || left[..n] != right[..n] {
+                    return Err("File changed during copy");
+                }
+            }
+        }
+        Ok(())
+    })();
+    let read_close = posix::close(rfd);
+    let write_close = posix::close(wfd);
+    let destination = posix::lstat(&dst).ok().filter(still_ours);
+    if result.is_err() || read_close < 0 || write_close < 0 {
+        if destination.is_some_and(|st| st.st_ino != 0) {
+            let _ = posix::unlink(&dst);
+        }
+        return Err(result.err().unwrap_or("Close failed"));
     }
-    let _ = posix::close(rfd);
-    let _ = posix::close(wfd);
-    if !ok {
-        return Err("I/O error during copy");
+    if !destination.is_some_and(|st| st.st_size == source.st_size) {
+        return Err("Destination changed during copy");
     }
-    if is_cut && posix::unlink(src) < 0 {
-        return Err("Copied but could not remove the source");
+    if is_cut {
+        let unchanged = posix::lstat(src)
+            .is_ok_and(|current| corgos_elf_posix::editor::same_file(&source, &current));
+        if !unchanged || posix::unlink(src) < 0 {
+            return Err("Copied but could not remove the source");
+        }
     }
     Ok(dst)
 }
@@ -1042,64 +1080,27 @@ fn draw_and_commit(
 }
 
 struct BarkAudioPlayer {
-    shm_cap: CapId,
-    shm_va: u64,
-    shm_pages: u64,
+    sink: Option<AudioSink>,
     decoder: Option<Mp3StreamDecoder>,
-    pcm_buf: Vec<u8>,
     last_ui_ns: u64,
 }
 
 impl BarkAudioPlayer {
     fn new(enabled: bool) -> Self {
-        let pages = AUDIO_MAX_IPC_BYTES.div_ceil(4096);
-        let allocation = if enabled { sys::frame_alloc(pages).ok() } else { None };
-        let (shm_cap, shm_va) = if let Some((c, _)) = allocation {
-            let va = heap::reserve_va_range((pages * 4096) as u64);
-            if sys::vm_map(
-                CAP_SELF_ASPACE,
-                c,
-                va,
-                VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
-                pages as u64,
-            )
-            .is_ok()
-            {
-                (c, va)
-            } else {
-                heap::release_va_range(va, (pages * 4096) as u64);
-                let _ = sys::cap_delete(c);
-                (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
         Self {
-            shm_cap,
-            shm_va,
-            shm_pages: pages as u64,
+            sink: if enabled { AudioSink::new() } else { None },
             decoder: None,
-            pcm_buf: Vec::new(),
             last_ui_ns: 0,
         }
     }
 
     fn update_audio(&mut self, shell: &mut DesktopShell) {
-        if self.shm_cap == 0 {
-            shell.metrics.audio_available = false;
-            return;
-        }
-        let req = IpcMsg {
-            tag: AUDIO_OP_GET_INFO,
-            ..IpcMsg::default()
-        };
-        let reply = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-        if shell.metrics.audio_available != reply.is_ok() {
+        let info = self.sink.as_ref().and_then(AudioSink::query_info);
+        if shell.metrics.audio_available != info.is_some() {
             shell.mark_window_dirty(WindowKind::BarkPlayer);
         }
-        shell.metrics.audio_available = reply.is_ok();
-        if let Ok(reply) = reply {
-            let info = AudioInfo::unpack_words(reply.words);
+        shell.metrics.audio_available = info.is_some();
+        if let Some(info) = info {
             shell.metrics.audio_vol_pct = info.volume_pct;
             shell.metrics.audio_muted = info.muted;
         } else {
@@ -1108,78 +1109,9 @@ impl BarkAudioPlayer {
         }
     }
 
-    fn adjust_volume(&self, delta: i32) -> Option<(u32, bool)> {
-        let mut req = IpcMsg {
-            tag: AUDIO_OP_ADJUST_VOLUME,
-            ..IpcMsg::default()
-        };
-        req.words[0] = (delta as i64) as u64;
-        let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
-        Some((rep.words[0] as u32, rep.words[1] != 0))
-    }
-
-    fn toggle_mute(&self) -> Option<(u32, bool)> {
-        let req = IpcMsg {
-            tag: AUDIO_OP_TOGGLE_MUTE,
-            ..IpcMsg::default()
-        };
-        let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
-        Some((rep.words[0] as u32, rep.words[1] != 0))
-    }
-
-    fn clear_queue(&self) {
-        if self.shm_cap == 0 {
-            return;
-        }
-        let req = IpcMsg {
-            tag: AUDIO_OP_CLEAR_QUEUE,
-            ..IpcMsg::default()
-        };
-        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-    }
-
-    fn queued_frames(&self) -> usize {
-        let req = IpcMsg {
-            tag: AUDIO_OP_GET_QUEUED,
-            ..IpcMsg::default()
-        };
-        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
-            .map(|r| r.words[0] as usize)
-            .unwrap_or(0)
-    }
-
-    fn write_pcm(&self, pcm: &[u8], rate: u32, ch: u32) {
-        if self.shm_cap == 0 || pcm.is_empty() {
-            return;
-        }
-        let mut off = 0usize;
-        while off < pcm.len() {
-            let chunk = (pcm.len() - off).min(AUDIO_MAX_IPC_BYTES);
-            // SAFETY: `self.shm_va` maps `self.shm_pages * 4096 >= chunk` RW bytes in `desktop`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    pcm.as_ptr().add(off),
-                    self.shm_va as *mut u8,
-                    chunk,
-                );
-            }
-            let mut req = IpcMsg {
-                tag: AUDIO_OP_WRITE_PCM,
-                ..IpcMsg::default()
-            };
-            req.words[0] = chunk as u64;
-            req.words[1] = rate as u64;
-            req.words[2] = ch as u64;
-            req.caps[0] = self.shm_cap;
-            req.cap_count = 1;
-            let Ok(rep) = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req) else {
-                break;
-            };
-            let accepted = rep.words[0] as usize;
-            if accepted == 0 {
-                break;
-            }
-            off += accepted;
+    fn clear_queue(&mut self) {
+        if let Some(sink) = &mut self.sink {
+            sink.clear_queue();
         }
     }
 
@@ -1260,10 +1192,14 @@ impl BarkAudioPlayer {
     }
 
     fn load_track(&mut self, idx: usize, shell: &mut DesktopShell) {
+        self.clear_queue();
+        self.start_track(idx, shell);
+    }
+
+    fn start_track(&mut self, idx: usize, shell: &mut DesktopShell) {
         let Some(track) = shell.bark.tracks.get(idx).cloned() else {
             return;
         };
-        self.clear_queue();
         if let Some(bytes) = Self::read_mp3_file(&track.path) {
             if let Some(dec) = Mp3StreamDecoder::from_bytes(bytes) {
                 shell.bark.current_idx = Some(idx);
@@ -1328,47 +1264,28 @@ impl BarkAudioPlayer {
         if !shell.bark.playing {
             return;
         }
-        let mut advance = false;
-        let queued = self.queued_frames();
-        if queued < 14_400 {
-            let decoded = if let Some(ref mut dec) = self.decoder {
-                if let Some((sr, ch)) = dec.decode_chunk(&mut self.pcm_buf, 16_384) {
-                    shell.bark.pos_ms = dec.position_ms();
-                    shell.bark.dur_ms = dec.duration_ms();
-                    shell.bark.peak_l = dec.peak_l;
-                    shell.bark.peak_r = dec.peak_r;
-                    shell.bark.bars = dec.bars;
-                    Some((sr, ch))
-                } else {
-                    if dec.is_finished() {
-                        advance = true;
-                    }
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((sr, ch)) = decoded {
-                let pcm = core::mem::take(&mut self.pcm_buf);
-                self.write_pcm(&pcm, sr, ch);
-                self.pcm_buf = pcm;
+        let (Some(sink), Some(dec)) = (&mut self.sink, &mut self.decoder) else {
+            return;
+        };
+        match sink.pump(dec) {
+            Feed::Wait => {}
+            Feed::Sent => {
+                shell.bark.pos_ms = dec.position_ms();
+                shell.bark.dur_ms = dec.duration_ms();
+                shell.bark.peak_l = dec.peak_l;
+                shell.bark.peak_r = dec.peak_r;
+                shell.bark.bars = dec.bars;
             }
-        }
-        if advance {
-            if shell.bark.repeat {
-                if let Some(ref mut dec) = self.decoder {
-                    dec.seek_ms(0);
-                    shell.bark.pos_ms = 0;
-                }
-            } else if !shell.bark.tracks.is_empty() {
-                let next = shell
-                    .bark
-                    .current_idx
-                    .map_or(0, |i| (i + 1) % shell.bark.tracks.len());
-                self.load_track(next, shell);
-            } else {
-                shell.bark.playing = false;
+            Feed::End if shell.bark.repeat => {
+                dec.seek_ms(0);
+                shell.bark.pos_ms = 0;
             }
+            Feed::End if !shell.bark.tracks.is_empty() => {
+                // Natural advance must leave the queued tail of this track intact.
+                let next = shell.bark.current_idx.map_or(0, |i| (i + 1) % shell.bark.tracks.len());
+                self.start_track(next, shell);
+            }
+            Feed::End => shell.bark.playing = false,
         }
         if now_ns.saturating_sub(self.last_ui_ns) >= 120_000_000 {
             self.last_ui_ns = now_ns;
@@ -1379,15 +1296,6 @@ impl BarkAudioPlayer {
             {
                 shell.mark_window_dirty(WindowKind::BarkPlayer);
             }
-        }
-    }
-}
-
-impl Drop for BarkAudioPlayer {
-    fn drop(&mut self) {
-        if self.shm_cap != 0 {
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, self.shm_pages);
-            let _ = sys::cap_delete(self.shm_cap);
         }
     }
 }
@@ -1406,6 +1314,13 @@ fn open_picture(shell: &mut DesktopShell, path: &str) {
             shell.explorer.status_msg = format!("Picture Viewer: {e}");
         }
     }
+}
+
+fn refresh_explorer(shell: &mut DesktopShell) {
+    let cur = shell.explorer.cwd.clone();
+    let entries = read_dir_entries(&cur);
+    shell.explorer.set_entries(cur, entries);
+    shell.mark_window_dirty(WindowKind::FileExplorer);
 }
 
 fn execute_action(
@@ -1431,39 +1346,47 @@ fn execute_action(
         DesktopAction::OpenPicture(path) => open_picture(shell, &path),
         DesktopAction::SaveSnout => snout::save(shell),
         DesktopAction::OpenFile(path) => {
-            match posix::read_file_to_string(&path) {
+            let result = text_file::metadata(&path).and_then(|st| {
+                let st = st.ok_or("File no longer exists")?;
+                text_file::read_text(&path, &st, corgos_gfx::desktop::TEXTPAD_MAX_BYTES)
+            });
+            match result {
                 Ok(txt) => {
-                    if txt.len() > corgos_gfx::desktop::TEXTPAD_MAX_BYTES {
-                        shell.textpad.status_msg = format!("File too large: {path}");
-                    } else {
-                        shell.textpad.status_msg = format!("Loaded {path}");
-                        shell.textpad.set_text(path, txt);
-                    }
+                    shell.textpad.status_msg = format!("Loaded {path}");
+                    shell.textpad.set_text(path, txt);
                 }
-                Err(_) => {
-                    shell.textpad.status_msg = format!("Failed to read {path}");
-                }
+                Err(e) => shell.textpad.status_msg = e,
             }
             shell.mark_window_dirty(WindowKind::TextPad);
         }
-        DesktopAction::SaveFile { path, data } => {
-            let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-            let saved = fd >= 0 && {
-                let n = posix::write(fd, &data);
-                posix::close(fd) == 0 && n == data.len() as isize
+        DesktopAction::SaveText => {
+            let pad = &mut shell.textpad;
+            let result = (|| {
+                let old = match pad.original.as_ref() {
+                    Some(_) => Some(text_file::metadata(&pad.path)?.ok_or("File no longer exists")?),
+                    None => None,
+                };
+                text_file::save(&pad.path, pad.text.as_bytes(), old, pad.original.as_deref(), 0o644)
+            })();
+            pad.dirty = result.is_err();
+            pad.status_msg = match result {
+                Ok(()) => {
+                    pad.original = Some(pad.text.clone());
+                    format!("Saved {}", pad.path)
+                }
+                Err(e) => e,
             };
-            if saved {
-                let cur = shell.explorer.cwd.clone();
-                let entries = read_dir_entries(&cur);
-                shell.explorer.set_entries(cur, entries);
-            } else if shell.focused_window() == Some(WindowKind::TextPad) {
-                shell.textpad.status_msg = format!("Cannot save {path}");
-                shell.textpad.dirty = true;
-            } else {
-                shell.explorer.status_msg = format!("Cannot save {path}");
-            }
-            shell.mark_window_dirty(WindowKind::FileExplorer);
             shell.mark_window_dirty(WindowKind::TextPad);
+            if !shell.textpad.dirty {
+                refresh_explorer(shell);
+            }
+        }
+        DesktopAction::PasteText { path, data } => {
+            shell.explorer.status_msg = match text_file::save(&path, &data, None, None, 0o644) {
+                Ok(()) => format!("Pasted text to {path}"),
+                Err(e) => e,
+            };
+            refresh_explorer(shell);
         }
         DesktopAction::CopyFile { src, dst_dir, is_cut } => {
             match copy_file_vfs(&src, &dst_dir, is_cut) {
@@ -1559,7 +1482,7 @@ fn execute_action(
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::AudioVolumeDelta(delta) => {
-            if let Some((vol, muted)) = bark.adjust_volume(delta) {
+            if let Some((vol, muted)) = bark.sink.as_ref().and_then(|s| s.adjust_volume(delta)) {
                 shell.metrics.audio_vol_pct = vol;
                 shell.metrics.audio_muted = muted;
                 shell.mark_top_bar_dirty();
@@ -1567,7 +1490,7 @@ fn execute_action(
             }
         }
         DesktopAction::AudioToggleMute => {
-            if let Some((vol, muted)) = bark.toggle_mute() {
+            if let Some((vol, muted)) = bark.sink.as_ref().and_then(AudioSink::toggle_mute) {
                 shell.metrics.audio_vol_pct = vol;
                 shell.metrics.audio_muted = muted;
                 shell.mark_top_bar_dirty();
@@ -1720,8 +1643,11 @@ fn run_smoke_test(
         pprintln!("[desktop-smoke] FAIL: cannot create {src_path}");
         return 1;
     }
-    let _ = posix::write(fd, payload);
-    let _ = posix::close(fd);
+    let written = blocking_io::write_all(fd, payload);
+    if posix::close(fd) < 0 || written.is_err() {
+        pprintln!("[desktop-smoke] FAIL: cannot write copy fixture");
+        return 1;
+    }
 
     let entries = read_dir_entries(&home);
     shell.explorer.set_entries(home, entries);
@@ -1751,14 +1677,29 @@ fn run_smoke_test(
         let _ = execute_action(a, wl, surf, di, shell, bark, &mut None);
     }
     let dst_path = join_path(&dst_dir, &name);
-    let pasted = posix::read_file_to_string(&dst_path).unwrap_or_default();
-    let _ = posix::unlink(&dst_path);
-    let _ = posix::rmdir(&dst_dir);
-    let _ = posix::unlink(&src_path);
-    if pasted.as_bytes() != payload {
-        pprintln!("[desktop-smoke] FAIL: pasted file content mismatch");
+    let collision = copy_file_vfs(&src_path, &dst_dir, true);
+    if collision.is_ok() || posix::stat(&src_path).is_err() {
+        pprintln!("[desktop-smoke] FAIL: cut replaced an existing file");
         return 1;
     }
+    let old = text_file::metadata(&dst_path).ok().flatten();
+    if old.is_none()
+        || text_file::save(&dst_path, b"stale", old, Some("older version"), 0o600).is_ok()
+        || posix::read_file_bytes(&dst_path).as_deref() != Ok(payload.as_slice())
+    {
+        pprintln!("[desktop-smoke] FAIL: paste or stale editor save");
+        return 1;
+    }
+    if posix::unlink(&dst_path) < 0
+        || copy_file_vfs(&src_path, &dst_dir, true).is_err()
+        || posix::stat(&src_path).is_ok()
+        || posix::read_file_bytes(&dst_path).as_deref() != Ok(payload.as_slice())
+    {
+        pprintln!("[desktop-smoke] FAIL: cut verification");
+        return 1;
+    }
+    let _ = posix::unlink(&dst_path);
+    let _ = posix::rmdir(&dst_dir);
 
     // 3. Populate root `/` listing + live telemetry and render `frames` Wayland frames.
     let root_entries = read_dir_entries("/");

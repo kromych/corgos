@@ -23,8 +23,7 @@ struct DbcState {
     rx_fifo: [u8; 512],
     rx_head: usize,
     rx_tail: usize,
-    rx_armed: bool,
-    boot_replayed: bool,
+    boot_cursor: Option<u64>,
 }
 
 // SAFETY: `DbcState` is exclusively accessed through `XHCI_DBC: Mutex<Option<DbcState>>`.
@@ -152,8 +151,7 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
                     rx_fifo: [0; 512],
                     rx_head: 0,
                     rx_tail: 0,
-                    rx_armed: false,
-                    boot_replayed: false,
+                    boot_cursor: Some(0),
                 });
                 return Some((bar_phys, dbc_offset));
             }
@@ -163,41 +161,61 @@ pub fn try_init_from_acpi(platform: &AcpiPlatformInfo) -> Option<(u64, usize)> {
 }
 
 pub fn write_console_bytes(bytes: &[u8]) {
-    if let Some(mut guard) = XHCI_DBC.try_lock() {
-        if let Some(ref mut st) = *guard {
-            if !st.boot_replayed && st.dbc.is_connected(&st.mmio) {
-                // Replay retained early-boot log lines captured before the host enumerated DbC.
-                let mut cur = 0u64;
-                let mut tmp = [0u8; 512];
-                let mut replayed = false;
-                for _ in 0..128 {
-                    let (n, next) = crate::console::read_log_nonblocking(cur, &mut tmp);
-                    if n == 0 {
-                        break;
-                    }
-                    replayed = true;
-                    let _ = st.dbc.write_bytes(&st.mmio, &tmp[..n]);
-                    let _ = st.dbc.drain_events(&st.mmio, |_| {});
-                    cur = next;
-                }
-                if replayed {
-                    st.boot_replayed = true;
-                    return;
-                }
+    let Some(mut guard) = XHCI_DBC.try_lock() else { return };
+    let Some(st) = guard.as_mut() else { return };
+    if let Some(mut cur) = st.boot_cursor {
+        if !st.dbc.is_connected(&st.mmio) {
+            return;
+        }
+        // The log already includes this write. Resume replay at the first
+        // unsubmitted byte if the host has not finished previous transfers.
+        let mut tmp = [0u8; 512];
+        for _ in 0..128 {
+            let (n, next) = crate::console::read_log_nonblocking(cur, &mut tmp);
+            if n == 0 {
+                st.boot_cursor = None;
+                break;
             }
-            let _ = st.dbc.write_bytes(&st.mmio, bytes);
-            let _ = st.dbc.drain_events(&st.mmio, |_| {});
+            let sent = st.write(&tmp[..n]);
+            cur = next - (n - sent) as u64;
+            st.boot_cursor = Some(cur);
+            if sent != n {
+                return;
+            }
+            if n < tmp.len() {
+                st.boot_cursor = None;
+                return;
+            }
+        }
+        if cur != 0 {
+            return;
         }
     }
+    // Normal console traffic is best effort and remains in the kernel log.
+    st.write(bytes);
 }
 
-pub fn write_bytes(bytes: &[u8]) {
-    if let Some(mut guard) = XHCI_DBC.try_lock() {
-        if let Some(ref mut st) = *guard {
-            st.boot_replayed = true;
-            let _ = st.dbc.write_bytes(&st.mmio, bytes);
-            let _ = st.dbc.drain_events(&st.mmio, |_| {});
-        }
+pub fn write_bytes(bytes: &[u8]) -> usize {
+    let Some(mut guard) = XHCI_DBC.try_lock() else { return 0 };
+    let Some(st) = guard.as_mut() else { return 0 };
+    st.boot_cursor = None;
+    st.write(bytes)
+}
+
+impl DbcState {
+    fn write(&mut self, bytes: &[u8]) -> usize {
+        self.poll_events();
+        self.dbc.write_bytes(&self.mmio, bytes)
+    }
+
+    fn poll_events(&mut self) {
+        // A TX poll can also complete a receive. Keep the entire packet and
+        // only post the next transfer once this one has been consumed.
+        self.dbc.drain_events(&self.mmio, |chunk| {
+            self.rx_fifo[..chunk.len()].copy_from_slice(chunk);
+            self.rx_head = 0;
+            self.rx_tail = chunk.len();
+        });
     }
 }
 
@@ -205,41 +223,16 @@ pub fn write_bytes(bytes: &[u8]) {
 pub fn try_read_byte() -> Option<u8> {
     let mut guard = XHCI_DBC.try_lock()?;
     let st = guard.as_mut()?;
-    if st.rx_head != st.rx_tail {
-        let b = st.rx_fifo[st.rx_head];
-        st.rx_head = (st.rx_head + 1) % st.rx_fifo.len();
-        return Some(b);
+    if st.rx_head == st.rx_tail {
+        st.dbc.post_rx_buffer(&st.mmio, 0, st.rx_fifo.len() as u32);
+        st.poll_events();
     }
-    if !st.rx_armed {
-        st.dbc.post_rx_buffer(&st.mmio, 0, 512);
-        st.rx_armed = true;
+    if st.rx_head == st.rx_tail {
+        return None;
     }
-    let fifo = &mut st.rx_fifo;
-    let tail = &mut st.rx_tail;
-    let head = st.rx_head;
-    let mut got_rx = false;
-    let _ = st.dbc.drain_events(&st.mmio, |chunk| {
-        for &b in chunk {
-            let next = (*tail + 1) % fifo.len();
-            if next != head {
-                fifo[*tail] = b;
-                *tail = next;
-            }
-        }
-        got_rx = true;
-    });
-    if got_rx {
-        st.rx_armed = false;
-        st.dbc.post_rx_buffer(&st.mmio, 0, 512);
-        st.rx_armed = true;
-    }
-    if st.rx_head != st.rx_tail {
-        let b = st.rx_fifo[st.rx_head];
-        st.rx_head = (st.rx_head + 1) % st.rx_fifo.len();
-        Some(b)
-    } else {
-        None
-    }
+    let b = st.rx_fifo[st.rx_head];
+    st.rx_head += 1;
+    Some(b)
 }
 
 #[allow(dead_code)]

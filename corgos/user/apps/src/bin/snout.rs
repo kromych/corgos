@@ -24,6 +24,8 @@ mod screen;
 mod session;
 #[path = "snout/speaker.rs"]
 mod speaker;
+#[path = "snout/voice.rs"]
+mod voice;
 
 use alloc::vec;
 use corgos_abi::posix::{
@@ -122,7 +124,11 @@ fn usage() {
     pprintln!("Usage: snout [-l | --list]");
     pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
     pprintln!("       snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]");
+    pprintln!("       snout --record [--seconds N] FILE.wav|FILE.mp3");
     pprintln!("       snout --identity KEYFILE");
+    pprintln!("       snout --voice-answer PORT KEYFILE PEER_PIN");
+    pprintln!("       snout --voice-call IPv4:PORT KEYFILE PEER_PIN");
+    pprintln!("Direct full-duplex voice starts muted. M requests or releases input. Q hangs up.");
     pprintln!("       snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT");
@@ -145,8 +151,8 @@ fn usage() {
     {
         pprintln!("Verified protected calls only (see matrix --help)");
         pprintln!("C then Y shares MJPEG camera video for up to 60 s. C stops it.");
-        pprintln!("M requests half-duplex mic for up to 60 s. Type seriald's fresh four-digit");
-        pprintln!("code then Enter. M again mutes and releases the mic.");
+        pprintln!("M enables full-duplex voice for up to 60 s. Use headphones to avoid echo.");
+        pprintln!("Enter seriald's four-digit code. M again mutes and releases the mic.");
     }
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
     pprintln!("For two-way video use --answer and --call. Q hangs up.");
@@ -174,6 +180,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt] if matches!(opt.as_str(), "-h" | "--help") => {
             usage();
             posix::exit(0)
+        }
+        [opt, rest @ ..] if opt == "--record" && camera == (0, 0) => {
+            let mut args = vec!["record"];
+            args.extend(rest.iter().map(|arg| arg.as_str()));
+            posix::execve("/bin/record", &args);
+            Err("cannot start voice recorder")
         }
         [opt, path] if opt == "--capture" => capture(camera, Some(path), false),
         [opt] if opt == "--preview" => capture(camera, None, true),
@@ -216,6 +228,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         {
             posix::execve("/bin/matrix", &["matrix", "--file", file, "calls", room]);
             Err("cannot start the Matrix client")
+        }
+        [opt, addr, path, pin] if camera == (0, 0) && matches!(opt.as_str(), "--voice-call" | "--voice-answer") => {
+            voice::start(opt == "--voice-answer", addr, path, pin)
         }
         [opt, port, path, pin] if opt == "--receive" && camera == (0, 0) => {
             lan::run(camera, lan::Mode::Receive, port, path, pin)

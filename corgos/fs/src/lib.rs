@@ -29,6 +29,7 @@ pub use fat32::Fat32Fs;
 pub use hfsplus::HfsPlusFs;
 pub use hpfs::HpfsFs;
 pub use ntfs::NtfsFs;
+use corgos_abi::posix::EIO;
 
 /// Maximum contiguous 4 KiB blocks transferred in a single batched `BlockDevice` I/O call (512 KiB).
 pub const MAX_BATCH_BLOCKS: usize = 128;
@@ -40,6 +41,15 @@ pub trait BlockDevice {
     fn block_count(&self) -> u64;
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32>;
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32>;
+
+    /// Check the whole span before issuing I/O or narrowing offsets to u32.
+    fn check_span(&self, first: u32, count: usize) -> Result<(), i32> {
+        let limit = self.block_count().min(u64::from(u32::MAX) + 1);
+        if count as u64 > limit.saturating_sub(u64::from(first)) {
+            return Err(-EIO);
+        }
+        Ok(())
+    }
 
     /// Number of disjoint runs worth gathering before a synchronous write.
     fn max_write_runs(&self) -> usize {
@@ -60,8 +70,9 @@ pub trait BlockDevice {
 
     /// Write `blocks.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.check_span(start_blk, blocks.len())?;
         for (i, blk) in blocks.iter().enumerate() {
-            self.write_block(start_blk.wrapping_add(i as u32), blk)?;
+            self.write_block(start_blk + i as u32, blk)?;
         }
         Ok(())
     }
@@ -73,6 +84,14 @@ pub trait BlockDevice {
         runs: &[(u32, usize)],
         blocks: &[[u8; BLOCK_SIZE]],
     ) -> Result<(), i32> {
+        let mut remaining = blocks.len();
+        for &(start_blk, count) in runs {
+            remaining = remaining.checked_sub(count).ok_or(-EIO)?;
+            self.check_span(start_blk, count)?;
+        }
+        if remaining != 0 {
+            return Err(-EIO);
+        }
         let mut off = 0usize;
         for &(start_blk, count) in runs {
             if count == 1 {
@@ -97,8 +116,9 @@ pub trait BlockDevice {
 
     /// Read `dst.len()` contiguous 4 KiB blocks starting at `start_blk`.
     fn read_blocks(&self, start_blk: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.check_span(start_blk, dst.len())?;
         for (i, blk) in dst.iter_mut().enumerate() {
-            self.read_block(start_blk.wrapping_add(i as u32), blk)?;
+            self.read_block(start_blk + i as u32, blk)?;
         }
         Ok(())
     }
@@ -115,3 +135,8 @@ pub trait BlockDevice {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod power_loss;
+#[cfg(test)]
+mod trace_disk;

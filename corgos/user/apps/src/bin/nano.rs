@@ -7,14 +7,9 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
-use corgos_abi::posix::{
-    PollFd, PosixStat, EEXIST, EINTR, ENOENT, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLERR,
-    POLLHUP, POLLIN, POLLNVAL, S_IFDIR, S_IFMT, S_IFREG,
-};
-use corgos_elf_posix::editor::{
-    replaceable, same_file, Action, Decoder, Editor, Key, MAX_BYTES, MAX_PATH,
-};
+use corgos_abi::posix::{PollFd, PosixStat, EINTR, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use corgos_apps::text_file::{metadata, read_text, save, validate_path};
+use corgos_elf_posix::editor::{Action, Decoder, Editor, Key, MAX_BYTES};
 use libposix::{self as posix, pprintln};
 
 type Result<T> = core::result::Result<T, String>;
@@ -27,73 +22,8 @@ fn check(rc: i32, operation: &str) -> Result<i32> {
     }
 }
 
-fn write_all(fd: i32, mut data: &[u8]) -> Result<()> {
-    while !data.is_empty() {
-        let n = posix::write(fd, &data[..data.len().min(4096)]);
-        if n == -EINTR as isize {
-            continue;
-        }
-        if n <= 0 {
-            return Err(format!("Write failed ({n})"));
-        }
-        data = &data[n as usize..];
-    }
-    Ok(())
-}
-
-fn validate_path(path: &str) -> Result<()> {
-    let prefix = if path.starts_with('/') {
-        0
-    } else {
-        posix::getcwd().len() + 1
-    };
-    if path.is_empty()
-        || path.ends_with('/')
-        || path.chars().any(char::is_control)
-        || prefix + path.len() > MAX_PATH
-    {
-        return Err(String::from("Invalid file name or path too long"));
-    }
-    Ok(())
-}
-
-fn metadata(path: &str) -> Result<Option<PosixStat>> {
-    match posix::lstat(path) {
-        Ok(st) if st.st_mode & S_IFMT == S_IFREG => Ok(Some(st)),
-        Ok(_) => Err(String::from("Expected a regular file, no symbolic links")),
-        Err(e) if e == -ENOENT => Ok(None),
-        Err(e) => Err(format!("Cannot inspect file ({e})")),
-    }
-}
-
-fn read_text(path: &str, st: &PosixStat) -> Result<String> {
-    if st.st_size < 0 || st.st_size as usize > MAX_BYTES {
-        return Err(String::from("File exceeds 1 MiB"));
-    }
-    let fd = check(posix::open(path, O_RDONLY, 0), "Open")?;
-    let mut data = Vec::with_capacity(st.st_size as usize);
-    let mut buf = [0; 4096];
-    let result = loop {
-        let n = posix::read(fd, &mut buf);
-        if n == -EINTR as isize {
-            continue;
-        }
-        if n < 0 {
-            break Err(format!("Read failed ({n})"));
-        }
-        if n == 0 {
-            if data.len() != st.st_size as usize {
-                break Err(String::from("File size changed while reading"));
-            }
-            break String::from_utf8(data).map_err(|_| String::from("File is not UTF-8"));
-        }
-        if data.len() + n as usize > st.st_size as usize || buf[..n as usize].contains(&0) {
-            break Err(String::from("Binary file or file changed while reading"));
-        }
-        data.extend_from_slice(&buf[..n as usize]);
-    };
-    let _ = posix::close(fd);
-    result
+fn write_all(fd: i32, data: &[u8]) -> Result<()> {
+    corgos_apps::blocking_io::write_all(fd, data).map_err(|e| format!("Write failed ({e})"))
 }
 
 struct Session {
@@ -111,7 +41,7 @@ impl Session {
             metadata(&path)?
         };
         let original = match &stat {
-            Some(st) => read_text(&path, st)?,
+            Some(st) => read_text(&path, st, MAX_BYTES)?,
             None => String::new(),
         };
         let mut editor = Editor::new(path, original.clone());
@@ -125,24 +55,6 @@ impl Session {
         })
     }
 
-    fn verify_destination(&self, path: &str, old: Option<&PosixStat>) -> Result<()> {
-        match (old, metadata(path)?) {
-            (None, None) => return Ok(()),
-            (None, Some(_)) => {
-                return Err(String::from("File already exists, choose another name"))
-            }
-            (Some(expected), Some(now))
-                if same_file(expected, &now) && read_text(path, &now)? == self.original =>
-            {
-                return Ok(());
-            }
-            _ => {}
-        }
-        Err(String::from(
-            "File changed on disk, save under another name",
-        ))
-    }
-
     fn save(&mut self, path: String) -> Result<()> {
         validate_path(&path)?;
         let old = if self.editor.path() == path {
@@ -150,82 +62,7 @@ impl Session {
         } else {
             None
         };
-        if let Some(st) = &old {
-            if !replaceable(st) {
-                return Err(String::from(
-                    "Cannot replace a hard link or special mode file",
-                ));
-            }
-            if !metadata(&path)?.is_some_and(|now| same_file(st, &now)) {
-                return Err(String::from(
-                    "File changed on disk, save under another name",
-                ));
-            }
-            // Check write permission without truncating the destination.
-            let fd = check(posix::open(&path, O_WRONLY, 0), "Open for writing")?;
-            check(posix::close(fd), "Close")?;
-        } else {
-            self.verify_destination(&path, None)?;
-        }
-        let (temp, fd) = create_temp(&path)?;
-        let mut staged = None;
-        let result = (|| {
-            let st = metadata(&temp)?.ok_or("Temporary file vanished")?;
-            if !replaceable(&st) || st.st_mode & 0o777 != 0o600 || st.st_uid != posix::geteuid() {
-                return Err(String::from("Cannot create a private temporary file"));
-            }
-            staged = Some(st);
-            write_all(fd, self.editor.text().as_bytes())?;
-            self.verify_destination(&path, old.as_ref())?;
-            if let Some(dest) = old {
-                if st.st_uid != dest.st_uid || st.st_gid != dest.st_gid {
-                    check(
-                        posix::chown(&temp, Some(dest.st_uid), Some(dest.st_gid)),
-                        "Set owner",
-                    )?;
-                }
-                check(posix::chmod(&temp, dest.st_mode & 0o777), "Set permissions")?;
-            }
-            check(posix::fsync(fd), "Flush temporary file")?;
-            let ready = metadata(&temp)?.ok_or("Temporary file vanished")?;
-            let wanted = old.unwrap_or(st);
-            if !replaceable(&ready)
-                || ready.st_ino != st.st_ino
-                || ready.st_dev != st.st_dev
-                || ready.st_uid != wanted.st_uid
-                || ready.st_gid != wanted.st_gid
-                || ready.st_mode != wanted.st_mode
-                || ready.st_size != self.editor.text().len() as i64
-            {
-                return Err(String::from("Temporary file changed or permissions differ"));
-            }
-            if !match (old, metadata(&path)?) {
-                (Some(before), Some(now)) => same_file(&before, &now),
-                (None, None) => true,
-                _ => false,
-            } {
-                return Err(String::from("File changed while saving"));
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = posix::close(fd);
-            if let (Some(st), Ok(Some(now))) = (staged, metadata(&temp)) {
-                if now.st_dev == st.st_dev && now.st_ino == st.st_ino && now.st_uid == st.st_uid {
-                    let _ = posix::unlink(&temp);
-                }
-            }
-            return Err(error);
-        }
-        // Keep the staged copy for recovery if the filesystem failed during rename.
-        let renamed = posix::rename(&temp, &path);
-        let flushed = if renamed >= 0 { posix::fsync(fd) } else { 0 };
-        let closed = posix::close(fd);
-        if renamed < 0 {
-            return Err(format!("Rename failed ({renamed}), check {temp}"));
-        }
-        check(flushed, "File replaced, final flush")?;
-        check(closed, "File replaced, close")?;
+        save(&path, self.editor.text().as_bytes(), old, Some(&self.original), 0o600)?;
         self.stat = Some(metadata(&path)?.ok_or("Saved file vanished")?);
         self.original.clear();
         self.original.push_str(self.editor.text());
@@ -299,32 +136,6 @@ impl Session {
             }
         }
     }
-}
-
-fn create_temp(path: &str) -> Result<(String, i32)> {
-    let dir = path.rfind('/').map_or("", |i| &path[..=i]);
-    let parent = posix::stat(if dir.is_empty() { "." } else { dir })
-        .map_err(|e| format!("Cannot inspect directory ({e})"))?;
-    if parent.st_mode & S_IFMT != S_IFDIR
-        || parent.st_uid != 0 && parent.st_uid != posix::geteuid()
-        || parent.st_mode & 0o022 != 0 && parent.st_mode & 0o1000 == 0
-    {
-        return Err(String::from(
-            "Choose a directory protected from other writers",
-        ));
-    }
-    for attempt in 0..16 {
-        let temp = format!("{dir}.nano-{}-{attempt}", posix::getpid());
-        if temp == path {
-            continue;
-        }
-        validate_path(&temp)?;
-        let fd = posix::open(&temp, O_WRONLY | O_CREAT | O_EXCL, 0o600);
-        if fd != -EEXIST {
-            return Ok((temp, check(fd, "Create temporary file")?));
-        }
-    }
-    Err(String::from("Temporary names in use"))
 }
 
 fn edit(path: String) -> Result<()> {

@@ -16,77 +16,21 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{AF_INET, IPPROTO_TCP, IPPROTO_UDP, POLLIN, PollFd, SOCK_DGRAM, SOCK_STREAM};
+use corgos_abi::posix::{AF_INET, IPPROTO_UDP, POLLIN, PollFd, SOCK_DGRAM};
 use corgos_net::ddns::{
     build_rfc2136_update, decode_base64, dns_rcode_name, expand_ddns_url, format_basic_auth_header,
     parse_dyndns2_outcome, parse_rfc2136_response, sign_rfc2136_tsig_sha256, DdnsConfig,
     DdnsHttpOutcome,
 };
-use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
+use corgos_net::http::{http_get_stream_with_options, HttpError};
 use corgos_net::mdns::canonical_mdns_fqdn;
-use corgos_apps::load_system_trust_store;
+use corgos_apps::{load_system_trust_store, net_client::Connector};
 use corgos_net::pki::TlsVerifyMode;
 use corgos_net::stack::parse_ipv4_literal;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
 const DDNS_CONF_PATH: &str = "/etc/ddns.conf";
-
-struct PosixTcpStream {
-    fd: i32,
-}
-
-impl Drop for PosixTcpStream {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            posix::close(self.fd);
-        }
-    }
-}
-
-impl HttpStream for PosixTcpStream {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-        let n = posix::read(self.fd, buf);
-        if n < 0 {
-            Err(HttpError::IoError)
-        } else {
-            Ok(n as usize)
-        }
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        let mut off = 0usize;
-        while off < buf.len() {
-            let n = posix::write(self.fd, &buf[off..]);
-            if n <= 0 {
-                return Err(HttpError::IoError);
-            }
-            off += n as usize;
-        }
-        Ok(())
-    }
-}
-
-struct PosixConnector;
-
-impl HttpConnector for PosixConnector {
-    type Stream = PosixTcpStream;
-
-    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
-        let ip = parse_ipv4_literal(host)
-            .or_else(|| posix::dns_resolve(host).ok())
-            .ok_or(HttpError::ConnectFailed)?;
-        let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if fd < 0 {
-            return Err(HttpError::ConnectFailed);
-        }
-        if posix::connect(fd, ip, port) < 0 {
-            posix::close(fd);
-            return Err(HttpError::ConnectFailed);
-        }
-        Ok(PosixTcpStream { fd })
-    }
-}
 
 fn current_primary_ip() -> Option<[u8; 4]> {
     let (ip_be, _, _, _, hw) = posix::net_info();
@@ -213,7 +157,7 @@ fn run_http_update(
     let unix_secs = sys::clock_realtime_ns() / 1_000_000_000;
     let store = load_system_trust_store();
     let mut body = Vec::new();
-    let mut conn = PosixConnector;
+    let mut conn = Connector;
     match http_get_stream_with_options(
         &mut conn,
         &url,

@@ -5,11 +5,13 @@
 
 extern crate alloc;
 
+pub mod archive_sink;
 pub mod blocking_io;
 pub mod net_client;
 pub mod pager;
 pub mod sniff;
 pub mod terminal;
+pub mod text_file;
 
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
@@ -49,9 +51,15 @@ fn zone_file(path: &str, limit: usize) -> Option<alloc::vec::Vec<u8>> {
         return None;
     }
     let mut bytes = alloc::vec![0; len];
-    let count = libposix::read(fd, &mut bytes);
-    libposix::close(fd);
-    (count == len as isize).then_some(bytes)
+    let complete = blocking_io::read_exact(fd, &mut bytes).is_ok();
+    (libposix::close(fd) == 0 && complete).then_some(bytes)
+}
+
+/// Both callers validate their zone against the built-in table first.
+pub fn set_system_timezone(name: &str) -> Result<(), alloc::string::String> {
+    let path = "/etc/timezone";
+    let line = alloc::format!("{}\n", name.trim());
+    text_file::save(path, line.as_bytes(), text_file::metadata(path)?, None, 0o644)
 }
 
 /// Resolve the system zone at this instant, including daylight saving time.
@@ -121,17 +129,10 @@ pub fn load_picture(path: &str) -> Result<corgos_gfx::picture::Picture, &'static
     if fd < 0 {
         return Err("cannot open file");
     }
-    let mut off = 0;
-    while off < bytes.len() {
-        let n = libposix::read(fd, &mut bytes[off..]);
-        if n <= 0 {
-            break;
-        }
-        off += n as usize;
-    }
+    let read = blocking_io::read_exact(fd, &mut bytes);
     // Reject a file that grew between stat and read, including an oversized
     // replacement with a valid image prefix.
-    let complete = off == bytes.len() && libposix::read(fd, &mut [0]) == 0;
+    let complete = read.is_ok() && libposix::read(fd, &mut [0]) == 0;
     if libposix::close(fd) != 0 || !complete {
         return Err("incomplete image read");
     }

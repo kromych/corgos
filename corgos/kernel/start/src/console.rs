@@ -368,18 +368,19 @@ pub fn write_raw_byte(byte: u8) {
 }
 
 /// Write raw byte slice without `\n` -> `\r\n` translation (used by GDB RSP stub flush).
-pub fn write_raw_bytes(bytes: &[u8]) {
+pub fn write_raw_bytes(bytes: &[u8]) -> usize {
     let kind = SERIAL_KIND.load(Ordering::Acquire);
     #[cfg(target_arch = "x86_64")]
     if kind == SERIAL_XHCI_DBC {
-        crate::arch::x86_64::xhci_dbc::write_bytes(bytes);
-        return;
+        return crate::arch::x86_64::xhci_dbc::write_bytes(bytes);
     }
     if kind == SERIAL_UART16550_IO || kind == SERIAL_PL011_MMIO {
         for &b in bytes {
             write_byte_raw(b);
         }
+        return bytes.len();
     }
+    0
 }
 
 /// Non-blocking read of one raw byte from Serial UART or xHCI DbC (used inside halted GDB trap).

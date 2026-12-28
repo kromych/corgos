@@ -7,7 +7,7 @@ SYNOPSIS
     bark [-l | --list] [--play-sec N] [--bench] [file.mp3 | dir ...]
 
 DESCRIPTION
-    Decodes and plays bundled or user-supplied MP3 audio tracks through audiod without busy-waiting.
+    Decodes MP3 tracks and sends PCM to audiod. Up to eight independent inputs can play together. Volume and mute affect the whole output. In /proc/audio, active_inputs counts queued streams and mixed_frames counts output frames combining nonzero samples from at least two inputs.
 
 OPTIONS
     -l, --list

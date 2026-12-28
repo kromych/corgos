@@ -91,7 +91,7 @@ fn only_decoded_media_renews_watchdog_even_while_speaker_is_suspended() {
         if seq == 0 {
             assert!(!rx.receiving(ms));
         }
-        // This is the same sink-free playout as a half-duplex mic grant.
+        // Playout advances even if a speaker stream is unavailable.
         while rx.playout(ms).unwrap().pop().is_some() {}
         rx.check_media(ms).unwrap();
         if ms >= 80 {

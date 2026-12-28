@@ -3,7 +3,7 @@
 `alloc`) from the installed `rust-src` component into `target/sysroot*`.
 
 Skips any target whose `libcore.rlib`, `libcompiler_builtins.rlib`, and
-`liballoc.rlib` already exist.
+`liballoc.rlib` already exist and are nonempty.
 
 Known limitations:
 - Requires the `rust-src` rustup component for `CORGOS_TOOLCHAIN`.
@@ -102,8 +102,16 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
     core_rlib = lib_dir / "libcore.rlib"
     cb_rlib = lib_dir / "libcompiler_builtins.rlib"
     alloc_rlib = lib_dir / "liballoc.rlib"
-    if core_rlib.exists() and cb_rlib.exists() and alloc_rlib.exists():
-        print(f"[sysroot] {target} ({sysroot.name}): cached")
+    # A failed build can leave an incomplete set. Rebuild dependants
+    # after their prerequisite, even if an older output still exists.
+    def built(path: Path, dependency: Path | None = None) -> bool:
+        return path.is_file() and path.stat().st_size > 0 and (
+            dependency is None or path.stat().st_mtime_ns >= dependency.stat().st_mtime_ns
+        )
+
+    need_core = not built(core_rlib)
+    need_cb = need_core or not built(cb_rlib, core_rlib)
+    if not need_cb and built(alloc_rlib, cb_rlib):
         return
 
     rust_src = tc_root / "lib" / "rustlib" / "src" / "rust" / "library"
@@ -126,8 +134,8 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
         "--cap-lints=allow",
     ] + extra_flags
 
-    print(f"[sysroot] building core for {target} ({sysroot.name})...")
-    if not core_rlib.exists():
+    if need_core:
+        print(f"[sysroot] building core for {target} ({sysroot.name})...")
         subprocess.run(
             common + ["--crate-name=core", str(rust_src / "core" / "src" / "lib.rs"), "-o", str(core_rlib)],
             env=env,
@@ -135,7 +143,7 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
         )
 
     # compiler_builtins expects `unmangled-names`, `mem`, `arch`, `f16_enabled`, `f128_enabled`.
-    if not cb_rlib.exists():
+    if need_cb:
         print(f"[sysroot] building compiler_builtins for {target} ({sysroot.name})...")
         cb_src = rust_src / "compiler-builtins" / "compiler-builtins" / "src" / "lib.rs"
         if not cb_src.exists():
@@ -166,34 +174,33 @@ def build_target(sysroot: Path, tc_root: Path, target: str, extra_flags: list[st
             check=True,
         )
 
-    if not alloc_rlib.exists():
-        print(f"[sysroot] building alloc for {target} ({sysroot.name})...")
-        alloc_stage = ROOT / "target" / "sysroot-src" / "alloc"
-        if not alloc_stage.exists():
-            alloc_stage.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(rust_src / "alloc", alloc_stage)
-            macros_rs = alloc_stage / "src" / "macros.rs"
-            txt = macros_rs.read_text(encoding="utf-8")
-            patched = txt.replace(").into().into().into().into().into().into()", ")")
-            if patched != txt:
-                macros_rs.write_text(patched, encoding="utf-8")
-        subprocess.run(
-            common
-            + [
-                "--crate-name=alloc",
-                "--extern",
-                f"core={core_rlib}",
-                "--extern",
-                f"compiler_builtins={cb_rlib}",
-                "-L",
-                f"dependency={lib_dir}",
-                str(alloc_stage / "src" / "lib.rs"),
-                "-o",
-                str(alloc_rlib),
-            ],
-            env=env,
-            check=True,
-        )
+    print(f"[sysroot] building alloc for {target} ({sysroot.name})...")
+    alloc_stage = ROOT / "target" / "sysroot-src" / "alloc"
+    if not alloc_stage.exists():
+        alloc_stage.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(rust_src / "alloc", alloc_stage)
+        macros_rs = alloc_stage / "src" / "macros.rs"
+        txt = macros_rs.read_text(encoding="utf-8")
+        patched = txt.replace(").into().into().into().into().into().into()", ")")
+        if patched != txt:
+            macros_rs.write_text(patched, encoding="utf-8")
+    subprocess.run(
+        common
+        + [
+            "--crate-name=alloc",
+            "--extern",
+            f"core={core_rlib}",
+            "--extern",
+            f"compiler_builtins={cb_rlib}",
+            "-L",
+            f"dependency={lib_dir}",
+            str(alloc_stage / "src" / "lib.rs"),
+            "-o",
+            str(alloc_rlib),
+        ],
+        env=env,
+        check=True,
+    )
 
 
 def main() -> int:

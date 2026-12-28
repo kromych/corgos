@@ -75,6 +75,13 @@ fn test_tar_rejects_pax_slice_panic_and_confines_traversal() {
     tar[1024..1024 + bad_name.len()].copy_from_slice(bad_name);
     tar[1024 + 124..1024 + 135].copy_from_slice(b"00000000000");
     tar[1024 + 156] = b'0';
+    // Keep the fixture valid through the header check so it reaches the PAX parser.
+    for start in [0, 1024] {
+        let hdr = &mut tar[start..start + 512];
+        hdr[148..156].fill(b' ');
+        let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
 
     let mut src = SliceSource(&tar);
     let mut sink = NullSink(Vec::new());

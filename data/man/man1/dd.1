@@ -4,10 +4,22 @@ NAME
     dd - copy raw byte blocks
 
 SYNOPSIS
-    dd if=<src> of=<dst> [bs=N] [count=N] [skip=N] [seek=N]
+    dd [if=<src>] [of=<dst>] [bs=N] [count=N] [skip=N] [seek=N] [status=none|progress]
 
 DESCRIPTION
-    Copies fixed-size blocks between files or raw block devices.
+    Copies blocks between files or raw block devices. Input and output default to standard input and standard output. An output file is truncated unless seek is positive. Statistics go to standard error.
+
+OPTIONS
+    bs=N
+        Block size in bytes from 1 to 4 MiB, default 512. Suffixes b, K, M and G multiply by 512, 1024, 1048576 and 1073741824.
+    count=N
+        Copy at most N blocks
+    skip=N
+        Skip N input blocks
+    seek=N
+        Start at output block N
+    status=none
+        Suppress the final statistics
 
 SEE ALSO
     mkfs(8), lsblk(8), install(8)

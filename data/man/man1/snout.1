@@ -1,10 +1,11 @@
 SNOUT(1)                   CorgOS Manual                   SNOUT(1)
 
 NAME
-    snout - take photos and make LAN or Matrix video calls
+    snout - take photos, record voice and make LAN or Matrix calls
 
 SYNOPSIS
     snout [-l | --list]
+    snout --record [--seconds N] FILE.wav|FILE.mp3
     snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID
     snout --matrix-calls --file SYNC_FILE ROOM_ID
     snout --matrix-join|--matrix-start|--matrix-wait HOST --token FILE ROOM_ID
@@ -12,6 +13,8 @@ SYNOPSIS
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
     snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
     snout --identity KEYFILE
+    snout --voice-answer PORT KEYFILE PEER_PIN
+    snout --voice-call IPv4:PORT KEYFILE PEER_PIN
     snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN
     snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN
     snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT
@@ -38,8 +41,10 @@ OPTIONS
         Calls support VP8 video and Opus voice, including audio-only calls. The camera and microphone start off. T toggles a generated chart in either mode when publishing is available. Q hangs up.
     Camera
         Only in a verified protected call, press C then Y to share MJPEG camera video for up to 60 seconds. C stops the camera.
-    Microphone
-        Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. The prompt stops an active camera. Use C then Y to share again. Half-duplex audio pauses playback while sending for up to 60 seconds. M mutes and releases the microphone.
+    --record
+        Save a local voice note with record(1). This requires separate local consent and does not join a call.
+    Matrix microphone
+        Only in a verified protected call, press M and type the fresh four-digit code shown by seriald, then Enter. The prompt stops an active camera. Use C then Y to share again. Full-duplex voice keeps playback active while sending for up to 60 seconds. Use headphones to prevent echo. M mutes and releases the microphone.
     --camera BUS:SLOT
         Select a camera from the listing when several are attached
     --capture FILE
@@ -48,6 +53,10 @@ OPTIONS
         Press S to save the displayed photo and exit or Q to quit without saving. Without FILE, try MJPEG then YUY2 and use a new snout-<milliseconds>.jpg or .png. Requests stop after 60 seconds, with at least 500 ms between frames. The camera light can blink.
     --identity KEYFILE
         On each local console, create a private key with mode 0600 if absent and print its public SHA-256 fingerprint. Verify the other device's 64 hex digits over a trusted channel and use them as PEER_PIN. Keep KEYFILE private.
+    --voice-answer PORT KEYFILE PEER_PIN
+        Listen for a pinned TLS voice call on all interfaces for 30 seconds. Both people must confirm the fingerprint. Neither camera starts.
+    --voice-call IPv4:PORT KEYFILE PEER_PIN
+        Start a direct full-duplex Opus call for up to 60 seconds. Press M and enter the console challenge to speak. M mutes. Q hangs up. Both microphones start muted. Use headphones.
     --answer PORT KEYFILE PEER_PIN
         Listen for one two-way video call on all interfaces for 30 seconds. Use TCP port 1024 to 65535. Both people must verify the peer fingerprint and confirm locally with Y. TLS 1.3 authenticates both keys before camera use.
     --call IPv4:PORT KEYFILE PEER_PIN

@@ -597,6 +597,9 @@ pub enum PosixOp {
     ConsumeRootCrash = 87,
     /// Exchange a fixed-size previous-boot record on the mounted CorgOS root.
     BootSnapshot = 88,
+    /// Internal posixd to vfsd lookup before removing an open hard link.
+    /// Return another visible name on the same mount in the data frame.
+    FindHardLink = 89,
     NetInfo = 90,
     NetPing = 91,
     /// Optional absolute monotonic deadline in ns in words[5].

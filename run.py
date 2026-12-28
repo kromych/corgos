@@ -94,6 +94,8 @@ APPS = [
     "jail",
     "ip",
     "ping",
+    "nslookup",
+    "iperf",
     "ps",
     "kill",
     "free",
@@ -127,6 +129,7 @@ APPS = [
     "volume",
     "aynid",
     "bark",
+    "record",
     "hostname",
     "ddns",
     "tcpdump",
@@ -207,16 +210,8 @@ ARCH_CONFIG = {
 
 
 def ensure_sysroot() -> None:
-    if (
-        not (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
-        or not (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        or not (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
-        or not (KERNEL_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        or not (KERNEL_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none-softfloat" / "lib" / "liballoc.rlib").exists()
-        or not (KERNEL_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        or not (USER_X64_V2_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
-    ):
-        subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], check=True)
+    # The builder checks all three libraries for every target under its lock.
+    subprocess.run([sys.executable, str(ROOT / "tools" / "build_sysroot.py")], cwd=ROOT, check=True)
 
 
 def run_cargo(args: list[str], rustflags: str, extra_env: dict[str, str] | None = None) -> None:
@@ -787,6 +782,75 @@ def assemble_images(
     return esp, ovmf, disk_img
 
 
+def drive_console(cmd: list[str], commands: str, timeout_s: int | None, use_vcon: bool, reuse_disk: bool) -> int:
+    """Drive prompts while enforcing one deadline across reads, writes and exit."""
+    import select
+    import time
+
+    lines = iter(ln for ln in commands.splitlines() if ln.strip())
+    line = next(lines, None)
+    # Only answer login prompts on newly provisioned test images.
+    login_stage = 2 if reuse_disk else 0
+    deadline = time.monotonic() + (120 if timeout_s is None else timeout_s)
+    with subprocess.Popen(
+        cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
+    ) as proc:
+        assert proc.stdout is not None and proc.stdin is not None
+        rx, tx = proc.stdout.fileno(), proc.stdin.fileno()
+        os.set_blocking(tx, False)
+        buf = b""
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return 124
+                if not select.select([rx], [], [], rem)[0]:
+                    return 124
+                chunk = os.read(rx, 4096)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                buf = (buf + chunk)[-256:]
+                stripped = buf.rstrip()
+                if login_stage == 0 and stripped.endswith(b"login:"):
+                    payload = b"root\n"
+                    login_stage = 1
+                elif login_stage == 1 and stripped.endswith(b"Password:"):
+                    payload = b"corgos\n"
+                    login_stage = 2
+                elif line is not None and b"corgos:" in buf and stripped.endswith((b"$", b"#")):
+                    payload = (line + "\n").encode("utf-8")
+                    line = next(lines, None)
+                else:
+                    continue
+                buf = b""
+                pending = memoryview(payload)
+                while pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or not select.select([], [tx], [], rem)[1]:
+                        return 124
+                    # Pace the 16-byte PL011/16550A FIFO. VirtIO handles full buffers.
+                    n = os.write(tx, pending if use_vcon else pending[:8])
+                    if not n:
+                        return 1
+                    pending = pending[n:]
+                    if not use_vcon and pending:
+                        time.sleep(0.005)
+            rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            if line is not None:
+                logger.error("Guest exited before accepting all --stdin-cmd lines")
+                return 1
+            return rc
+        except subprocess.TimeoutExpired:
+            return 124
+        except BrokenPipeError:
+            return 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def run_qemu(
     arch: str,
     accel: bool,
@@ -1026,67 +1090,7 @@ def run_qemu(
         return subprocess.run(cmd, cwd=ROOT).returncode
 
     if stdin_cmd is not None:
-        import select
-        import time
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=ROOT,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-        )
-        assert proc.stdout is not None and proc.stdin is not None
-        fd = proc.stdout.fileno()
-        deadline = time.monotonic() + (timeout_s or 120)
-        buf = b""
-        sent_idx = 0
-        # Only answer login prompts on newly provisioned test images.
-        login_stage = 2 if reuse_disk else 0
-        lines = [ln for ln in stdin_cmd.splitlines() if ln.strip()]
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                proc.kill()
-                proc.wait()
-                return 124
-            rlist, _, _ = select.select([fd], [], [], min(rem, 0.25))
-            if rlist:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                sys.stdout.buffer.write(chunk)
-                sys.stdout.buffer.flush()
-                buf = (buf + chunk)[-256:]
-                stripped = buf.rstrip()
-                if login_stage == 0 and stripped.endswith(b"login:"):
-                    line_bytes = b"root\n"
-                    login_stage = 1
-                elif login_stage == 1 and stripped.endswith(b"Password:"):
-                    line_bytes = b"corgos\n"
-                    login_stage = 2
-                elif sent_idx < len(lines) and b"corgos:" in buf and (
-                    stripped.endswith(b"$") or stripped.endswith(b"#")
-                ):
-                    line_bytes = (lines[sent_idx] + "\n").encode("utf-8")
-                    sent_idx += 1
-                else:
-                    continue
-                if use_vcon:
-                    # VirtIO-Console transfers full DMA buffers, so no 16-byte UART FIFO pacing is needed.
-                    proc.stdin.write(line_bytes)
-                    proc.stdin.flush()
-                else:
-                    # Pace writes to respect the 16-byte PL011/16550A UART RX FIFO depth.
-                    for pos in range(0, len(line_bytes), 8):
-                        proc.stdin.write(line_bytes[pos : pos + 8])
-                        proc.stdin.flush()
-                        time.sleep(0.005)
-                buf = b""
-            elif proc.poll() is not None:
-                break
-        return proc.wait()
+        return drive_console(cmd, stdin_cmd, timeout_s, use_vcon, reuse_disk)
 
     proc = subprocess.Popen(
         cmd,

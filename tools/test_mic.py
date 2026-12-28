@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import socket
 import tempfile
+import time
 
 from test_snout import Guest, ROOT, build, run
 
@@ -23,6 +24,56 @@ def exercise(arch: str, program: Path):
 
         try:
             guest.login()
+            closed()
+            for args, expected in [
+                ("--seconds 0 note.wav", b"Usage: record"),
+                ("--seconds 60 note.mp3", b"Usage: record"),
+                ("note.txt", b"use .wav or .mp3"),
+            ]:
+                guest.send(f"record {args}")
+                output = guest.expect(guest.prompt)
+                if expected not in output or b"requesting" in output or b"[MIC ON]" in output:
+                    raise RuntimeError(f"record {args}: {output[-500:]!r}")
+            closed()
+            for command, filename, seconds, size in [
+                ("record", "denied.wav", 1, None),
+                ("record", "note.wav", 1, 96044),
+                ("snout --record", "note.mp3", 4, 168 * 576),
+            ]:
+                guest.send(f"{command} --seconds {seconds} {filename}")
+                challenge = guest.expect(b"any other key to deny: ", 8)
+                digits = re.search(rb"Type ([0-9]{4}) then Enter", challenge)
+                if not digits or b"[MIC ON]" in challenge:
+                    raise RuntimeError(f"bad recorder challenge: {challenge[-450:]!r}")
+                guest.send(digits[1].decode() if size else "N")
+                output = guest.expect(guest.prompt, 15)
+                if (b"[MIC ON]" in output) != bool(size) or (b"record: saved" in output) != bool(size):
+                    raise RuntimeError(f"recording {filename}: {output[-500:]!r}")
+                closed()
+                guest.send(f"stat {filename}")
+                info = guest.expect(guest.prompt)
+                if size is None:
+                    if b"err=-2" not in info:
+                        raise RuntimeError("denied recording left a file")
+                elif b"mode=0o100600" not in info or f"size={size} ".encode() not in info:
+                    raise RuntimeError(f"bad recording: {info[-500:]!r}")
+                else:
+                    guest.send(f"record {filename}")
+                    if b"already exists" not in guest.expect(guest.prompt):
+                        raise RuntimeError("did not reject existing file before prompt")
+                print(f"record {filename} passed", flush=True)
+            # Two actual Bark processes decode the synthetic recording into
+            # separate queues. The host mixer tests also check non-zero sums.
+            for _ in range(2):
+                guest.send("sudo bark --play-sec 3 note.mp3 &")
+                guest.expect(guest.prompt)
+            time.sleep(0.15)
+            guest.send("sudo cat /proc/audio")
+            queues = guest.expect(guest.prompt)
+            if b"active_inputs: 2" not in queues:
+                raise RuntimeError(f"Bark inputs did not overlap: {queues[-750:]!r}")
+            print("two concurrent Bark inputs passed", flush=True)
+            time.sleep(3.3)
             closed()
             for mode in ["deny", "cancel", "idle", "exit", "switch"]:
                 guest.send(f"miccheck {mode}")
@@ -43,7 +94,7 @@ def exercise(arch: str, program: Path):
                     # VirtIO consoles replay the previous VT history,
                     # including several old shell prompts, on return.
                     guest.expect(b"miccheck five synthetic blocks", 5)
-                output = guest.expect(guest.prompt, 8)
+                output = guest.expect(guest.prompt, 15)
                 if b"miccheck passed" not in output or (mode != "switch" and
                         (b"[MIC ON]" in output) != (mode not in ("deny", "cancel"))):
                     raise RuntimeError(f"miccheck {mode}: {output[-650:]!r}")

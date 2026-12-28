@@ -1,5 +1,5 @@
 //! A single leased stream may use the existing output while the raw mixer
-//! is idle. A privileged mixer write or flush always revokes that stream.
+//! is idle. A privileged mixer write or a flush of input zero revokes that stream.
 use super::*;
 use corgos_abi::posix::{
     playback_request, EAGAIN, EBUSY, EFAULT, EIO, EPERM, ETIMEDOUT, PLAYBACK_CLOSE,

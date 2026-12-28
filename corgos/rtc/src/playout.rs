@@ -61,8 +61,8 @@ pub struct Buffer {
 /// A speaker may drain authenticated packets during this poll, never
 /// enqueue payloads or alter the receiver's media freshness timestamps.
 pub struct Reader<'a> {
-    pub(crate) source: &'a mut Buffer,
-    pub(crate) ms: u64,
+    source: &'a mut Buffer,
+    ms: u64,
 }
 
 impl Reader<'_> {
@@ -81,6 +81,10 @@ impl Reader<'_> {
 }
 
 impl Buffer {
+    pub fn reader(&mut self, ms: u64) -> Reader<'_> {
+        Reader { source: self, ms }
+    }
+
     pub fn new() -> Result<Self> {
         Self::with_delay(START_MS)
     }

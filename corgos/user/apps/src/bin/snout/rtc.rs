@@ -108,6 +108,7 @@ pub(super) struct Summary {
     loss: u32,
     duplicates: u32,
     audio_frames: u64,
+    duplex_frames: u64,
     underruns: u64,
     dtx: u64,
     drains: u64,
@@ -117,14 +118,15 @@ pub(super) struct Summary {
 }
 impl Summary {
     pub(super) fn report(self) {
-        posix::pprintln!("snout: Matrix call ended  decoded={} displayed={} dropped={} duplicates={} audio_frames={} underruns={} dtx={} drains={} video_sent={} voice_blocks={} rejected={}",
-            self.decoded,self.shown,self.loss,self.duplicates,self.audio_frames,self.underruns,self.dtx,self.drains,self.sent,self.blocks,self.rejected);
+        posix::pprintln!("snout: Matrix call ended  decoded={} displayed={} dropped={} duplicates={} audio_frames={} underruns={} dtx={} drains={} video_sent={} voice_blocks={} rejected={} duplex_frames={}",
+            self.decoded,self.shown,self.loss,self.duplicates,self.audio_frames,self.underruns,self.dtx,self.drains,self.sent,self.blocks,self.rejected,self.duplex_frames);
     }
 }
 
 fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<Summary> {
     let mut outgoing = outgoing::Outgoing::default();
     let mut speaker = super::speaker::Speaker::default();
+    let mut duplex_frames = 0;
     let mut due: Option<u64> = None;
     let mut screen = Screen::default();
     let mut bytes = PrivateBytes(vec![0; 16384]);
@@ -160,10 +162,13 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
         }
         outgoing.input(session.command(), rx, pipes)?;
         rx.tick(now(), pipes)?;
-        if outgoing.silence() {
-            speaker.suspend(rx, now());
-        } else {
-            speaker.update(rx, now());
+        // Keep the receive clock advancing during the local consent prompt
+        // and capture. The HDA capture and output streams use separate DMA.
+        let before = speaker.frames;
+        let poll_ms = now();
+        speaker.update(rx.playout(poll_ms), poll_ms);
+        if outgoing.mic_active() {
+            duplex_frames += speaker.frames - before;
         }
         let video = rx.last_size.is_some();
         if !video {
@@ -274,6 +279,7 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
         loss,
         duplicates,
         audio_frames: speaker.frames,
+        duplex_frames,
         underruns: speaker.underruns,
         dtx: speaker.dtx,
         drains: speaker.drains,

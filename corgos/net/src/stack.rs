@@ -44,6 +44,8 @@ pub const TCP_CLOSE_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
 /// bursts of concurrent inbound connections never hit RST while keeping `Interface::poll` fast.
 pub const TCP_LISTEN_BACKLOG: usize = 24;
+/// Upper bound on a blocking name lookup, including retransmissions.
+pub const DNS_TIMEOUT_NS: u64 = 30_000_000_000;
 const DNS_CACHE_TTL_NS: u64 = 300_000_000_000; // 5-minute RFC 1035 resolver cache
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -274,6 +276,22 @@ struct ManagedSocket {
     backend: SockBackend,
 }
 
+struct Lookup {
+    handle: dns::QueryHandle,
+    // A single wire query can serve multiple independent blocking calls.
+    deadlines: BTreeMap<u64, u64>,
+}
+
+struct Ping {
+    owner: u64,
+    dst: [u8; 4],
+    seq: u16,
+    deadline: u64,
+    socket: Option<SocketHandle>, // released as soon as the echo arrives
+}
+
+pub const PING_TIMEOUT_NS: u64 = 2_000_000_000;
+
 /// `smoltcp 0.14`-backed IPv4 network stack with DHCPv4, DNS cache, and BSD-style socket table.
 pub struct CorgosNetStack {
     pub dev: VirtEthDevice,
@@ -281,7 +299,6 @@ pub struct CorgosNetStack {
     pub sockets: SocketSet<'static>,
     tx_watermark: usize,
     tx_deferred: bool,
-    icmp_handle: SocketHandle,
     dns_handle: SocketHandle,
     mdns_handle: SocketHandle,
     dhcp_handle: Option<SocketHandle>,
@@ -295,9 +312,10 @@ pub struct CorgosNetStack {
     dns_servers: Vec<[u8; 4]>,
     dhcp_configured: bool,
     dns_cache: BTreeMap<String, (u32, u64)>,
+    lookups: BTreeMap<String, Lookup>,
     pub icmp_replies: u64,
-    pub completed_pings: VecDeque<u16>,
-    pending_pings: VecDeque<([u8; 4], u16)>,
+    pings: Vec<Ping>,
+    next_ping: u16,
     managed: Vec<Option<ManagedSocket>>,
     connecting: Vec<(u32, u64)>, // outbound socket ID and monotonic deadline
     closing_tcp: Vec<(SocketHandle, u64)>, // descriptor gone, bounded FIN drain
@@ -357,14 +375,8 @@ impl CorgosNetStack {
         }
 
         let mut sockets = SocketSet::new(vec![]);
-        let icmp_rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 1024]);
-        let icmp_tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 1024]);
-        let mut icmp_sock = icmp::Socket::new(icmp_rx, icmp_tx);
-        let _ = icmp_sock.bind(icmp::Endpoint::Ident(0xC060));
-        let icmp_handle = sockets.add(icmp_sock);
-
         let dns_servers = [IpAddress::Ipv4(Ipv4Address::from_octets(DEFAULT_DNS_IP))];
-        let dns_sock = dns::Socket::new(&dns_servers, vec![]);
+        let dns_sock = dns::Socket::new(if enable_dhcp { &[] } else { &dns_servers }, vec![]);
         let dns_handle = sockets.add(dns_sock);
 
         let mdns_rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
@@ -397,7 +409,6 @@ impl CorgosNetStack {
             sockets,
             tx_watermark: 0,
             tx_deferred: false,
-            icmp_handle,
             dns_handle,
             mdns_handle,
             dhcp_handle,
@@ -415,9 +426,10 @@ impl CorgosNetStack {
             },
             dhcp_configured: false,
             dns_cache: BTreeMap::new(),
+            lookups: BTreeMap::new(),
             icmp_replies: 0,
-            completed_pings: VecDeque::new(),
-            pending_pings: VecDeque::new(),
+            pings: Vec::new(),
+            next_ping: 0,
             managed: Vec::new(),
             connecting: Vec::new(),
             closing_tcp: Vec::new(),
@@ -594,20 +606,28 @@ impl CorgosNetStack {
         Ok(())
     }
 
+    fn clear_lease(&mut self) {
+        self.iface.update_ip_addrs(|addrs| addrs.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.local_ip = [0; 4];
+        self.gateway_ip = [0; 4];
+        self.set_dns_servers(&[]);
+        self.dhcp_configured = false;
+        self.retain_pings(|_| false);
+        // A disconnected NIC stops receiving timer polls. A pending open
+        // cannot finish on this address, but established sockets stay live.
+        self.expire_connects(u64::MAX);
+    }
+
     /// Bring up an external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
     /// MAC address and start RFC 2131 DHCPv4 without discarding existing listening sockets
     /// (such as `sshd` bound to `0.0.0.0:22` before Wi-Fi association completes).
     pub fn activate_external_link(&mut self, mac: [u8; 6]) {
         self.iface.set_hardware_addr(EthernetAddress(mac).into());
-        self.iface.update_ip_addrs(|addrs| addrs.clear());
-        self.iface.routes_mut().remove_default_ipv4_route();
+        self.clear_lease();
         let _ = self.iface.join_multicast_group(IpAddress::Ipv4(
             Ipv4Address::from_octets(MDNS_MULTICAST_IPV4),
         ));
-        self.local_ip = [0, 0, 0, 0];
-        self.gateway_ip = [0, 0, 0, 0];
-        self.dns_servers.clear();
-        self.dhcp_configured = false;
         self.dev.rx_queue.clear();
         self.dev.tx_queue.clear();
         self.tx_deferred = false;
@@ -627,12 +647,7 @@ impl CorgosNetStack {
         for (handle, _) in self.closing_tcp.drain(..) {
             self.sockets.remove(handle);
         }
-        self.iface.update_ip_addrs(|addrs| addrs.clear());
-        self.iface.routes_mut().remove_default_ipv4_route();
-        self.local_ip = [0, 0, 0, 0];
-        self.gateway_ip = [0, 0, 0, 0];
-        self.dns_servers.clear();
-        self.dhcp_configured = false;
+        self.clear_lease();
         self.dev.rx_queue.clear();
         self.dev.tx_queue.clear();
         self.tx_deferred = false;
@@ -643,8 +658,8 @@ impl CorgosNetStack {
 
     /// Configure upstream DNS servers explicitly (also called automatically upon DHCPv4 lease).
     pub fn set_dns_servers(&mut self, servers: &[[u8; 4]]) {
-        if servers.is_empty() {
-            return;
+        if servers.is_empty() || self.dns_servers != servers {
+            self.retain_lookups(|_, _| false);
         }
         self.dns_servers = servers.to_vec();
         let addrs: Vec<IpAddress> = servers
@@ -705,13 +720,18 @@ impl CorgosNetStack {
 
     /// Start an asynchronous RFC 1035 IPv4 A-record DNS query via `smoltcp::socket::dns`.
     pub fn dns_start(&mut self, hostname: &str, now_ns: u64) -> Result<dns::QueryHandle, i32> {
-        let cx = self.iface.context();
-        let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
-        let qh = sock
-            .start_query(cx, hostname, DnsQueryType::A)
-            .map_err(|_| -EAGAIN)?;
+        let qh = self.start_query(hostname)?;
         self.poll(now_ns);
         Ok(qh)
+    }
+
+    fn start_query(&mut self, hostname: &str) -> Result<dns::QueryHandle, i32> {
+        let cx = self.iface.context();
+        let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
+        sock.start_query(cx, hostname, DnsQueryType::A).map_err(|err| match err {
+            dns::StartQueryError::NoFreeSlot => -corgos_abi::posix::ENOSPC,
+            dns::StartQueryError::InvalidName | dns::StartQueryError::NameTooLong => -EINVAL,
+        })
     }
 
     /// Release an outstanding query on timeout or cancellation. A completed
@@ -724,6 +744,10 @@ impl CorgosNetStack {
     /// still waiting for UDP reply, or `Err(-ENOENT)` on `NXDOMAIN` or failure.
     pub fn dns_poll(&mut self, qh: dns::QueryHandle, now_ns: u64) -> Result<Option<u32>, i32> {
         self.poll(now_ns);
+        self.query_result(qh)
+    }
+
+    fn query_result(&mut self, qh: dns::QueryHandle) -> Result<Option<u32>, i32> {
         let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
         match sock.get_query_result(qh) {
             Ok(addrs) => {
@@ -736,6 +760,69 @@ impl CorgosNetStack {
             Err(dns::GetQueryResultError::Pending) => Ok(None),
             Err(dns::GetQueryResultError::Failed) => Err(-ENOENT),
         }
+    }
+
+    pub fn has_lookups(&self) -> bool {
+        !self.lookups.is_empty()
+    }
+
+    pub fn resolving(&self, host: &str) -> bool {
+        self.lookups.contains_key(host)
+    }
+
+    fn retain_lookups(&mut self, keep: impl Fn(u64, u64) -> bool) -> bool {
+        let mut changed = false;
+        self.lookups.retain(|_, lookup| {
+            let before = lookup.deadlines.len();
+            lookup.deadlines.retain(|&owner, end| keep(owner, *end));
+            changed |= before != lookup.deadlines.len();
+            if lookup.deadlines.is_empty() {
+                self.sockets.get_mut::<dns::Socket>(self.dns_handle).cancel_query(lookup.handle);
+                return false;
+            }
+            true
+        });
+        changed
+    }
+
+    /// Cancellation is idempotent. A stale caller cannot cancel a newer
+    /// query reusing the same smoltcp slot.
+    pub fn cancel_lookup(&mut self, owner: u64) {
+        self.retain_lookups(|id, _| id != owner);
+    }
+
+    /// A nonzero deadline starts or joins a lookup. A poll (zero deadline)
+    /// never starts fresh work, even after failure, link loss or cancellation.
+    pub fn resolve_dns(
+        &mut self, host: &str, owner: u64, deadline: u64, now: u64,
+    ) -> Result<Option<u32>, i32> {
+        if deadline != 0 {
+            if deadline <= now {
+                return Err(-ETIMEDOUT);
+            }
+            if let Some(lookup) = self.lookups.get_mut(host) {
+                lookup.deadlines.entry(owner).or_insert(deadline);
+            } else {
+                let handle = self.start_query(host)?;
+                let deadlines = BTreeMap::from([(owner, deadline)]);
+                self.lookups.insert(String::from(host), Lookup { handle, deadlines });
+            }
+        }
+        // Poll can invalidate the lease or expire the last waiter. Fetch
+        // the wire handle only after that, and never use it after completion.
+        self.poll(now);
+        let lookup = self.lookups.get(host).ok_or(-ENOENT)?;
+        if !lookup.deadlines.contains_key(&owner) {
+            return Err(-ENOENT);
+        }
+        let result = self.query_result(lookup.handle);
+        if result != Ok(None) {
+            self.lookups.remove(host);
+            if let Ok(Some(ip)) = result {
+                self.dns_cache_insert(host, ip, now);
+            }
+        }
+        result
     }
 
     fn now_instant(now_ns: u64) -> Instant {
@@ -823,37 +910,43 @@ impl CorgosNetStack {
         changed
     }
 
+    fn expire_connects(&mut self, now_ns: u64) -> bool {
+        let before = self.connecting.len();
+        self.connecting.retain(|&(sid, deadline)| {
+            let Some(Some(entry)) = self.managed.get_mut((sid - 1) as usize) else {
+                return false;
+            };
+            let SockBackend::SmolTcp(handle) = entry.backend else { return false };
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            if !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                return false;
+            }
+            if now_ns < deadline {
+                return true;
+            }
+            sock.abort();
+            self.sockets.remove(handle);
+            entry.backend = SockBackend::ConnectTimedOut;
+            false
+        });
+        before != self.connecting.len()
+    }
+
     /// Drive `smoltcp` state machines (ARP, IPv4, ICMP, UDP, RFC 793 TCP timers & retransmits).
     /// Returns `true` if any socket or ping state changed so callers can wake waiters.
     pub fn poll(&mut self, now_ns: u64) -> bool {
         let ts = Self::now_instant(now_ns);
         let mut activity = false;
 
-        // Flush any queued ICMP Echo Requests into the smoltcp ICMP socket.
-        {
-            let icmp_s = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
-            while let Some((dst, seq)) = self.pending_pings.front().copied() {
-                if !icmp_s.can_send() {
-                    break;
-                }
-                let payload = b"CorgOS-smoltcp-Ping!";
-                let repr = Icmpv4Repr::EchoRequest {
-                    ident: 0xC060,
-                    seq_no: seq,
-                    data: payload,
-                };
-                let dst_ip = IpAddress::Ipv4(Ipv4Address::from_octets(dst));
-                if let Ok(buf) = icmp_s.send(repr.buffer_len(), dst_ip) {
-                    let mut pkt = Icmpv4Packet::new_unchecked(buf);
-                    repr.emit(&mut pkt, &self.dev.capabilities().checksum);
-                    self.pending_pings.pop_front();
-                    activity = true;
-                } else {
-                    break;
-                }
-            }
+        // Service the exact boundary after ingress. A delayed timer must
+        // not permit a SYN-ACK first observed strictly beyond the deadline.
+        if self.connecting.iter().any(|&(_, end)| end < now_ns) {
+            activity |= self.expire_connects(now_ns - 1);
         }
-
+        // A waiter can exit without collecting its result. Expire both lost
+        // requests and uncollected replies even when no new packets arrive.
+        activity |= self.retain_pings(|p| p.deadline > now_ns);
+        activity |= self.retain_lookups(|_, end| end > now_ns);
         if self.poll_wire(ts) {
             activity = true;
         }
@@ -873,12 +966,13 @@ impl CorgosNetStack {
                         if let Some(router) = cfg.router {
                             self.gateway_ip = router.octets();
                             let _ = self.iface.routes_mut().add_default_ipv4_route(router);
+                        } else {
+                            self.gateway_ip = [0; 4];
+                            self.iface.routes_mut().remove_default_ipv4_route();
                         }
-                        if !cfg.dns_servers.is_empty() {
-                            let dns_octets: Vec<[u8; 4]> =
-                                cfg.dns_servers.iter().map(|ip| ip.octets()).collect();
-                            self.set_dns_servers(&dns_octets);
-                        }
+                        let dns_octets: Vec<[u8; 4]> =
+                            cfg.dns_servers.iter().map(|ip| ip.octets()).collect();
+                        self.set_dns_servers(&dns_octets);
                         let _ = self.iface.join_multicast_group(IpAddress::Ipv4(
                             Ipv4Address::from_octets(MDNS_MULTICAST_IPV4),
                         ));
@@ -886,12 +980,7 @@ impl CorgosNetStack {
                         activity = true;
                     }
                     dhcpv4::Event::Deconfigured => {
-                        self.dhcp_configured = false;
-                        self.local_ip = [0, 0, 0, 0];
-                        self.gateway_ip = [0, 0, 0, 0];
-                        self.dns_servers.clear();
-                        self.iface.update_ip_addrs(|addrs| addrs.clear());
-                        self.iface.routes_mut().remove_default_ipv4_route();
+                        self.clear_lease();
                         activity = true;
                     }
                 }
@@ -920,26 +1009,9 @@ impl CorgosNetStack {
             self.poll_wire(ts);
             activity = true;
         }
-        // Process inbound frames first: a handshake that completed on this
-        // poll wins over its deadline. Never arm smoltcp's idle timeout.
-        self.connecting.retain(|&(sid, deadline)| {
-            let Some(Some(entry)) = self.managed.get_mut((sid - 1) as usize) else {
-                return false;
-            };
-            let SockBackend::SmolTcp(handle) = entry.backend else { return false };
-            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-            if !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
-                return false;
-            }
-            if now_ns < deadline {
-                return true;
-            }
-            sock.abort();
-            self.sockets.remove(handle);
-            entry.backend = SockBackend::ConnectTimedOut;
-            activity = true;
-            false
-        });
+        // A handshake completed exactly at the deadline wins over expiry.
+        // Established streams have no idle deadline.
+        activity |= self.expire_connects(now_ns);
 
         // A missing ACK or peer FIN must not keep orphaned buffers forever.
         self.closing_tcp.retain(|&(h, deadline)| {
@@ -951,20 +1023,20 @@ impl CorgosNetStack {
             true
         });
 
-        // Drain any received ICMPv4 Echo Replies.
-        {
-            let icmp_s = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
-            while icmp_s.can_recv() {
-                if let Ok((data, _peer)) = icmp_s.recv() {
-                    if let Ok(pkt) = Icmpv4Packet::new_checked(data) {
-                        if let Ok(Icmpv4Repr::EchoReply { seq_no, .. }) =
-                            Icmpv4Repr::parse(&pkt, &self.dev.capabilities().checksum)
-                        {
-                            self.icmp_replies += 1;
-                            self.completed_pings.push_back(seq_no);
-                            activity = true;
-                        }
-                    }
+        for p in &mut self.pings {
+            let Some(handle) = p.socket else { continue };
+            let sock = self.sockets.get_mut::<icmp::Socket>(handle);
+            while let Ok((data, IpAddress::Ipv4(peer))) = sock.recv() {
+                let Ok(pkt) = Icmpv4Packet::new_checked(data) else { continue };
+                let Ok(Icmpv4Repr::EchoReply { seq_no, .. }) =
+                    Icmpv4Repr::parse(&pkt, &self.dev.capabilities().checksum)
+                else { continue };
+                if p.seq == seq_no && p.dst == peer.octets() {
+                    self.icmp_replies += 1;
+                    self.sockets.remove(handle);
+                    p.socket = None;
+                    activity = true;
+                    break;
                 }
             }
         }
@@ -1061,21 +1133,66 @@ impl CorgosNetStack {
             .into_iter()
             .chain(self.connecting.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
             .chain(self.closing_tcp.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
+            .chain(self.pings.iter().map(|p| p.deadline.saturating_sub(now_ns)))
+            .chain(self.lookups.values().flat_map(|q| q.deadlines.values()).map(|end| end.saturating_sub(now_ns)))
             .min()
     }
 
     pub fn send_icmp_ping(&mut self, dst_ip: [u8; 4], seq: u16, now_ns: u64) {
-        self.pending_pings.push_back((dst_ip, seq));
-        self.poll(now_ns);
+        self.begin_ping(0, dst_ip, seq, now_ns);
     }
 
     pub fn take_ping_reply(&mut self, seq: u16) -> bool {
-        if let Some(pos) = self.completed_pings.iter().position(|&s| s == seq) {
-            self.completed_pings.remove(pos);
-            true
-        } else {
+        self.ping_result(0, seq) == Some(true)
+    }
+
+    fn retain_pings(&mut self, keep: impl Fn(&Ping) -> bool) -> bool {
+        let before = self.pings.len();
+        self.pings.retain(|p| {
+            if keep(p) {
+                return true;
+            }
+            if let Some(h) = p.socket {
+                self.sockets.remove(h);
+            }
             false
+        });
+        before != self.pings.len()
+    }
+
+    pub fn begin_ping(&mut self, owner: u64, dst: [u8; 4], seq: u16, now_ns: u64) {
+        // smoltcp retains a datagram while waiting for ARP. Give each probe
+        // its own queue so a lost echo cannot block a later destination.
+        self.retain_pings(|p| (p.owner, p.seq) != (owner, seq));
+        self.next_ping = self.next_ping.wrapping_add(1);
+        let ident = self.next_ping;
+        let buffer = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 1], vec![0; 128]);
+        let mut socket = icmp::Socket::new(buffer(), buffer());
+        if socket.bind(icmp::Endpoint::Ident(ident)).is_err() {
+            return;
         }
+        let repr = Icmpv4Repr::EchoRequest { ident, seq_no: seq, data: &[0; 56] };
+        let addr = IpAddress::Ipv4(Ipv4Address::from_octets(dst));
+        let Ok(buf) = socket.send(repr.buffer_len(), addr) else { return };
+        repr.emit(&mut Icmpv4Packet::new_unchecked(buf), &self.dev.capabilities().checksum);
+        self.pings.push(Ping {
+            owner, dst, seq,
+            deadline: now_ns.saturating_add(PING_TIMEOUT_NS),
+            socket: Some(self.sockets.add(socket)),
+        });
+        self.poll(now_ns);
+    }
+
+    /// None while waiting, false on timeout or link loss, true once per reply.
+    pub fn ping_result(&mut self, owner: u64, seq: u16) -> Option<bool> {
+        let Some(i) = self.pings.iter().position(|p| (p.owner, p.seq) == (owner, seq)) else {
+            return Some(false);
+        };
+        if self.pings[i].socket.is_some() {
+            return None;
+        }
+        self.pings.swap_remove(i);
+        Some(true)
     }
 
     pub fn create_socket(&mut self, sock_type: i32) -> Result<u32, i32> {
@@ -1228,6 +1345,19 @@ impl CorgosNetStack {
     }
 
     pub fn connect(&mut self, sid: u32, dst_ip: u32, dst_port: u16, now_ns: u64) -> Result<(), i32> {
+        self.connect_until(sid, dst_ip, dst_port, now_ns, 0)
+    }
+
+    /// Limit an active open by both the protocol and caller's deadline.
+    /// Zero means no additional caller limit.
+    pub fn connect_until(&mut self, sid: u32, dst_ip: u32, dst_port: u16, now_ns: u64, until_ns: u64) -> Result<(), i32> {
+        let mut deadline = now_ns.saturating_add(TCP_CONNECT_TIMEOUT_NS);
+        if until_ns != 0 {
+            if until_ns <= now_ns {
+                return Err(-ETIMEDOUT);
+            }
+            deadline = deadline.min(until_ns);
+        }
         let lp = {
             let s = self.sock_ref(sid)?;
             if s.sock_type != SOCK_STREAM || matches!(s.backend,
@@ -1328,7 +1458,7 @@ impl CorgosNetStack {
             s.peer_ip = dst_ip;
             s.peer_port = dst_port;
         }
-        self.connecting.push((sid, now_ns.saturating_add(TCP_CONNECT_TIMEOUT_NS)));
+        self.connecting.push((sid, deadline));
         self.poll(now_ns);
         Ok(())
     }
@@ -1681,7 +1811,7 @@ impl CorgosNetStack {
                     }
                     return Ok(Some((n, peer_ip, peer_port)));
                 }
-            } else if !sock.may_recv() {
+            } else if !sock.may_recv() && !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
                 // Peer closed (FIN received or connection closed) and RX buffer drained: report 0-byte EOF.
                 return Ok(Some((0, peer_ip, peer_port)));
             }
@@ -1813,6 +1943,9 @@ impl CorgosNetStack {
             }
             SockBackend::SmolTcp(h) => {
                 let sock = self.sockets.get::<tcp::Socket>(h);
+                if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                    return 0;
+                }
                 if sock.can_recv() {
                     ev |= POLLIN;
                 } else if !sock.may_recv() {

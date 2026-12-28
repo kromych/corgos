@@ -26,22 +26,22 @@ macro_rules! check {
 // Exercise the real Snout pump with synthetic packets and no signaling,
 // camera, microphone or host audio device. Simulate three short talk spurts.
 fn pauses(packet: &[u8]) -> Result<(), i32> {
-    let mut rx = corgos_rtc::Receiver::new(Default::default(), (0, 0), 0, 0, sys::random_bytes)
+    let rx = corgos_rtc::Receiver::new(Default::default(), (0, 0), 0, 0, sys::random_bytes)
         .map_err(|_| -ENOMEM)?;
-    rx.sound = Some(corgos_rtc::playout::Buffer::with_delay(80).map_err(|_| -ENOMEM)?);
+    let mut sound = corgos_rtc::playout::Buffer::with_delay(80).map_err(|_| -ENOMEM)?;
     let mut sink = speaker::Speaker::default();
     let now = || sys::clock_ns() / 1_000_000;
     for (seq, timestamp) in [(0, 0), (6, 67_200), (13, 73_920)] {
         let time = now();
         for i in 0..6 {
-            check!(rx.sound.as_mut().unwrap().push(
+            check!(sound.push(
                 seq + i,
                 timestamp + u32::from(i) * 960,
                 packet,
                 time.saturating_sub(100),
             ));
         }
-        sink.update(&mut rx, time);
+        sink.update(Some(sound.reader(time)), time);
         if seq == 13 {
             // A missing sequence number indicates a real interruption.
             check!(sink.drains == 2 && sink.underruns == 1 && sink.dtx == 1);
@@ -52,7 +52,8 @@ fn pauses(packet: &[u8]) -> Result<(), i32> {
             check!(sink.drains == 1 && sink.underruns == 0 && sink.dtx == 1);
         }
         sys::thread_sleep_ns(200_000_000);
-        sink.update(&mut rx, now());
+        let time = now();
+        sink.update(Some(sound.reader(time)), time);
         check!(AudioStream::open().is_ok());
         if seq == 0 {
             sys::thread_sleep_ns(PLAYBACK_IDLE_NS);
@@ -61,7 +62,8 @@ fn pauses(packet: &[u8]) -> Result<(), i32> {
         }
     }
     check!(sink.frames == 18 * 960);
-    sink.suspend(&mut rx, now());
+    check!(!sink.failed());
+    sink.update(None, now());
     check!(sink.delay(&rx, now()) == 0 && AudioStream::open().is_ok());
     pprintln!("audiocheck idle resume, DTX and loss accounting passed");
     Ok(())

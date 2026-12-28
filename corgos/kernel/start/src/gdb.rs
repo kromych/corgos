@@ -42,6 +42,9 @@ impl KernelGdbTransport {
 
 impl DebugByteTransport for KernelGdbTransport {
     fn write_byte(&mut self, byte: u8) -> Result<(), TransportError> {
+        if self.tx_len == self.tx_buf.len() {
+            self.flush()?;
+        }
         self.tx_buf[self.tx_len] = byte;
         self.tx_len += 1;
         if self.tx_len >= self.tx_buf.len() {
@@ -52,8 +55,12 @@ impl DebugByteTransport for KernelGdbTransport {
 
     fn flush(&mut self) -> Result<(), TransportError> {
         if self.tx_len > 0 {
-            console::write_raw_bytes(&self.tx_buf[..self.tx_len]);
-            self.tx_len = 0;
+            let sent = console::write_raw_bytes(&self.tx_buf[..self.tx_len]);
+            self.tx_buf.copy_within(sent..self.tx_len, 0);
+            self.tx_len -= sent;
+            if self.tx_len != 0 {
+                return Err(TransportError);
+            }
         }
         Ok(())
     }

@@ -1,6 +1,8 @@
-//! Mutually authenticated MJPEG calls. The original snapshot protocol
-//! remains independent of two-way video. Never negotiate a fallback.
+//! Mutually authenticated MJPEG or Opus calls. The selected media protocol
+//! is pinned during negotiation. Never negotiate a fallback.
 mod auth;
+mod voice;
+pub use voice::VOICE_PACKET;
 use alloc::{vec, vec::Vec};
 pub use auth::Identity;
 use auth::Tls;
@@ -390,7 +392,7 @@ impl<W: Wire> Call<W> {
     /// Both cameras stay active. Write the caller's image first, so even
     /// two maximum-sized JPEGs over small TCP windows cannot deadlock.
     pub fn exchange(&mut self, frame: Frame, jpeg: &[u8], buf: &mut [u8]) -> Result<Frame> {
-        if self.protocol == auth::PROTOCOL || self.seq >= VIDEO_FRAMES {
+        if (self.protocol != auth::DUPLEX && self.protocol != auth::BENCHMARK) || self.seq >= VIDEO_FRAMES {
             return Err(INVALID);
         }
         let remote = match self.tls {

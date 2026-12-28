@@ -262,3 +262,47 @@ fn unprivileged_desktop_must_belong_to_the_console_login() {
     assert!(!allowed(ConsoleJob { session: 5, ..owner }));
     assert!(allowed(ConsoleJob { euid: 0, desktop: false, ..owner }));
 }
+
+#[test]
+fn successful_reads_account_for_every_accepted_pipe_byte() {
+    use corgos_abi::posix::{EAGAIN, EFAULT};
+    use corgos_elf_posix::pipe;
+    use std::collections::VecDeque;
+
+    // Every seven-operation interleaving of bounded writes, short and
+    // long reads, and failed copies. Distinct bytes expose reordering.
+    for mut schedule in 0..4usize.pow(7) {
+        let mut queue = VecDeque::with_capacity(4);
+        let mut sent = 0u8;
+        let mut received = 0u8;
+        for _ in 0..7 {
+            let op = schedule % 4;
+            schedule /= 4;
+            let pending = (sent - received) as usize;
+            match op {
+                0 => {
+                    let result = pipe::write(&mut queue, 4, &[sent, sent + 1, sent + 2], false);
+                    let n = (4 - pending).min(3);
+                    assert_eq!(result, if n == 0 { Err(-EAGAIN) } else { Ok((n, None)) });
+                    sent += n as u8;
+                }
+                1 => {
+                    let result = pipe::read(&mut queue, 3, |_, _| Err(-EFAULT));
+                    assert_eq!(result, if pending == 0 { Ok(0) } else { Err(-EFAULT) });
+                }
+                _ => {
+                    let limit = if op == 2 { 1 } else { 4 };
+                    let result = pipe::read(&mut queue, limit, |first, second| {
+                        for byte in first.iter().chain(second) {
+                            assert_eq!(*byte, received);
+                            received += 1;
+                        }
+                        Ok(())
+                    });
+                    assert_eq!(result, Ok(limit.min(pending)));
+                }
+            }
+            assert!(queue.iter().copied().eq(received..sent));
+        }
+    }
+}

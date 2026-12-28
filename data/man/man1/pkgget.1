@@ -4,18 +4,18 @@ NAME
     pkgget - fetch packages, Debian/RPM toolchains, and HTTPS files
 
 SYNOPSIS
-    pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--ca PEM] [--crl PEM] [-k|--insecure] [--untar FILE -C DIR]
+    pkgget [--fetch URL -o OUT] [--deb-profile PROFILE] [--deb-pkgs LIST] [--rpm-url URL] [--mirror URL] [--jail DIR] [--sha256 HEX] [--ca PEM] [--crl PEM] [-k|--insecure] [--untar FILE -C DIR [--strip N]] [--sha256-file FILE [--expect HEX]]
 
 DESCRIPTION
     Downloads verified HTTPS resources using Mozilla NSS roots plus root-owned /etc/ssl/certs bundles and /etc/ssl/crl.pem revocation lists, rejecting untrusted, expired, mismatched, or revoked certificates unless -k/--insecure is passed. Missing, unreadable, empty or invalid --ca and --crl files stop the command before it downloads or writes files.
 
 OPTIONS
     --fetch URL -o OUT
-        Download URL over HTTPS to OUT
+        Stage the download, verify any requested digest, then publish it at OUT
     --deb-profile PROFILE
         Install predefined Debian package set (e.g. toolchain)
     --deb-pkgs LIST
-        Install comma-separated Debian packages
+        Install space-separated Debian package names
     --rpm-url URL
         Download and unpack an RPM package
     --mirror URL
@@ -30,8 +30,10 @@ OPTIONS
         Load additional PEM X.509 CRLs for revocation checking
     -k, --insecure
         Bypass TLS certificate verification
-    --untar FILE -C DIR
-        Extract tar.{gz,bz2,xz} archive into DIR
+    --sha256-file FILE [--expect HEX]
+        Print the file digest and optionally check it
+    --untar FILE -C DIR [--strip N]
+        Extract each complete tar member into DIR, optionally removing N leading path components. Earlier completed members remain if a later member fails.
 
 SEE ALSO
     buildgit(1), jail(8)
