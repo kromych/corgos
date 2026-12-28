@@ -81,6 +81,9 @@ class Handler(StaticHandler):
             body = self.rfile.read(n)
             if match[1] == "v2" and b"command=fetch\n" in body:
                 self.server.v2_fetches.append(body)
+                missing = getattr(self.server, "missing_blob", None)
+                if missing and b"want " + missing + b"\n" in body:
+                    return self.send_error(503)
             response = b""
             kind = "result"
         response += subprocess.check_output(command + ["."], env=env,

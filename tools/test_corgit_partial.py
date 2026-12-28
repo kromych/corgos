@@ -37,6 +37,12 @@ def check(command, url, samples, server):
         assert b"DONE" in lines, (line, lines[-10:])
         return lines
 
+    def refuse_auth(line):
+        before = len(server.v2_auth)
+        lines = command(f"{auth}-C thin {line} || echo REFUSED")
+        assert b"REFUSED" in lines, lines
+        assert len(server.v2_auth) == before, "unexpected network activity with --auth-file"
+
     def history(*expected):
         rows = run(git + "rev-list HEAD")
         assert [line for line in rows if re.fullmatch(rb"[0-9a-f]{40}", line)] == list(expected), rows
@@ -46,10 +52,14 @@ def check(command, url, samples, server):
         assert head in run(git + "rev-parse HEAD")
         assert b"current" in run("cat thin/file")
 
-    def hydrate(line, *wanted):
+    def hydrate(line, *wanted, refused=False):
         before = len(server.v2_fetches)
         start = len(server.v2_auth)
-        rows = run(line)
+        if refused:
+            rows = command(line + " || echo REFUSED")
+            assert b"REFUSED" in rows, rows
+        else:
+            rows = run(line)
         requests = server.v2_fetches[before:]
         assert not any(server.v2_auth[start:]), "implicit fetch reused an authorization header"
         ids = [oid for request in requests for oid in re.findall(rb"want ([0-9a-f]{40})\n", request)]
@@ -69,7 +79,7 @@ def check(command, url, samples, server):
     def deepen(flag, boundary):
         before = len(server.v2_fetches)
         start = len(server.v2_auth)
-        run(f"{auth}-C thin fetch {flag} origin main")
+        run(f"{auth}-C thin fetch {flag} {url}/v2.git main")
         assert any(server.v2_auth[start:]), "explicit fetch did not use the supplied credential"
         request, = server.v2_fetches[before:]
         assert b"shallow " + boundary + b"\n" in request
@@ -77,18 +87,30 @@ def check(command, url, samples, server):
         assert b"want " + head + b"\n" in request and b"done\n" in request
         return request
 
+    refuse_auth("fetch --deepen=1 origin main")
     request = deepen("--deepen=1", head)
     assert b"deepen 1\n" in request and b"deepen-relative\n" in request
     history(head, parent)
     print("Verified HTTPS depth 1 to 2 with a new shallow boundary and unchanged worktree")
 
+    refuse_auth("show 'HEAD~1:file'")
     assert b"previous" in hydrate(git + "show 'HEAD~1:file'", "parent:file")
     assert b"previous" in hydrate(git + "cat-file -p 'HEAD~1:file'")
     assert b"previous content" in hydrate(git + "cat-file -p 'HEAD~1:other'", "parent:other")
     batch = "echo 'HEAD~1:batch' | " + git + "cat-file --batch"
     assert b"batch content" in hydrate(batch, "parent:batch")
     assert samples["parent:batch"] + b" blob 14" in hydrate(batch + "-check")
-    hydrate(git + "checkout --detach 'HEAD~1'", "parent:binary")
+    # The final missing object is needed only for checkout. A failed
+    # retrieval must preserve the previous files, branch and index.
+    checkout = git + "checkout --detach 'HEAD~1'"
+    server.missing_blob = samples["parent:binary"]
+    try:
+        hydrate(checkout, "parent:binary", refused=True)
+        history(head, parent)
+        assert samples["tip-tree"] in run(git + "write-tree")
+    finally:
+        server.missing_blob = None
+    hydrate(checkout, "parent:binary")
     assert parent in run(git + "rev-parse HEAD")
     assert samples["parent:binary"] in run(git + "hash-object binary")
     assert samples["parent-tree"] in run(git + "write-tree")
