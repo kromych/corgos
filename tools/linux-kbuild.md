@@ -26,7 +26,9 @@ python3 tools/test_linux_kernel.py --fixture "$fixture" --stage fixdep
 
 The stages are cumulative. The default `smoke` compiles, links and runs a C program that checks vectored pipe reads, then checks the Linux version through the kernel Makefile. `fixdep` builds the Kbuild host helper and checks its dependency file. It also runs Bison on the Kconfig grammar and checks both generated files to catch premature EOF on the m4 pipe.
 
-`config` runs `tinyconfig`, `object` builds `init/main.o`, and `kernel` requests a linked `vmlinux`. The harness checks the ELF class and prints the digest of each requested binary. A helper build alone does not verify that the kernel links. The default wall-clock timeout is 14,400 seconds per command. Use `--timeout SECONDS` for slower emulation.
+`config` runs `tinyconfig` and checks the x86-64 and size options. `object` builds `init/main.o`, and `kernel` requests a linked `vmlinux`. The harness checks each output's ELF class, type and machine, then prints its SHA-256 digest.
+
+In QEMU these three Make targets run in the background. The harness polls `jail inspect` every 15 seconds so long compiles remain observable without changing the console lock settings. After the jail goes idle, it prints the last 32 lines of the target log and checks the exit status recorded in a fresh directory under `/tmp` inside the jail. The default wall-clock timeout is 14,400 seconds per target or command. Use `--timeout SECONDS` for slower emulation.
 
 ## Repeat on a prepared system
 
@@ -42,4 +44,4 @@ Supply a local executable that connects to the expected host using a pinned SSH 
 python3 tools/test_linux_kernel.py --fixture "$fixture" --stage fixdep --remote "$REMOTE_EXE"
 ```
 
-With `--remote`, the jail must already be registered and the wrapper must run with permission to execute `jail exec`. Set `--jail NAME` when using a different jail name. Existing build products in the remote jail may be reused by Make. Start from a fresh fixture when measuring a clean build.
+With `--remote`, Make runs in the foreground over SSH. The jail must already be registered and the wrapper must run with permission to execute `jail exec` and `jail inspect`. Set `--jail NAME` when using a different jail name. Existing build products in the remote jail may be reused by Make. Start from a fresh fixture when measuring a clean build.

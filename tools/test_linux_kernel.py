@@ -8,6 +8,7 @@ network during fixture creation. No guest binary is executed on the host.
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import io
 import json
@@ -231,67 +232,98 @@ def image(mkext2, host: Path, disk: Path, jail: str, root: Path) -> None:
     print(f"Free disk space {free} MiB, free inodes {builder.free_inodes}", flush=True)
 
 
-def exercise(send, jail: str, stage: str, expected_bytes: int | None = None) -> None:
-    def stats():
-        output = send(f"jail inspect {jail}").replace("\r", "")
-        def count(field):
-            match = re.search(rf"^ +{field}: +(\d+)", output, re.MULTILINE)
-            require(match, f"missing {field} in jail inspect")
-            return int(match[1])
-        require(not count("procs") and not count("mem"), "guest processes or memory still charged")
-        return count("cpu"), count("disk")
+def inspect(send, jail: str) -> dict[str, int]:
+    output = send(f"jail inspect {jail}")
+    fields = re.findall(r"^ +(procs|mem|disk|cpu): +(\d+)", output, re.MULTILINE)
+    require(len(fields) == len(dict(fields)) == 4, f"incomplete or ambiguous jail inspect for {jail}")
+    return {name: int(value) for name, value in fields}
 
-    before_cpu, before_disk = stats()
+
+def exercise(send, jail: str, stage: str, expected_bytes: int | None = None,
+             *, poll_timeout: int | None = None) -> None:
+    before = inspect(send, jail)
+    require(not before["procs"] and not before["mem"], "build jail is busy")
     if expected_bytes is not None:
-        require(before_disk == expected_bytes, f"disk usage {before_disk}, expected {expected_bytes}")
+        require(before["disk"] == expected_bytes, f"disk usage {before['disk']}, expected {expected_bytes}")
     started = time.monotonic()
     try:
-        build(send, jail, stage)
+        build(send, jail, stage, poll_timeout=poll_timeout)
     finally:
         elapsed = time.monotonic() - started
-        cpu, disk = stats()
-        print(f"Linux {stage} elapsed={elapsed:.2f}s cpu={cpu - before_cpu}ms "
-              f"disk_delta={disk - before_disk}B", flush=True)
+        after = inspect(send, jail)
+        print(f"Linux {stage} elapsed={elapsed:.2f}s cpu={after['cpu'] - before['cpu']}ms "
+              f"disk_delta={after['disk'] - before['disk']}B", flush=True)
+    require(not after["procs"] and not after["mem"], "guest processes or memory still charged")
     if expected_bytes is not None:
         # Only change limits in a disposable QEMU guest.
         result = send(f"jail limits {jail} --disk 0 && echo RESCANNED")
         require("RESCANNED" in result.splitlines(), "could not rescan jail")
-        require(stats()[1] == disk, "jail disk usage changed on rescan")
+        require(inspect(send, jail)["disk"] == after["disk"], "jail disk usage changed on rescan")
 
 
-def build(send, jail: str, stage: str) -> None:
-    def run(command: str, pattern: str | None = None) -> str:
-        started = time.monotonic()
-        output = send(f"jail exec {jail} {command} && echo LINUX_STEP_OK").replace("\r", "")
-        print(f"Step elapsed={time.monotonic() - started:.2f}s", flush=True)
-        require("LINUX_STEP_OK" in output.splitlines(), f"failed {command}")
-        if pattern:
-            require(re.search(pattern, output, re.MULTILINE), f"missing {pattern} after {command}")
-        return output
+def step(send, jail: str, command: str, pattern: str | None = None) -> str:
+    started = time.monotonic()
+    output = send(f"jail exec {jail} {command} && echo LINUX_STEP_OK").replace("\r", "")
+    print(f"Step elapsed={time.monotonic() - started:.2f}s", flush=True)
+    require("LINUX_STEP_OK" in output.splitlines(), f"failed {command}")
+    if pattern:
+        require(re.search(pattern, output, re.MULTILINE), f"missing {pattern} after {command}")
+    return output
 
-    def artifact(path: str):
-        run(f"/usr/bin/readelf -h {path}", r"^\s*Class:\s+ELF64")
-        run(f"/bin/busybox sha256sum {path}", rf"^[0-9a-f]{{64}}\s+{re.escape(path)}$")
 
+def make_target(send, jail: str, target: str, directory: str, timeout: int | None) -> None:
+    command = f"/usr/bin/make -C /src ARCH=x86_64 -j1 {target}"
+    if timeout is None:
+        # A pinned SSH wrapper owns the foreground command and its exit status.
+        step(send, jail, command)
+        return
+
+    # QEMU console output does not reset the idle lock. Poll from the foreground
+    # while the jail runs make. The directory is fresh and each target has its
+    # own status file, so a missing child or an old artifact cannot signal success.
+    path = f"{directory}/{target.replace('/', '_')}"
+    started = time.monotonic()
+    send(f"jail exec {jail} /bin/sh -c '{command} >{path}.log 2>&1; echo MAKE_EXIT_$? >{path}.status' &")
+    while (remaining := timeout - (time.monotonic() - started)) > 0:
+        time.sleep(min(15, remaining))
+        print(f"Building {target} elapsed={time.monotonic() - started:.2f}s", flush=True)
+        if not inspect(send, jail)["procs"]:
+            step(send, jail, f"/bin/busybox tail -n 32 {path}.log")
+            output = step(send, jail, f"/bin/busybox cat {path}.status")
+            statuses = [line for line in output.splitlines() if line.startswith("MAKE_EXIT_")]
+            require(statuses == ["MAKE_EXIT_0"], f"{target} failed or missing exit status: {statuses}")
+            return
+    raise TimeoutError(f"{target} exceeded {timeout}s")
+
+
+def artifact(run, path: str, kind: str) -> None:
+    header = run(f"/usr/bin/readelf -h {path}", r"^ +Class: +ELF64$")
+    require(re.search(rf"^ +Type: +(?:{kind})\b", header, re.MULTILINE)
+            and re.search(r"^ +Machine: +Advanced Micro Devices X86-64$", header, re.MULTILINE),
+            f"unexpected ELF type or machine for {path}")
+    run(f"/bin/busybox sha256sum {path}", rf"^[0-9a-f]{{64}}\s+{re.escape(path)}$")
+
+
+def build(send, jail: str, stage: str, *, poll_timeout: int | None = None) -> None:
+    run = partial(step, send, jail)
     run("/bin/busybox cat /etc/build", rf"^{REVISION}$")
     run("/usr/bin/gcc --version", r"^gcc .*14\.2\.0")
     run("/usr/bin/gcc /test.c -o /tmp/hello")
     run("/tmp/hello", r"^LINUX_CC_OK$")
-    base = "/usr/bin/make -C /src ARCH=x86_64 V=1 -j1"
-    run(f"{base} kernelversion", r"^7\.3\.0-rc3$")
+    run("/usr/bin/make -C /src ARCH=x86_64 -j1 kernelversion", r"^7\.3\.0-rc3$")
     if stage == "smoke":
         return
 
     # This pre-configuration submake uses the same host include as Kbuild.
     run("/usr/bin/make -C /src -f scripts/Makefile.build srctree=. srcroot=. objtree=. "
         "obj=scripts/basic HOSTCC=gcc 'KBUILD_HOSTCFLAGS=-O2 -Iscripts/include' scripts/basic/fixdep")
-    artifact("/src/scripts/basic/fixdep")
+    artifact(run, "/src/scripts/basic/fixdep", "EXEC|DYN")
     run("/bin/busybox test -s /src/scripts/basic/.fixdep.cmd")
     # Bison may exit successfully even if its m4 pipe appears to return
     # premature EOF. Check both fresh outputs, including on reused jails.
-    temp = run("/bin/mktemp -d /tmp/bison.XXXXXXXXXX")
-    match = re.search(r"^/tmp/bison\.[A-Za-z0-9]{10}$", temp, re.MULTILINE)
-    require(match, "could not create parser output directory")
+    temp = run("/bin/mktemp -d /tmp/kbuild.XXXXXXXXXX")
+    match = re.search(r"^/tmp/kbuild\.[A-Za-z0-9]{10}$", temp, re.MULTILINE)
+    require(match, "could not create build output directory")
     prefix = match[0] + "/parser.tab"
     run(f"/usr/bin/bison -o {prefix}.c --defines={prefix}.h -t -l /src/scripts/kconfig/parser.y")
     run(f"/bin/busybox test -s {prefix}.c")
@@ -299,16 +331,18 @@ def build(send, jail: str, stage: str) -> None:
     if stage == "fixdep":
         return
 
-    run(f"{base} tinyconfig")
-    run("/bin/busybox grep '^CONFIG_EXPERT=y' /src/.config", r"^CONFIG_EXPERT=y$")
+    make = partial(make_target, send, jail, directory=match[0], timeout=poll_timeout)
+    make("tinyconfig")
+    for key in ("CONFIG_EXPERT", "CONFIG_X86_64", "CONFIG_SLUB_TINY", "CONFIG_CC_OPTIMIZE_FOR_SIZE"):
+        run(f"/bin/busybox grep '^{key}=y$' /src/.config", rf"^{key}=y$")
     if stage == "config":
         return
-    run(f"{base} init/main.o")
-    artifact("/src/init/main.o")
+    make("init/main.o")
+    artifact(run, "/src/init/main.o", "REL")
     if stage == "object":
         return
-    run(f"{base} vmlinux")
-    artifact("/src/vmlinux")
+    make("vmlinux")
+    artifact(run, "/src/vmlinux", "EXEC|DYN")
 
 
 def execute(args) -> None:
@@ -342,7 +376,7 @@ def execute(args) -> None:
                                    "&& echo LINUX_READY", timeout=args.timeout)
             require("LINUX_READY" in output.splitlines(), "could not register Linux build jail")
             exercise(lambda cmd: guest.command(cmd, timeout=args.timeout), args.jail,
-                     args.stage, manifest["regular_bytes"] + len(REVISION) + 1)
+                     args.stage, manifest["regular_bytes"] + len(REVISION) + 1, poll_timeout=args.timeout)
         finally:
             guest.stop()
 
