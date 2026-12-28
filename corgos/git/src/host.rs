@@ -312,6 +312,32 @@ impl Fs for Host {
         })
     }
 
+    fn checkout_during<T>(
+        &self,
+        files: &[corgos_git::CheckoutFile<'_>],
+        next: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, corgos_git::CheckoutStamps)> {
+        // Files are immutable, verified, regular and in a fresh worktree.
+        // Keep the transport and pack installer on the calling thread.
+        let write = || {
+            self.checkout_with_stats("", |create| {
+                files
+                    .iter()
+                    .map(|f| create(&f.path, &f.data, f.executable))
+                    .collect()
+            })
+        };
+        thread::scope(|scope| {
+            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, write) else {
+                let stamps = write()?;
+                return Ok((next()?, stamps));
+            };
+            let result = next();
+            let stamps = worker.join().map_err(|_| Error::Io)??;
+            Ok((result?, stamps))
+        })
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         fs::rename(from, to).map_err(err)
     }

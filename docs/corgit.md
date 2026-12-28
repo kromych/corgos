@@ -157,7 +157,7 @@ Use `remote add NAME URL` to register another repository and `remote -v` to insp
 
 ### Smaller HTTPS clones
 
-Use `--depth N` for recent history on the default branch. Corgit records the shallow boundary in the Git directory. History walks and parent expressions stop there even if older objects are available locally.
+Use `--depth N` for recent history on the default branch. Corgit records the shallow boundary in the Git directory. History walks and parent expressions stop there even if older objects are available locally. Even a depth-one Linux pack exceeds the ordinary 64 MiB file limit on CorgOS. Check [the file size limit](#full-history-from-a-local-mirror) first.
 
 ```sh
 corgit clone --depth 1 https://github.com/torvalds/linux.git linux
@@ -218,7 +218,11 @@ On CorgOS, macOS and Linux, Corgit can start indexing a large pack while it arri
 
 On CorgOS, the receiver runs in a child process on multicore machines with at least 192 MiB of free RAM and a user memory limit of at least 192 MiB or no limit. After reception, Corgit can start two or three delta workers. It budgets 128 MiB for the parent and 224 MiB per worker against both free memory and the user limit. If it cannot start enough workers, it continues serially. The parent alone updates the index. Checkout runs serially on CorgOS.
 
-On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also use four threads to decode blobs while the main thread creates paths in order.
+On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also use four threads to decode blobs it still needs.
+
+A working clone can reuse up to 8,192 blobs decoded while indexing and resolving deltas. The cache holds up to 8 MiB of file data on CorgOS or 32 MiB on macOS and Linux. CorgOS keeps the blobs decoded in the parent process. A full clone verifies the pack and its object graph before writing the working tree.
+
+With `--filter=blob:none`, Corgit verifies the checkout tree once and requests missing blobs in batches grouped by checkout path. Each batch can go to disk as soon as its pack passes verification. On macOS and Linux, a worker can write up to 256 trailing regular files of one batch, up to 4 MiB, while the next pack arrives. If a later batch fails, an incomplete directory may contain files from earlier verified batches. Corgit publishes the checkout index and refs only after all batches succeed.
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 

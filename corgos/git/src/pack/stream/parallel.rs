@@ -17,6 +17,7 @@ const BATCH: usize = 1024;
 #[derive(Default)]
 struct Batch {
     rows: Vec<Row>,
+    blobs: Vec<(crate::Oid, Object)>,
     resolved: usize,
 }
 
@@ -25,6 +26,7 @@ struct Worker<'a> {
     graph: &'a Graph,
     send: SyncSender<Result<Batch>>,
     batch: Batch,
+    budget: crate::checkout::Budget,
 }
 
 impl Worker<'_> {
@@ -65,6 +67,9 @@ impl Families for Worker<'_> {
         let row = Row::definition(obj, self.nodes[pos].offset, crc)?;
         let shallow = row.shallow(self.graph);
         self.batch.resolved += 1;
+        if let Some(data) = self.budget.copy(obj) {
+            self.batch.blobs.push((row.id, data));
+        }
         self.push(row)?;
         Row::links(obj, shallow, |row| self.push(row))?;
         Ok(self.nodes[pos].first)
@@ -103,6 +108,9 @@ fn workers(
     thread::scope(|scope| {
         let (send, replies) = sync_channel(0);
         let mut started = false;
+        // Each worker spends its portion once, across all of its batches.
+        // Queued blobs and accepted blobs share the same total allowance.
+        let budget = table.ready.worker_budget(count);
         for _ in 0..count {
             let Some(mut reader) = file.fork() else { break };
             if reader.len() != file.len() {
@@ -113,6 +121,7 @@ fn workers(
                 graph,
                 send: send.clone(),
                 batch: Batch::default(),
+                budget,
             };
             let spawned = thread::Builder::new().spawn_scoped(scope, move || {
                 let mut input = Scan::reread(&mut *reader, nodes.len(), remaining);
@@ -137,6 +146,7 @@ fn workers(
             for row in batch.rows {
                 table.apply(row)?;
             }
+            table.ready.accept(batch.blobs);
             resolved += batch.resolved;
             progress.count(resolved, nodes.len());
         }
@@ -156,15 +166,25 @@ mod tests {
     use corgos_sha1::sha1;
     use miniz_oxide::deflate::compress_to_vec_zlib;
 
+    fn plan() -> super::super::Plan {
+        super::super::Plan {
+            graph: Graph::Complete,
+            checkout: true,
+        }
+    }
+
     #[derive(Clone)]
     struct Bytes {
         data: Arc<Vec<u8>>,
         forks: Option<Arc<AtomicUsize>>,
+        limit: usize,
     }
 
     impl PackReader for Bytes {
         fn fork(&self) -> Option<Box<dyn PackReader>> {
-            self.forks.as_ref()?.fetch_add(1, Ordering::Relaxed);
+            if self.forks.as_ref()?.fetch_add(1, Ordering::Relaxed) >= self.limit {
+                return None;
+            }
             Some(Box::new(self.clone()))
         }
         fn len(&self) -> u64 {
@@ -215,6 +235,7 @@ mod tests {
         Bytes {
             data: Arc::new(bytes),
             forks: None,
+            limit: usize::MAX,
         }
     }
 
@@ -225,7 +246,7 @@ mod tests {
         let (hash, serial) = index(
             &mut file,
             &[],
-            Graph::Complete,
+            plan(),
             &mut progress,
             |missing| {
                 assert!(missing.is_empty());
@@ -249,8 +270,7 @@ mod tests {
         let forks = Arc::new(AtomicUsize::new(0));
         file.forks = Some(forks.clone());
         for budget in [work - 1, work] {
-            let mut scan =
-                scan_pack(&mut file.data.as_slice(), Graph::Complete, &mut progress).unwrap();
+            let mut scan = scan_pack(&mut file.data.as_slice(), plan(), &mut progress).unwrap();
             let remaining = AtomicU64::new(budget);
             let result = workers(
                 &scan.forest,
@@ -274,12 +294,45 @@ mod tests {
     }
 
     #[test]
+    fn partial_worker_start_keeps_one_quota_and_reuses_delta_results() {
+        let mut file = fixture(false);
+        file.forks = Some(Arc::new(AtomicUsize::new(0)));
+        file.limit = 1;
+        let mut progress = Meter::new(None, "test");
+        let mut scan = scan_pack(&mut file.data.as_slice(), plan(), &mut progress).unwrap();
+        // Only one of four requested workers starts. Its allocation is not
+        // multiplied when the other forks fail, even across many batches.
+        assert!(workers(
+            &scan.forest,
+            &file,
+            &mut scan.table,
+            &mut progress,
+            &AtomicU64::new(scan.remaining),
+            4,
+        )
+        .unwrap());
+        assert!(scan.table.finish(&[], MIN_RECORDS).unwrap().is_empty());
+        let mut hits = 0;
+        for i in (0..MIN_RECORDS as u32).rev() {
+            let obj = Object {
+                kind: crate::Kind::Blob,
+                data: i.to_le_bytes().to_vec(),
+            };
+            if let Some(got) = scan.table.ready.get(obj.id().unwrap()) {
+                assert_eq!(got, &obj);
+                hits += 1;
+            }
+        }
+        let plain = MIN_RECORDS / 4;
+        assert_eq!(hits, plain + (crate::checkout::MAX_BLOBS - plain) / 4);
+    }
+
+    #[test]
     fn corrupt_family_cancels_workers_and_stream_trailer_is_checked() {
         let mut file = fixture(true);
         file.forks = Some(Arc::new(AtomicUsize::new(0)));
         let mut progress = Meter::new(None, "test");
-        let mut scan =
-            scan_pack(&mut file.data.as_slice(), Graph::Complete, &mut progress).unwrap();
+        let mut scan = scan_pack(&mut file.data.as_slice(), plan(), &mut progress).unwrap();
         assert_eq!(
             workers(
                 &scan.forest,
@@ -295,7 +348,7 @@ mod tests {
         let bytes = Arc::make_mut(&mut file.data);
         *bytes.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            scan_pack(&mut bytes.as_slice(), Graph::Complete, &mut progress),
+            scan_pack(&mut bytes.as_slice(), plan(), &mut progress),
             Err(PACK)
         ));
     }

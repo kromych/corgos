@@ -80,6 +80,7 @@ pub(crate) fn import(
     repo: &Repository<'_, impl Fs>,
     bytes: Vec<u8>,
     storage: Storage,
+    checkout: &mut crate::checkout::Ready,
 ) -> Result<BTreeMap<Oid, Kind>> {
     if bytes.len() > MAX_PACK_BYTES {
         return Err(Error::TooLarge);
@@ -140,7 +141,9 @@ pub(crate) fn import(
                 3 => Kind::Blob,
                 _ => Kind::Tag,
             };
-            let id = storage.record(repo, &Object { kind, data })?;
+            let obj = Object { kind, data };
+            let id = storage.record(repo, &obj)?;
+            checkout.record(id, &obj);
             if entries.insert(id, kind).is_some() {
                 return Err(PACK);
             }
@@ -181,7 +184,9 @@ pub(crate) fn import(
                 let data = delta(&base.data, &instructions)?;
                 charge(&mut remaining, data.len())?;
                 let kind = base.kind;
-                let next = storage.record(repo, &Object { kind, data })?;
+                let obj = Object { kind, data };
+                let next = storage.record(repo, &obj)?;
+                checkout.record(next, &obj);
                 if entries.insert(next, kind).is_some() {
                     return Err(PACK);
                 }

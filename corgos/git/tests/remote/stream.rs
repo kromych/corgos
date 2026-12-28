@@ -5,13 +5,17 @@ use corgos_git::{network::Transport, Entry, Fs, PackReader, PackWriter, Progress
 use std::{
     cell::{Cell, RefCell},
     path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 fn source() -> Peer {
     source_with_bytes(320 * 1024)
 }
 
-fn source_with_bytes(size: usize) -> Peer {
+pub(super) fn source_with_bytes(size: usize) -> Peer {
     let peer = Peer::new();
     let mut x = 1234567u32;
     let data: Vec<u8> = (0..size)
@@ -141,10 +145,32 @@ fn interrupted_upload_and_malformed_pack_leave_the_fetch_marker_and_locks_alone(
 }
 
 #[derive(Default)]
-struct StreamFs {
+pub(super) struct StreamFs {
+    pub(super) probe: Option<Arc<ReadProbe>>,
     fail_rename: bool,
     ms: Cell<u64>,
     progress: RefCell<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct ReadProbe {
+    pub(super) checkout: AtomicBool,
+    pub(super) bytes: AtomicUsize,
+}
+
+struct Counted(Box<dyn PackReader>, Arc<ReadProbe>);
+
+impl PackReader for Counted {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_at(offset, buf)?;
+        if self.1.checkout.load(Ordering::Relaxed) {
+            self.1.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
 }
 
 impl Progress for StreamFs {
@@ -154,6 +180,11 @@ impl Progress for StreamFs {
     }
 
     fn write_status(&self, bytes: &[u8]) -> bool {
+        if let Some(probe) = &self.probe {
+            if String::from_utf8_lossy(bytes).contains("Checking out files") {
+                probe.checkout.store(true, Ordering::Relaxed);
+            }
+        }
         self.progress.borrow_mut().extend_from_slice(bytes);
         true
     }
@@ -170,6 +201,9 @@ impl Fs for StreamFs {
         host::Host.kind(path)
     }
     fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        if self.probe.is_some() && path.ends_with(".pack") {
+            return Err(Error::TooLarge); // Force the file-backed reader.
+        }
         host::Host.read(path, limit)
     }
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -185,6 +219,14 @@ impl Fs for StreamFs {
         host::Host.remove_file(path)
     }
     fn open_pack(&self, path: &str) -> Result<Box<dyn PackReader>> {
+        if let Some(probe) = &self.probe {
+            if path.ends_with(".pack") {
+                return Ok(Box::new(Counted(
+                    host::Host.open_pack(path)?,
+                    probe.clone(),
+                )));
+            }
+        }
         host::Host.open_pack(path)
     }
     fn create_pack(

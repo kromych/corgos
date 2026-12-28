@@ -149,7 +149,7 @@ impl<F: Fs> Repository<'_, F> {
             }
         };
         self.fs.mkdir(dest)?;
-        let dst = Self::prepare(self.fs, dest, bare)?;
+        let mut dst = Self::prepare(self.fs, dest, bare)?;
         self.copy_pairs(&dst, &packs, report)?;
         dst.load_fresh_packs()?;
         report(b"Checking branches and tags\n")?;

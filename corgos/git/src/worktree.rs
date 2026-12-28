@@ -13,12 +13,12 @@ use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 type File = (u32, Oid);
 type Trees = BTreeMap<Oid, Vec<u8>>;
 
-pub(crate) fn checked_blob(blob: Object, budget: &mut usize) -> Result<Vec<u8>> {
+pub(crate) fn checked_blob<'a>(blob: &'a Object, budget: &mut usize) -> Result<&'a [u8]> {
     if blob.kind != Kind::Blob {
         return Err(Error::Invalid("blob link"));
     }
     *budget = budget.checked_sub(blob.data.len()).ok_or(Error::TooLarge)?;
-    Ok(blob.data)
+    Ok(&blob.data)
 }
 
 pub(crate) struct Snapshot {
@@ -183,7 +183,9 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     pub(crate) fn checkout_blob(&self, id: Oid, budget: &mut usize) -> Result<Vec<u8>> {
-        checked_blob(self.object(id)?, budget)
+        let obj = self.object(id)?;
+        checked_blob(&obj, budget)?;
+        Ok(obj.data)
     }
 
     pub(crate) fn checked_link(rel: &str, target: &str, files: &Files) -> Result<(String, Entry)> {

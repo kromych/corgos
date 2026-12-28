@@ -7,6 +7,7 @@ struct Session {
     v2: bool,
     exchanges: Vec<String>,
     truncate: bool,
+    cut_at: Option<usize>,
 }
 
 struct Server(Peer, Session);
@@ -124,7 +125,7 @@ impl Transport for Server {
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
         let mut data = self.exchange(url, service, req, limit)?;
-        if self.1.truncate {
+        if self.1.truncate || self.1.cut_at == Some(self.1.exchanges.len()) {
             data.pop();
         }
         for chunk in data.chunks(3) {
@@ -324,4 +325,115 @@ fn requested_limits_never_silently_turn_into_a_full_clone() {
             .count(),
         0
     );
+}
+
+#[test]
+fn fresh_full_and_filtered_checkouts_do_not_reread_decoded_blobs() {
+    use super::stream::{source_with_bytes, ReadProbe, StreamFs};
+    use corgos_git::{network::run, Repository};
+    use std::sync::{atomic::Ordering, Arc};
+
+    // Larger than the data windows, so the second lookup cannot be served
+    // by a page left over from loading the commit or its tree.
+    let peer = source_with_bytes(1320 * 1024);
+    let data = fs::read(peer.path.join("source/large")).unwrap();
+    fs::write(peer.path.join("source/alias"), &data).unwrap();
+    peer.git(&["-C", "source", "add", "alias"]);
+    peer.git(&["-C", "source", "update-index", "--chmod=+x", "alias"]);
+    peer.commit("alias");
+    peer.git(&["-C", "source", "push", "-q", "../server", "main"]);
+    peer.git(&["-C", "server", "config", "uploadpack.allowFilter", "true"]);
+    let mut server = Server(peer, Session::default());
+    let id = server
+        .git("server", &["rev-parse", "HEAD:large"])
+        .parse()
+        .unwrap();
+    let root = server.0.path.to_str().unwrap().to_owned();
+    for dir in ["full", "filtered"] {
+        let probe = Arc::new(ReadProbe::default());
+        let mut adapter = StreamFs::default();
+        adapter.probe = Some(probe.clone());
+        let mut args = vec!["-C", &root, "clone"];
+        if dir == "filtered" {
+            args.push("--filter=blob:none");
+        }
+        args.extend([HTTPS, dir]);
+        run(&adapter, &args, &mut server, &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(probe.checkout.load(Ordering::Relaxed));
+        assert_eq!(probe.bytes.load(Ordering::Relaxed), 0);
+        let work = server.0.path.join(dir);
+        for name in ["alias", "large"] {
+            assert_eq!(fs::read(work.join(name)).unwrap(), data);
+        }
+        assert!(server.git(dir, &["status", "--porcelain"]).is_empty());
+        // The same ID in a reopened repository must take the normal path.
+        let repo = Repository::open(&adapter, work.to_str().unwrap()).unwrap();
+        assert_eq!(repo.object(id).unwrap().data, data);
+        assert!(probe.bytes.load(Ordering::Relaxed) >= data.len());
+    }
+}
+
+#[test]
+fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure() {
+    let peer = Peer::new();
+    let git_input = |args: &[&str], input: &[u8]| {
+        let mut cmd = peer
+            .cmd()
+            .args(["-C", "server"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.take().unwrap().write_all(input).unwrap();
+        let out = cmd.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let first = git_input(&["hash-object", "-w", "--stdin"], b"first");
+    let last = git_input(&["hash-object", "-w", "--stdin"], b"last");
+    let mut entries = Vec::new();
+    for i in 0..8192 {
+        writeln!(entries, "100644 blob {first}\ta{i:04}").unwrap();
+    }
+    writeln!(entries, "100644 blob {last}\tb0").unwrap();
+    writeln!(entries, "100755 blob {first}\tb1").unwrap();
+    let tree = git_input(&["mktree"], &entries);
+    let tip = git_input(&["commit-tree", &tree], b"repeated");
+    peer.git(&["-C", "server", "update-ref", "refs/heads/main", &tip]);
+    peer.git(&["-C", "server", "config", "uploadpack.allowFilter", "true"]);
+    let mut server = Server(peer, Session::default());
+    server
+        .run(&["clone", "--filter=blob:none", HTTPS, "good"])
+        .unwrap();
+    assert_eq!(server.1.exchanges.len(), 4);
+    assert!(server.1.exchanges[2].contains(&format!("want {first}\n")));
+    assert!(!server.1.exchanges[2].contains(&format!("want {last}\n")));
+    assert!(server.1.exchanges[3].contains(&format!("want {last}\n")));
+    assert!(!server.1.exchanges[3].contains(&format!("want {first}\n")));
+    assert_eq!(fs::read(server.0.path.join("good/b1")).unwrap(), b"first");
+    assert!(server.git("good", &["status", "--porcelain"]).is_empty());
+    server.git("good", &["fsck", "--strict"]);
+
+    server.1.exchanges.clear();
+    server.1.cut_at = Some(4);
+    assert!(server
+        .run(&["clone", "--filter=blob:none", HTTPS, "cut"])
+        .is_err());
+    let cut = server.0.path.join("cut");
+    // The first batch was accepted. Its worker is joined even when the
+    // second response contains the entire pack but lacks its final flush.
+    assert_eq!(fs::read(cut.join("a8191")).unwrap(), b"first");
+    for name in [
+        "b0",
+        "b1",
+        ".git/HEAD",
+        ".git/index",
+        ".git/refs/heads/main",
+        ".git/objects/pack/corgit-incoming.lock",
+    ] {
+        assert!(!cut.join(name).exists(), "{name}");
+    }
 }

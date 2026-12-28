@@ -12,7 +12,7 @@ mod table;
 use super::{
     delta, Error, Fs, Graph, Kind, Object, Oid, Repository, Result, Vec, DELTA, MAX_DELTAS, PACK,
 };
-use crate::{progress::Meter, Entry, PackReader};
+use crate::{checkout::Ready, progress::Meter, Entry, PackReader};
 use alloc::{collections::BTreeMap, format};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use scan::{Reader, Scan, Source};
@@ -60,6 +60,12 @@ pub(crate) trait Incoming {
     fn finish(&mut self) -> Result<Oid>;
 }
 
+#[derive(Clone)]
+pub(crate) struct Plan {
+    pub graph: Graph,
+    pub checkout: bool,
+}
+
 pub(crate) struct Scanned {
     forest: Forest,
     table: Table,
@@ -70,16 +76,17 @@ pub(crate) struct Scanned {
 
 pub(crate) fn scan_pack(
     input: &mut dyn Incoming,
-    graph: Graph,
+    plan: Plan,
     progress: &mut Meter<'_>,
 ) -> Result<Scanned> {
-    Scanned::read(Reader::Receiving(input), graph, progress)
+    Scanned::read(Reader::Receiving(input), plan, progress)
 }
 
 impl Scanned {
-    fn read(source: Reader<'_>, graph: Graph, progress: &mut Meter<'_>) -> Result<Self> {
+    fn read(source: Reader<'_>, plan: Plan, progress: &mut Meter<'_>) -> Result<Self> {
         let mut input = Scan::new(source)?;
-        let mut table = Table::new(input.count, graph)?;
+        let mut table = Table::new(input.count, plan.graph)?;
+        table.ready = Ready::new(plan.checkout);
         let mut nodes: Vec<Node> = Vec::new();
         nodes
             .try_reserve_exact(input.count)
@@ -285,7 +292,7 @@ trait Families {
 fn index(
     file: &mut dyn PackReader,
     roots: &[(Oid, Option<Kind>)],
-    graph: Graph,
+    plan: Plan,
     progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
     scanned: Option<Scanned>,
@@ -297,7 +304,7 @@ fn index(
         remaining,
         ..
     } = if let Some(scan) = scanned {
-        if scan.size != file.len() || scan.table.graph != graph {
+        if scan.size != file.len() || scan.table.graph != plan.graph {
             return Err(PACK);
         }
         let mut trailer = [0; 20];
@@ -308,7 +315,7 @@ fn index(
         scan
     } else {
         progress.stage("Indexing objects");
-        Scanned::read(Reader::File(file), graph, progress)?
+        Scanned::read(Reader::File(file), plan, progress)?
     };
     progress.stage("Resolving objects");
     let count = forest.nodes.len();
@@ -375,15 +382,17 @@ pub(crate) fn install(
     repo: &Repository<'_, impl Fs>,
     temp: &str,
     roots: &[(Oid, Option<Kind>)],
-    graph: Graph,
+    plan: Plan,
     progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
     scanned: Option<Scanned>,
-) -> Result<()> {
+) -> Result<Ready> {
     let mut own_temp = true;
     let result = (|| {
         let mut file = repo.fs.open_pack(temp)?;
-        let (hash, table) = index(&mut *file, roots, graph, progress, verify, scanned)?;
+        let (hash, mut table) = index(&mut *file, roots, plan, progress, verify, scanned)?;
+        let mut ready = core::mem::take(&mut table.ready);
+        ready.pack = Some(hash);
         let size = file.len();
         drop(file);
         let stem = format!("objects/pack/pack-{hash}");
@@ -435,7 +444,7 @@ pub(crate) fn install(
         if own_index {
             repo.fs.remove_file(&lock)?;
         }
-        publish
+        publish.map(|()| ready)
     })();
     if own_temp {
         repo.fs.remove_file(temp)?;

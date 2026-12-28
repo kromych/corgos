@@ -13,6 +13,7 @@ extern crate std;
 
 pub mod advertise;
 mod batch;
+mod checkout;
 mod cli;
 mod color;
 mod commit;
@@ -45,6 +46,7 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
 pub use batch::BatchReader;
+pub use checkout::{CheckoutFile, CheckoutStamps};
 pub use cli::USAGE;
 use color::Colors;
 pub use dispatch::{execute, execute_with_color, run};
@@ -329,6 +331,22 @@ pub trait Fs {
         self.checkout_files(anchor, |create| {
             populate(&mut |path, data, exec| create(path, data, exec).map(|()| None))
         })
+    }
+    /// Write the verified tail of a filtered checkout and run the next
+    /// transfer. An adapter may overlap these operations but must finish
+    /// all accepted writes, including on transfer failure.
+    fn checkout_during<T>(
+        &self,
+        files: &[CheckoutFile<'_>],
+        next: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, CheckoutStamps)>
+    where
+        Self: Sized,
+    {
+        for file in files {
+            self.create(&file.path, &file.data, file.executable)?;
+        }
+        Ok((next()?, alloc::vec![None; files.len()]))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.

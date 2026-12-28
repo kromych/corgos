@@ -62,13 +62,13 @@ pub(crate) struct Pack {
 
 impl Packs {
     pub(crate) fn load<F: Fs>(repo: &Repository<'_, F>, fresh: bool) -> Result<Self> {
-        let mut packs = Vec::new();
         let dir = join(&repo.dir, "objects/pack");
         let names = match repo.fs.kind(&dir)? {
             None => Vec::new(),
             Some(Entry::Directory) => repo.fs.list(&dir)?,
             _ => return Err(Error::Invalid("pack directory")),
         };
+        let mut packs = Vec::new();
         let mut bytes_left = MAX_PACK_BYTES;
         let mut objects_left = MAX_OBJECTS;
         let mut large = Vec::new();
@@ -117,6 +117,27 @@ impl Packs {
             disk: RefCell::new(large),
             fresh,
         })
+    }
+
+    // A verified tip response contains every ID requested in this batch.
+    // Open just that pair and share the verified offsets with its readers.
+    pub(crate) fn tip(
+        repo: &Repository<'_, impl Fs>,
+        hash: Oid,
+        offsets: &Arc<BTreeMap<Oid, u64>>,
+    ) -> Result<Self> {
+        let mut pack = Self::tip_reader(repo, hash)?;
+        pack.tip = offsets.clone();
+        Ok(Self::Indexed {
+            memory: Arc::default(),
+            disk: RefCell::new(alloc::vec![pack]),
+            fresh: true,
+        })
+    }
+
+    pub(crate) fn tip_reader(repo: &Repository<'_, impl Fs>, hash: Oid) -> Result<disk::DiskPack> {
+        let stem = format!("objects/pack/pack-{hash}");
+        disk::DiskPack::open(repo, hash, &format!("{stem}.idx"), &format!("{stem}.pack"))
     }
 
     pub(crate) fn fork(&self) -> Option<Self> {

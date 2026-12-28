@@ -2,10 +2,7 @@
 //! during a download, nor does a slow scanner pin a pack's worth of buffers.
 //! Publish a byte count only after the full write has succeeded.
 use super::{
-    pack::{
-        stream::{self, Incoming, Scanned},
-        Graph,
-    },
+    pack::stream::{self, Incoming, Scanned},
     Error, Meter, Oid, Result,
 };
 use crate::PackReader;
@@ -84,7 +81,11 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn start(file: Box<dyn PackReader>, total: usize, graph: Graph) -> Option<Self> {
+    pub(super) fn start(
+        file: Box<dyn PackReader>,
+        total: usize,
+        plan: stream::Plan,
+    ) -> Option<Self> {
         if thread::available_parallelism().ok()?.get() < 2 {
             return None;
         }
@@ -100,7 +101,7 @@ impl Job {
                 };
                 let mut meter = Meter::new(None, "Indexing objects");
                 meter.scanned = Some(&state.scanned);
-                let _ = tx.send(stream::scan_pack(&mut input, graph, &mut meter));
+                let _ = tx.send(stream::scan_pack(&mut input, plan, &mut meter));
             })
             .ok()?;
         Some(Self {
@@ -203,7 +204,14 @@ mod tests {
 
     #[test]
     fn dropping_an_unfinished_job_interrupts_the_first_read() {
-        if let Some(job) = Job::start(Box::new(Bytes(Vec::new())), 1, Graph::Complete) {
+        if let Some(job) = Job::start(
+            Box::new(Bytes(Vec::new())),
+            1,
+            stream::Plan {
+                graph: crate::pack::Graph::Complete,
+                checkout: false,
+            },
+        ) {
             drop(job);
         }
     }

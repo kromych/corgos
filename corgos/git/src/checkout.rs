@@ -1,0 +1,448 @@
+//! Only an unpublished, non-bare clone has a use for decoded checkout blobs.
+//! Keep a bounded sample in pack order. The server can put any object first,
+//! so never infer a path, type or expected ID from this order.
+use crate::{
+    index::{self, MAX_CHECKOUT_BYTES},
+    join,
+    pack::Packs,
+    progress::Meter,
+    tree, Error, Fs, Kind, Object, Oid, Repository, Result,
+};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
+
+// On CorgOS the index and workers also have to fit the per-user limit.
+const HOST: bool = cfg!(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl")
+    )
+));
+const MAX_BYTES: usize = if HOST { 32 << 20 } else { 8 << 20 };
+pub(crate) const MAX_BLOBS: usize = 8192;
+
+#[derive(Default)]
+pub(crate) struct Ready {
+    blobs: BTreeMap<Oid, Object>,
+    budget: Budget,
+    pub(crate) pack: Option<Oid>,
+    pub(crate) offsets: Arc<BTreeMap<Oid, u64>>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Budget {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    pub(crate) fn copy(&mut self, obj: &Object) -> Option<Object> {
+        if self.entries == 0 || obj.kind != Kind::Blob || obj.data.len() > self.bytes {
+            return None;
+        }
+        // Do not retain a scanner scratch allocation sized for an earlier,
+        // larger object. A failed reservation just leaves an ordinary miss.
+        let mut data = Vec::new();
+        data.try_reserve_exact(obj.data.len()).ok()?;
+        data.extend_from_slice(&obj.data);
+        self.entries -= 1;
+        self.bytes -= data.len();
+        Some(Object {
+            kind: Kind::Blob,
+            data,
+        })
+    }
+}
+
+impl Ready {
+    pub(crate) fn new(enabled: bool) -> Self {
+        let budget = if enabled {
+            Budget {
+                entries: MAX_BLOBS,
+                bytes: MAX_BYTES,
+            }
+        } else {
+            Budget::default()
+        };
+        Self {
+            budget,
+            blobs: BTreeMap::new(),
+            pack: None,
+            offsets: Arc::default(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, id: Oid, obj: &Object) {
+        if let Some(data) = self.budget.copy(obj) {
+            self.blobs.insert(id, data);
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    pub(crate) fn worker_budget(&self, workers: usize) -> Budget {
+        Budget {
+            entries: self.budget.entries / workers,
+            bytes: self.budget.bytes / workers,
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    ))]
+    pub(crate) fn accept(&mut self, blobs: Vec<(Oid, Object)>) {
+        for (id, obj) in blobs {
+            self.budget.bytes -= obj.data.len();
+            self.budget.entries -= 1;
+            self.blobs.insert(id, obj);
+        }
+    }
+
+    pub(crate) fn get(&self, id: Oid) -> Option<&Object> {
+        self.blobs.get(&id)
+    }
+}
+
+/// A regular file from an already verified tip pack. Symlinks and
+/// submodules always use the owner's synchronous path checks.
+pub struct CheckoutFile<'a> {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub executable: bool,
+    rel: &'a str,
+}
+
+pub type CheckoutStamps = Vec<Option<[u32; 10]>>;
+
+fn stamp<'a>(
+    fs: &impl Fs,
+    stats: &mut index::Stats<'a>,
+    rel: &'a str,
+    path: &str,
+    executable: bool,
+    len: usize,
+    value: Option<[u32; 10]>,
+) -> Result<()> {
+    // A path replacement must not stamp another file as matching the blob.
+    if let Some(stamp) = value {
+        let mode = if executable { 0o100755 } else { 0o100644 };
+        if stamp[6] == mode && stamp[9] as usize == len && fs.index_stat(path)? == Some(stamp) {
+            stats.insert(rel, stamp);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tail<'a> {
+    files: Vec<CheckoutFile<'a>>,
+    bytes: usize,
+}
+
+impl<'a> Tail<'a> {
+    fn finish<T>(
+        &mut self,
+        fs: &impl Fs,
+        stats: &mut index::Stats<'a>,
+        next: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.files.is_empty() {
+            return next();
+        }
+        let (result, stamps) = fs.checkout_during(&self.files, next)?;
+        if stamps.len() != self.files.len() {
+            return Err(Error::Io);
+        }
+        for (file, value) in self.files.drain(..).zip(stamps) {
+            stamp(
+                fs,
+                stats,
+                file.rel,
+                &file.path,
+                file.executable,
+                file.data.len(),
+                value,
+            )?;
+        }
+        self.bytes = 0;
+        Ok(result)
+    }
+}
+
+type Fetch<'a, R> = dyn FnMut(&mut R, &[Oid]) -> Result<Ready> + 'a;
+
+impl<F: Fs> Repository<'_, F> {
+    pub(crate) fn checkout(&mut self, dest: &str, id: Oid) -> Result<()> {
+        self.checkout_received(dest, id, Ready::default(), None)
+    }
+
+    // Decode the tree once and validate the complete path set before creating
+    // any files. A filtered checkout can consume one verified pack at a time.
+    pub(crate) fn checkout_received(
+        &mut self,
+        dest: &str,
+        id: Oid,
+        mut ready: Ready,
+        mut fetch: Option<&mut Fetch<'_, Self>>,
+    ) -> Result<()> {
+        let mut progress = Meter::new(self.fs.clone_progress(), "Reading checkout tree");
+        let files = self.files_at(id)?;
+        let mut source = BTreeMap::new();
+        if fetch.is_some() {
+            let ids = files
+                .values()
+                .filter_map(|&(mode, id)| (mode != 0o160000).then_some(id))
+                .collect();
+            progress.stage("Checking checkout blobs");
+            source = self
+                .packs
+                .get()
+                .ok_or(Error::Invalid("missing clone pack"))?
+                .missing(ids, &mut progress)?
+                .into_iter()
+                .map(|id| (id, None))
+                .collect();
+        }
+        drop(progress);
+        let mut stats = index::Stats::new();
+        let mut tail = Tail::default();
+        let mut previous = "";
+        let mut bytes = MAX_CHECKOUT_BYTES;
+        let mut done = 0;
+        let encoded = self
+            .fs
+            .checkout_with_stats(&join(&self.dir, "config"), |create| {
+                let mut remaining = files
+                    .iter()
+                    .map(|(path, &(mode, id))| (path.as_str(), mode, id));
+                while remaining.len() > 0 {
+                    let count = if fetch.is_some() {
+                        remaining.len().min(MAX_BLOBS)
+                    } else {
+                        remaining.len()
+                    };
+                    let paths = remaining.clone().take(count);
+                    remaining.nth(count - 1);
+                    if let Some(request) = fetch.as_mut() {
+                        let ids: Vec<_> = paths
+                            .clone()
+                            .filter_map(|(_, mode, id)| {
+                                (mode != 0o160000 && source.get(&id) == Some(&None)).then_some(id)
+                            })
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !ids.is_empty() {
+                            drop(ready);
+                            ready = tail.finish(self.fs, &mut stats, || request(self, &ids))?;
+                            let pack = ready.pack.ok_or(Error::Invalid("missing tip pack"))?;
+                            for id in ids {
+                                source.insert(id, Some(pack));
+                            }
+                        }
+                    }
+                    tail.finish(self.fs, &mut stats, || Ok(()))?;
+                    // The writer may overlap only a suffix of regular files
+                    // from the previous pack with the next fetch. Stop at
+                    // every link or submodule and before publishing the index.
+                    let defer = if HOST && remaining.len() > 0 {
+                        paths
+                            .clone()
+                            .rev()
+                            .take(256)
+                            .take_while(|(_, mode, _)| matches!(mode, 0o100644 | 0o100755))
+                            .count()
+                    } else {
+                        0
+                    };
+                    let cutoff = done + count - defer;
+                    let mut progress = Meter::new(self.fs.clone_progress(), "Checking out files");
+                    self.checkout_entries(paths, &ready, &source, &mut |rel, mode, blob| {
+                        progress.count(done, files.len());
+                        done += 1;
+                        for parent in tree::new_parents(rel, previous) {
+                            self.fs.mkdir(&join(dest, parent))?;
+                        }
+                        previous = rel;
+                        let path = join(dest, rel);
+                        if mode == 0o160000 {
+                            return self.fs.mkdir(&path);
+                        }
+                        let data =
+                            crate::worktree::checked_blob(blob.ok_or(Error::Io)?, &mut bytes)?;
+                        if mode == 0o120000 {
+                            self.create_link(dest, rel, &path, data, &files)?;
+                        } else {
+                            let executable = mode == 0o100755;
+                            if done > cutoff && tail.bytes + data.len() <= 4 << 20 {
+                                tail.bytes += data.len();
+                                tail.files.push(CheckoutFile {
+                                    path,
+                                    data: data.to_vec(),
+                                    executable,
+                                    rel,
+                                });
+                            } else {
+                                tail.finish(self.fs, &mut stats, || Ok(()))?;
+                                let value = create(&path, data, executable)?;
+                                stamp(
+                                    self.fs,
+                                    &mut stats,
+                                    rel,
+                                    &path,
+                                    executable,
+                                    data.len(),
+                                    value,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(index::encode_cached(&files, &stats))
+            })?;
+        self.publish("index", &encoded)
+    }
+
+    /// Decode misses on the existing worker pool. A cached ID can appear
+    /// at several paths, each with its own mode and checkout byte charge.
+    fn checkout_entries<'a>(
+        &self,
+        paths: impl ExactSizeIterator<Item = (&'a str, u32, Oid)> + Clone,
+        ready: &Ready,
+        source: &BTreeMap<Oid, Option<Oid>>,
+        visit: &mut impl FnMut(&'a str, u32, Option<&Object>) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH: usize = 256;
+        let mut latest = None;
+        let mut previous = None;
+        let mut pool = None;
+        let origin = |id: &Oid| source.get(id).copied().flatten();
+        let mut entries = paths.peekable();
+        let mut ids = Vec::new();
+        while let Some(&(rel, mode, id)) = entries.peek() {
+            if mode == 0o160000 {
+                visit(rel, mode, None)?;
+                entries.next();
+            } else if let Some(obj) = ready.get(id) {
+                visit(rel, mode, Some(obj))?;
+                entries.next();
+            } else if ready.pack.is_some() && !source.is_empty() && origin(&id) != ready.pack {
+                // A repeated ID can belong to an earlier batch. A server
+                // may also have included a blob with the initial trees.
+                let obj = match origin(&id) {
+                    Some(pack) => {
+                        if !matches!(&previous, Some((hash, _)) if *hash == pack) {
+                            previous = Some((pack, Packs::tip_reader(self, pack)?));
+                        }
+                        previous
+                            .as_mut()
+                            .ok_or(Error::Io)?
+                            .1
+                            .object(id)?
+                            .ok_or(Error::NotFound)?
+                    }
+                    None => self.object(id)?,
+                };
+                visit(rel, mode, Some(&obj))?;
+                entries.next();
+            } else {
+                // Keep the cursor for one response local to this batch.
+                // The original store is still available for unfiltered IDs.
+                if latest.is_none() && !source.is_empty() {
+                    if let Some(hash) = ready.pack {
+                        latest = Some(Repository {
+                            fs: self.fs,
+                            dir: self.dir.clone(),
+                            packs: Packs::tip(self, hash, &ready.offsets)?.into(),
+                            shallow: Default::default(),
+                        });
+                    }
+                }
+                let repo = latest.as_ref().unwrap_or(self);
+                let reader = pool.get_or_insert_with(|| {
+                    (entries.len() >= BATCH)
+                        .then(|| self.fs.batch_reader(repo))
+                        .flatten()
+                });
+                let Some(reader) = reader else {
+                    visit(rel, mode, Some(&repo.object(id)?))?;
+                    entries.next();
+                    continue;
+                };
+                ids.clear();
+                ids.extend(entries.clone().take(BATCH).map_while(|(_, mode, id)| {
+                    (mode != 0o160000
+                        && ready.get(id).is_none()
+                        && (latest.is_none() || origin(&id) == ready.pack))
+                        .then_some(id)
+                }));
+                let mut pending = ids.iter();
+                reader.read(&ids, &mut |blob| {
+                    let (path, mode, id) = entries.next().ok_or(Error::Io)?;
+                    if pending.next() != Some(&id) {
+                        return Err(Error::Io);
+                    }
+                    visit(path, mode, Some(&blob?))
+                })?;
+                if pending.next().is_some() {
+                    return Err(Error::Io);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_results_charge_bytes_and_entries_only_for_blobs() {
+        let mut ready = Ready::default();
+        let blob = Object {
+            kind: Kind::Blob,
+            data: b"blob".to_vec(),
+        };
+        let id = blob.id().unwrap();
+        ready.record(id, &blob);
+        assert_eq!(ready.get(id), None);
+
+        ready.budget = Budget {
+            entries: 2,
+            bytes: 4,
+        };
+        let tree = Object {
+            kind: Kind::Tree,
+            data: Vec::new(),
+        };
+        ready.record(tree.id().unwrap(), &tree);
+        assert_eq!(ready.get(tree.id().unwrap()), None);
+        ready.record(id, &blob);
+        let other = Object {
+            kind: Kind::Blob,
+            data: b"x".to_vec(),
+        };
+        ready.record(other.id().unwrap(), &other);
+        assert_eq!(ready.get(other.id().unwrap()), None);
+
+        let empty = Object {
+            kind: Kind::Blob,
+            data: Vec::new(),
+        };
+        ready.record(empty.id().unwrap(), &empty);
+        assert_eq!(ready.get(empty.id().unwrap()), Some(&empty));
+        assert_eq!(ready.get(id), Some(&blob));
+        assert_eq!(ready.budget.entries, 0);
+        assert_eq!(ready.budget.bytes, 0);
+    }
+}
