@@ -6,7 +6,7 @@ mod table;
 use super::{
     delta, Error, Fs, Kind, Object, Oid, Repository, Result, Vec, DELTA, MAX_DELTAS, PACK,
 };
-use crate::{Entry, PackReader};
+use crate::{progress::Meter, Entry, PackReader};
 use alloc::{collections::BTreeMap, format};
 use scan::{Scan, Source};
 use table::Table;
@@ -30,7 +30,7 @@ struct Forest {
 }
 
 impl Forest {
-    fn scan(input: &mut Scan<'_>, table: &mut Table) -> Result<Self> {
+    fn scan(input: &mut Scan<'_>, table: &mut Table, progress: &mut Meter<'_>) -> Result<Self> {
         let mut nodes: Vec<Node> = Vec::new();
         nodes
             .try_reserve_exact(input.count)
@@ -38,6 +38,10 @@ impl Forest {
         let mut refs = Vec::new();
         let mut offset = 12;
         for i in 0..input.count {
+            // Sample large packs without a clock syscall on every object.
+            if i.is_multiple_of(256) {
+                progress.count("Indexing objects", i, input.count);
+            }
             let record = input.record(offset)?;
             let next = match record.source {
                 Source::Plain(kind) => {
@@ -92,15 +96,27 @@ impl Forest {
         head
     }
 
-    fn resolve(mut self, input: &mut Scan<'_>, table: &mut Table) -> Result<()> {
+    fn resolve(
+        mut self,
+        input: &mut Scan<'_>,
+        table: &mut Table,
+        progress: &mut Meter<'_>,
+    ) -> Result<()> {
         let mut resolved = 0usize;
+        let total = input.count;
+        let mut advance = || {
+            resolved += 1;
+            if resolved.is_multiple_of(256) || resolved == total {
+                progress.count("Resolving objects", resolved, total);
+            }
+        };
         let mut stack = Vec::new();
         for pos in 0..self.nodes.len() {
             let n = self.nodes[pos].next;
             if n & ROOT == 0 {
                 continue;
             }
-            resolved += 1;
+            advance();
             let first = self.children(pos, table.id(n & !ROOT));
             if first == NONE {
                 continue;
@@ -124,7 +140,7 @@ impl Forest {
                 input.recycle(record.bytes);
                 let obj = Object { kind, data };
                 let id = table.define(&obj, offset, record.crc)?;
-                resolved += 1;
+                advance();
                 if node.next != NONE {
                     stack.push((base, node.next, depth));
                 } else {
@@ -154,12 +170,13 @@ fn index(
     file: &mut dyn PackReader,
     roots: &[(Oid, Option<Kind>)],
     incremental: bool,
+    progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
 ) -> Result<(Oid, Table)> {
     let mut scan = Scan::new(file)?;
     let mut table = Table::new(scan.count, incremental)?;
-    let forest = Forest::scan(&mut scan, &mut table)?;
-    forest.resolve(&mut scan, &mut table)?;
+    let forest = Forest::scan(&mut scan, &mut table, progress)?;
+    forest.resolve(&mut scan, &mut table, progress)?;
     verify(table.finish(roots, scan.count)?)?;
     Ok((scan.hash, table))
 }
@@ -222,12 +239,13 @@ pub(crate) fn install(
     temp: &str,
     roots: &[(Oid, Option<Kind>)],
     incremental: bool,
+    progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
 ) -> Result<()> {
     let mut own_temp = true;
     let result = (|| {
         let mut file = repo.fs.open_pack(temp)?;
-        let (hash, table) = index(&mut *file, roots, incremental, verify)?;
+        let (hash, table) = index(&mut *file, roots, incremental, progress, verify)?;
         let size = file.len();
         drop(file);
         let stem = format!("objects/pack/pack-{hash}");
@@ -235,8 +253,17 @@ pub(crate) fn install(
         let idx = repo.path(&format!("{stem}.idx"), false)?;
         let lock = format!("{idx}.lock");
         let count = table.len();
+        let mut written = 0;
         repo.fs
-            .create_pack(&lock, |write| table.write(hash, write))?;
+            .create_pack(&lock, |write| {
+                table.write(hash, &mut |chunk| {
+                    write(chunk)?;
+                    written += chunk.len() as u64;
+                    progress.bytes("Writing index", written);
+                    Ok(())
+                })
+            })
+            .map_err(|e| e.during("writing the pack index"))?;
         let mut own_index = true;
         let publish = (|| {
             match (repo.fs.kind(&idx)?, repo.fs.kind(&path)?) {

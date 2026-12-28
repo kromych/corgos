@@ -25,6 +25,7 @@ pub mod network;
 mod object;
 mod pack;
 mod packed_clone;
+mod progress;
 mod push;
 mod reflog;
 mod refs;
@@ -43,6 +44,7 @@ pub use cli::USAGE;
 use color::Colors;
 pub use dispatch::{execute, execute_with_color, run};
 pub use object::{Kind, Object, Oid, MAX_OBJECT};
+pub use progress::Progress;
 pub use push::PushPolicy;
 pub use refs::Head;
 pub use repository::Repository;
@@ -54,6 +56,8 @@ pub enum Error {
     NotFound,
     Exists,
     Io,
+    IoDuring(&'static str),
+    HttpStatus(u16),
     /// The reader of the command's standard output closed its pipe.
     OutputClosed,
     Invalid(&'static str),
@@ -70,6 +74,14 @@ pub enum Error {
 }
 
 impl Error {
+    /// Keep specific storage and transport errors intact when adding context.
+    pub(crate) fn during(self, stage: &'static str) -> Self {
+        match self {
+            Self::Io => Self::IoDuring(stage),
+            other => other,
+        }
+    }
+
     /// A write can hit either a per-file limit or a storage quota. Only
     /// attribute it to the former when the failed request exceeds that limit.
     pub fn write_quota(offset: i64, bytes: usize, limit: u64) -> Self {
@@ -90,6 +102,8 @@ impl fmt::Display for Error {
             Self::NotFound => f.write_str("file, object or reference not found"),
             Self::Exists => f.write_str("destination or lock already exists"),
             Self::Io => f.write_str("I/O error"),
+            Self::IoDuring(stage) => write!(f, "I/O error while {stage}"),
+            Self::HttpStatus(code) => write!(f, "remote returned HTTP {code}"),
             Self::OutputClosed => f.write_str("standard output pipe closed"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
@@ -160,6 +174,11 @@ pub type PackWriter<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 /// The caller chooses a local root it controls. Repositories must stay
 /// quiescent except for cooperating writers using Git's lockfile protocol.
 pub trait Fs {
+    /// Present only for an interactive clone. Never mix progress into stdout.
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        None
+    }
+
     /// Optional ordered reader for buffered batches on large file-backed packs.
     fn batch_reader(&self, _repo: &Repository<'_, Self>) -> Option<Box<dyn BatchReader>>
     where

@@ -15,7 +15,9 @@ use corgos_abi::posix::{
     EPIPE, EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_SET, SIGPIPE, S_IFDIR,
     S_IFMT, S_IFREG,
 };
-use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result, WorkingEntry};
+use corgos_git::{
+    CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Progress, Result, WorkingEntry,
+};
 use libposix::{self as posix, pprintln};
 
 fn error(code: i32) -> Error {
@@ -180,7 +182,21 @@ impl Local {
     }
 }
 
+impl Progress for Local {
+    fn now_ms(&self) -> u64 {
+        libcorgo::sys::clock_ns() / 1_000_000
+    }
+
+    fn write_status(&self, bytes: &[u8]) -> bool {
+        posix::write(2, bytes) == bytes.len() as isize
+    }
+}
+
 impl Fs for Local {
+    fn clone_progress(&self) -> Option<&dyn Progress> {
+        (posix::isatty(1) && posix::isatty(2)).then_some(self)
+    }
+
     fn absolute(&self, path: &str) -> Result<Option<String>> {
         let cwd = posix::getcwd();
         Ok(Some(if path.starts_with('/') {
@@ -338,7 +354,9 @@ impl Fs for Local {
             .and_then(|_| checked(posix::fsync(fd)))
             .and(checked(posix::close(fd)));
         if result.is_err() {
-            self.remove_file(path)?;
+            // Preserve the transfer failure if removing the incomplete
+            // pack also fails. A later exclusive create still sees the lock.
+            let _ = self.remove_file(path);
         }
         result
     }

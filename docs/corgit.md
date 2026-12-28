@@ -196,7 +196,9 @@ Push compresses individual objects without deltas, omits advertised tips and reu
 
 Advertisements are limited to 2 MiB and 16,384 refs. Clone and fetch stream large packs to disk. A repository can hold up to 64 packs containing 32 GiB of data and 33,554,432 objects in total. Each decoded object can use up to 32 MiB. Indexing needs additional memory proportional to the number of records. Check available space and `ulimit -a` before a large clone. See the [storage limits](../corgos/git/Readme.md#bounds-and-exclusions).
 
-The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS checks for stalled sockets after 15 seconds without progress and gives discovery 45 seconds. The host stops an idle helper after five minutes. CorgOS SSH cannot renegotiate keys during a long session. If the server requires rekeying, use HTTPS for large transfers. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
+On a terminal, a long clone updates one line about once a second. It reports bytes and transfer speed while copying a pack, then object or file counts during indexing and checkout. Redirecting standard output or standard error disables these updates. CorgOS also reports time spent waiting for HTTPS pack data.
+
+The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. CorgOS SSH cannot renegotiate keys during a long session. If the server requires rekeying, use HTTPS for large transfers. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
 
 ## Build and test on the host
 

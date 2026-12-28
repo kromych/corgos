@@ -4,7 +4,7 @@ use super::{
     advertise, pack, verify_boundary, Error, Fs, Kind, Oid, Repository, Result, Storage, Transport,
     UPLOAD,
 };
-use crate::PackWriter;
+use crate::{progress::Meter, PackWriter};
 use alloc::{format, vec::Vec};
 
 const BLOCK: usize = 256 * 1024;
@@ -59,7 +59,7 @@ impl Spool {
         if self.written as u64 > pack::MAX_DISK_BYTES {
             return Err(Error::TooLarge);
         }
-        write(&self.bytes)?;
+        write(&self.bytes).map_err(|e| e.during("writing the incoming pack"))?;
         self.bytes.clear();
         Ok(())
     }
@@ -84,12 +84,21 @@ pub(super) fn receive(
         written: 0,
     };
     let mut started = false;
+    let mut progress = Meter::new(match storage {
+        Storage::NewClone => repo.fs.clone_progress(),
+        Storage::Fetch => None,
+    });
     let result = repo.fs.create_pack(&path, |write| {
         started = true;
         let limit = usize::try_from(pack::MAX_DISK_BYTES).unwrap_or(usize::MAX - header) + header;
+        let mut received = 0;
         peer.exchange_stream(url, UPLOAD, request, limit, &mut |data| {
-            spool.push(data, have, write)
-        })?;
+            spool.push(data, have, write)?;
+            received += data.len() as u64;
+            progress.bytes("Receiving pack", received);
+            Ok(())
+        })
+        .map_err(|e| e.during("receiving the pack"))?;
         if spool.written == 0 {
             spool.base = begin(&mut spool.bytes, have)?;
             Ok(())
@@ -102,23 +111,60 @@ pub(super) fn receive(
         let mut reply = peer.exchange(url, UPLOAD, request, pack::MAX_PACK_BYTES + header)?;
         return Ok(Some((begin(&mut reply, have)?, reply)));
     }
-    result?;
+    result.map_err(|e| {
+        e.during(if started {
+            "flushing the incoming pack"
+        } else {
+            "creating the incoming pack"
+        })
+    })?;
     if spool.written == 0 {
         repo.fs.remove_file(&path)?;
         return Ok(Some((spool.base, spool.bytes)));
     }
-    pack::stream::install(repo, &path, roots, spool.base.is_some(), |missing| {
-        if let Some(id) = spool.base {
-            verify_boundary(repo, id, missing)
-        } else if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(super::MISSING)
-        }
-    })?;
+    pack::stream::install(
+        repo,
+        &path,
+        roots,
+        spool.base.is_some(),
+        &mut progress,
+        |missing| {
+            if let Some(id) = spool.base {
+                verify_boundary(repo, id, missing)
+            } else if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(super::MISSING)
+            }
+        },
+    )
+    .map_err(|e| e.during("indexing the incoming pack"))?;
     repo.packs.take();
     if storage == Storage::NewClone {
-        repo.load_fresh_packs()?;
+        repo.load_fresh_packs()
+            .map_err(|e| e.during("opening the new pack"))?;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_writes_keep_storage_errors_distinct_from_network_errors() {
+        for (source, expected) in [
+            (Error::Io, Error::IoDuring("writing the incoming pack")),
+            (Error::NoSpace, Error::NoSpace),
+            (Error::FileSizeLimit(1024), Error::FileSizeLimit(1024)),
+        ] {
+            let mut spool = Spool {
+                bytes: alloc::vec![1],
+                base: None,
+                written: 0,
+            };
+            let error = spool.flush(&mut |_| Err(source.clone())).unwrap_err();
+            assert_eq!(error.during("receiving the pack"), expected);
+        }
+    }
 }

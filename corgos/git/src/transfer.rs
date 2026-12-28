@@ -1,6 +1,7 @@
 //! Local Git object graph transfers. Metadata, hooks and filesystem entries
 //! from the source checkout are never copied. Only the named objects travel.
 use super::index::{self, MAX_CHECKOUT_BYTES, MAX_NODES};
+use super::progress::Meter;
 use super::{join, text, tree, Error, Fs, Head, Kind, Object, Oid, PushPolicy, Repository, Result};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -56,12 +57,19 @@ impl<F: Fs> Repository<'_, F> {
     /// Iterative traversal bounds the pending work even with deep history.
     /// Type-check repeated edges as well as each object's first occurrence.
     pub(crate) fn transfer(&self, dst: &Self, pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
+        let mut progress = Meter::new(dst.fs.clone_progress());
+        let mut copied = 0;
         self.walk_changes(
             dst,
             None,
             pending,
             |_| false,
-            |_, obj| dst.write_object(obj).map(|_| ()),
+            |_, obj| {
+                dst.write_object(obj)?;
+                copied += obj.data.len() as u64;
+                progress.bytes("Copying objects", copied);
+                Ok(())
+            },
         )
     }
 
@@ -200,11 +208,13 @@ impl<F: Fs> Repository<'_, F> {
         id: Oid,
         create: &mut super::IndexedWriter<'_>,
     ) -> Result<Vec<u8>> {
+        let mut progress = Meter::new(self.fs.clone_progress());
         let files = self.files_at(id)?;
         let mut stats = index::Stats::new();
         let mut previous = "";
         let mut bytes = MAX_CHECKOUT_BYTES;
-        for (rel, &(mode, id)) in &files {
+        for (done, (rel, &(mode, id))) in files.iter().enumerate() {
+            progress.count("Checking out files", done, files.len());
             for parent in tree::new_parents(rel, previous) {
                 self.fs.mkdir(&join(dest, parent))?;
             }

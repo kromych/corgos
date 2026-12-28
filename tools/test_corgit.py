@@ -88,6 +88,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             self.wfile.write((b"4000\r\n" + bytes(16384) + b"\r\n") * 128 + b"1\r\nx\r\n0\r\n\r\n")
+        elif match[1] == "quota" and not discovery:
+            # A server generating a large history may pause beyond the
+            # ordinary 15 s socket timeout before sending its first block.
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            time.sleep(16)
+            for off in range(0, len(response), 65536):
+                chunk = response[off:off + 65536]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode())
+                self.wfile.write(chunk)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
         elif discovery or len(response) > 8 * 1024 * 1024:
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
@@ -292,6 +304,7 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         lines = command(f"corgit clone {url}/quota.git capped || echo REFUSED", timeout=1200)
         diagnostic = b"corgit: write would exceed the 64 MiB file size limit (see ulimit -a)"
         assert b"REFUSED" in lines and diagnostic in lines, lines
+        assert sum(b"Waiting for HTTPS pack data" in line for line in lines) >= 2, lines
         lines = command("sudo dmesg --limits")
         assert any(b"uid=1000 resource=file_bytes limit=67108864 " in line
                    and b"last_comm=corgit" in line.split() for line in lines), lines

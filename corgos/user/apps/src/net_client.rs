@@ -16,17 +16,28 @@ impl TcpStream {
         self.0
     }
 
-    fn wait(&self, events: i16) -> Result<(), HttpError> {
+    fn ready(&self, events: i16, ms: i32) -> Result<bool, HttpError> {
         let mut fds = [PollFd {
             fd: self.0,
             events,
             revents: 0,
         }];
-        if posix::poll_timeout(&mut fds, 15_000) > 0 && fds[0].revents & events != 0 {
-            Ok(())
-        } else {
-            Err(HttpError::IoError)
+        match posix::poll_timeout(&mut fds, ms) {
+            0 => Ok(false),
+            n if n > 0 && fds[0].revents & events != 0 => Ok(true),
+            _ => Err(HttpError::IoError),
         }
+    }
+
+    /// A quiet socket returns None. EOF and socket errors end the transfer.
+    pub fn read_timeout(&self, buf: &mut [u8], ms: i32) -> Result<Option<usize>, HttpError> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        if !self.ready(POLLIN, ms)? {
+            return Ok(None);
+        }
+        usize::try_from(posix::read(self.0, buf)).map(Some).map_err(|_| HttpError::IoError)
     }
 }
 
@@ -38,16 +49,14 @@ impl Drop for TcpStream {
 
 impl HttpStream for TcpStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.wait(POLLIN)?;
-        usize::try_from(posix::read(self.0, buf)).map_err(|_| HttpError::IoError)
+        self.read_timeout(buf, 15_000)?.ok_or(HttpError::IoError)
     }
 
     fn write_all(&mut self, mut buf: &[u8]) -> Result<(), HttpError> {
         while !buf.is_empty() {
-            self.wait(POLLOUT)?;
+            if !self.ready(POLLOUT, 15_000)? {
+                return Err(HttpError::IoError);
+            }
             // One IPC per readiness check. write() retries partial sends internally.
             let n = posix::sendto(self.0, buf, 0, 0);
             if n <= 0 || n as usize > buf.len() {

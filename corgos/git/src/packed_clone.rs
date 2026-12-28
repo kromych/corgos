@@ -4,6 +4,7 @@
 use super::{
     join,
     pack::{check_pair, MAX_DISK_BYTES, MAX_DISK_OBJECTS, MAX_PACKS},
+    progress::Meter,
     require, Entry, Error, Fs, Head, Kind, Oid, PackReader, Repository, Result,
 };
 use alloc::{collections::BTreeSet, format, string::String, vec};
@@ -103,6 +104,7 @@ impl<F: Fs> Repository<'_, F> {
     ) -> Result<()> {
         // A fresh gitdir has no HEAD and no readers. The index goes last.
         self.fs.create_pack(&self.path(name, false)?, |write| {
+            let mut progress = Meter::new(self.fs.clone_progress());
             let mut digest = Sha1::new();
             let end = source.len().checked_sub(20).ok_or(PACK)?;
             let mut pos = 0;
@@ -112,7 +114,8 @@ impl<F: Fs> Repository<'_, F> {
                 digest.update(&buf[..n]);
                 write(&buf[..n])?;
                 pos += n as u64;
-                if pos.is_multiple_of(512 * MIB) {
+                progress.bytes("Copying pack data", pos);
+                if !progress.enabled() && pos.is_multiple_of(512 * MIB) {
                     report(format!("  {} MiB copied\n", pos / MIB).as_bytes())?;
                 }
             }
