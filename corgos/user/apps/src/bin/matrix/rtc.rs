@@ -125,10 +125,19 @@ pub fn discover(
 // Synapse omits the creation event from room-scoped sync for v12 rooms
 // because the event itself has no room_id. Never drop the room filter or
 // import unrelated rooms. Only recover the immutable event from this room's
-// authenticated state, and reject encryption in either response.
+// authenticated state. The protected profile also compares both policies.
 fn complete_create(
     doc: &mut Value,
     room: &str,
+    get: impl FnOnce(&str) -> Result<Value, &'static str>,
+) -> Result<(), &'static str> {
+    complete_create_for(doc, room, false, get)
+}
+
+pub(super) fn complete_create_for(
+    doc: &mut Value,
+    room: &str,
+    protected: bool,
     get: impl FnOnce(&str) -> Result<Value, &'static str>,
 ) -> Result<(), &'static str> {
     if room.contains(':') || room.len() != 44 {
@@ -151,9 +160,28 @@ fn complete_create(
         return Err(LIMIT);
     }
     let mut create = None;
+    let mut confirmed = false;
     for event in events {
         check_room(event, room)?;
         match event["type"].as_str().ok_or(INCOMPLETE)? {
+            "m.room.encryption" if protected => {
+                // The fallback may only confirm the exact policy already
+                // present in state_after. It cannot supply or change it.
+                if confirmed
+                    || event["state_key"] != ""
+                    || redacted(event)
+                    || event["content"]["algorithm"] != "m.megolm.v1.aes-sha2"
+                    || ident(&event["event_id"]).is_none()
+                    || !rows.iter().any(|row| {
+                        row["type"] == "m.room.encryption"
+                            && row["event_id"] == event["event_id"]
+                            && row["content"] == event["content"]
+                    })
+                {
+                    return Err(INCOMPLETE);
+                }
+                confirmed = true;
+            }
             "m.room.encryption" | "m.room.encrypted" => return Err(ENCRYPTED),
             "m.room.create" => {
                 if create.is_some()
@@ -166,6 +194,9 @@ fn complete_create(
             }
             _ => {}
         }
+    }
+    if protected && !confirmed {
+        return Err(INCOMPLETE);
     }
     rows.push(create.ok_or(INCOMPLETE)?.clone());
     Ok(())

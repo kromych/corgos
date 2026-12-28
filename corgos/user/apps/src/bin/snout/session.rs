@@ -4,6 +4,7 @@
 use super::{posix, preview, sys, write_frame, PrivateBytes};
 use alloc::{string::String, vec::Vec};
 use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+use corgos_rtc::protected::{bridge, VerifiedKey};
 
 const CONTROL: i32 = 3;
 use corgos_net::matrix::{Lease, MAX_FRAME as LIMIT, MAX_GRANT, MAX_PEERS};
@@ -22,7 +23,11 @@ pub(super) struct Session {
     jwt: String,
     participants: Vec<String>,
     input: Vec<u8>,
-    toggle: bool,
+    pending: Option<u8>,
+    room: Option<String>,
+    generation: u64,
+    expires: u64,
+    keys: Vec<VerifiedKey>,
 }
 
 impl Drop for Session {
@@ -54,6 +59,22 @@ impl Session {
     // separates printable fields. Newline terminates the message. Deadlines
     // are absolute, so queued updates cannot prolong an abandoned call.
     fn update(&mut self) -> Result<(), &'static str> {
+        if self.input.starts_with(b"key-v1\0") {
+            let auth = bridge::Authority {
+                owner: posix::getppid(),
+                generation: self.generation,
+                expires_ms: self.expires,
+                room: self.room.as_deref().ok_or(INVALID)?,
+                local: &self.identity,
+                peers: &self.participants,
+            };
+            if self.keys.len() >= 8 || !self.lease.active(now()) || !self.lease.owned_by(auth.owner)
+            {
+                return Err(INVALID);
+            }
+            self.keys.push(bridge::parse(&self.input, &auth, now())?);
+            return Ok(());
+        }
         let mut fields = core::str::from_utf8(&self.input)
             .map_err(|_| INVALID)?
             .split('\0');
@@ -64,17 +85,17 @@ impl Session {
                 .ok_or(INVALID)
         };
         let kind = field()?;
+        let first = matches!(kind, "start" | "start-e2ee");
         let owner: u32 = field()?.parse().map_err(|_| INVALID)?;
         let generation: u64 = field()?.parse().map_err(|_| INVALID)?;
         let expires: u64 = field()?.parse().map_err(|_| INVALID)?;
         let clock = now();
-        if !self
-            .lease
-            .accept(owner, generation, kind == "start", expires, clock)
-        {
+        if !self.lease.accept(owner, generation, first, expires, clock) {
             return Err(ENDED);
         }
-        if kind == "start" {
+        self.generation = generation;
+        self.expires = expires;
+        if first {
             let url = field()?;
             let rest = url.strip_prefix("wss://").ok_or(INVALID)?;
             if rest.is_empty()
@@ -95,8 +116,25 @@ impl Session {
             self.url = url.into();
             self.jwt = jwt.into();
             self.identity = field()?.into();
+            if kind == "start-e2ee" {
+                let room = field()?;
+                if !room.starts_with('!') || room.len() > 255 || room.len() < 2 {
+                    return Err(INVALID);
+                }
+                self.room = Some(room.into());
+            }
         } else if kind != "roster" {
             return Err(INVALID);
+        }
+        // A protected one-to-one call cannot silently become a group
+        // call or switch devices under a live camera/microphone lease.
+        if !first && self.room.is_some() {
+            if fields.next() != self.participants.first().map(String::as_str)
+                || fields.next().is_some()
+            {
+                return Err(ENDED);
+            }
+            return Ok(());
         }
         self.participants.clear();
         for peer in fields {
@@ -111,7 +149,7 @@ impl Session {
             }
             self.participants.push(peer.into());
         }
-        if self.participants.is_empty() {
+        if self.participants.is_empty() || (self.room.is_some() && self.participants.len() != 1) {
             return Err(ENDED);
         }
         Ok(())
@@ -123,7 +161,7 @@ impl Session {
         }
         match preview::key(0)? {
             Some(b'q') => return Err(ENDED),
-            Some(b't') => self.toggle = true,
+            Some(key) if self.pending.is_none() => self.pending = Some(key),
             _ => {}
         }
         let mut fds = [PollFd {
@@ -167,8 +205,24 @@ impl Session {
         Err(INVALID)
     }
 
-    pub(super) fn chart_request(&mut self) -> bool {
-        core::mem::take(&mut self.toggle)
+    pub(super) fn protected(&self) -> bool {
+        self.room.is_some()
+    }
+    pub(super) fn deliver_keys(
+        &mut self,
+        rx: &mut corgos_rtc::Receiver,
+    ) -> Result<(), &'static str> {
+        for key in self.keys.drain(..) {
+            rx.install(key, now())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_requested(&self) -> bool {
+        self.pending.is_some() || !self.lease.active(now())
+    }
+    pub(super) fn command(&mut self) -> Option<u8> {
+        self.pending.take()
     }
 
     pub(super) fn active(&mut self) -> bool {
@@ -199,7 +253,12 @@ pub(super) fn receive() -> Result<(), &'static str> {
             }
             session.refresh(80)?;
         }
-        if !write_frame(b"Matrix video   Camera off   Mic muted   [Q] Hang up\nMedia server can access this call\n") {
+        let status:&[u8]=if session.protected() {
+            b"Matrix video   Camera off   Mic muted   [Q] Hang up\nWaiting for verified media keys\n"
+        } else {
+            b"Matrix video   Camera off   Mic muted   [Q] Hang up\nMedia server can access this call\n"
+        };
+        if !write_frame(status) {
             return Err("cannot display call status");
         }
         super::rtc::run(&mut session)

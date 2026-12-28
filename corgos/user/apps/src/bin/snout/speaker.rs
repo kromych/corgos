@@ -12,14 +12,44 @@ pub(super) struct Speaker {
     check: u64,
     scratch: alloc::vec::Vec<i16>,
     pub frames: u64,
+    /// All transitions to empty reported by the playback driver.
+    pub drains: u64,
+    /// Discontinuities with consecutive sequence numbers and skipped audio.
+    pub dtx: u64,
     pub underruns: u64,
+    pending_drain: bool,
 }
 
 impl Speaker {
+    /// Half duplex until we can measure acoustic echo and route headsets.
+    pub fn suspend(&mut self, rx: &mut Receiver, ms: u64) {
+        self.stream = None;
+        self.status = None;
+        self.pending_drain = false;
+        if let Some(buffer) = rx.sound.as_mut() {
+            for _ in 0..8 {
+                if buffer.pop(ms).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, status: posix::AudioStatus) {
+        let drains = status
+            .underruns
+            .saturating_sub(self.status.map_or(0, |s| s.underruns));
+        self.drains += drains;
+        self.underruns += drains;
+        self.pending_drain |= drains != 0;
+        self.status = Some(status);
+    }
+
     fn pump(&mut self, rx: &mut Receiver, now: u64) -> Result<(), i32> {
         let Some(buffer) = &mut rx.sound else {
             self.stream = None;
             self.status = None;
+            self.pending_drain = false;
             return Ok(());
         };
         if self.failed || now < self.check {
@@ -27,19 +57,26 @@ impl Speaker {
         }
         self.check = now + 5;
         if let Some(sink) = &mut self.stream {
-            self.status = Some(sink.status()?);
+            let status = sink.status()?;
+            self.observe(status);
         }
-        // Batch adjacent 20 ms blocks into one IPC. At most 80 ms queued
-        // leaves room for an entire last block under the 120 ms sink limit.
+        // Batch adjacent blocks into one IPC, including at most 120 ms
+        // across the driver, pending DMA and this write.
         self.scratch.clear();
         let queued = self.status.map_or(0, |s| s.queued_frames);
+        let before = buffer.stats.dtx;
+        let mut resumed = false;
         for _ in 0..8 {
-            if queued + self.scratch.len() / 2 >= 3840 {
+            let Some(block) = buffer.pop_for_sink(now, queued + self.scratch.len() / 2) else {
                 break;
-            }
-            let Some(block) = buffer.pop(now) else { break };
+            };
+            let first = self.scratch.is_empty();
             self.scratch.extend_from_slice(block);
+            if first {
+                resumed = buffer.stats.dtx != before;
+            }
         }
+        self.dtx += buffer.stats.dtx - before;
         if !self.scratch.is_empty() {
             if self.stream.is_none() {
                 self.stream = Some(posix::AudioStream::open()?);
@@ -51,18 +88,28 @@ impl Speaker {
             match result {
                 Ok(status) => {
                     self.frames += (self.scratch.len() / 2) as u64;
-                    self.status = Some(status);
+                    self.observe(status);
+                    // A drain is a genuine underrun unless the next decoded
+                    // RTP packet proves the sender intentionally skipped time.
+                    if self.pending_drain && resumed {
+                        self.underruns -= 1;
+                    }
+                    self.pending_drain = false;
                 }
                 Err(e) if e == -EAGAIN => {}
                 Err(e) => return Err(e),
             }
+        } else if queued == 0 && self.pending_drain {
+            // Release an empty sink during silence. Polling status alone
+            // never renews the lease. Reopen only with a fresh batch.
+            self.stream = None;
+            self.status = None;
         }
         if let Some(s) = self.status {
-            self.underruns = s.underruns;
             self.check = now
                 + (s.queued_frames as u64 / 48)
-                    .saturating_sub(55)
-                    .clamp(3, 20);
+                    .saturating_sub(90)
+                    .clamp(3, 12);
         }
         Ok(())
     }

@@ -20,6 +20,9 @@ mod control;
 #[cfg(feature = "matrix-device")]
 #[path = "device.rs"]
 pub mod device;
+#[cfg(feature = "matrix-device")]
+#[path = "secure.rs"]
+pub mod secure;
 #[path = "worker.rs"]
 mod worker;
 

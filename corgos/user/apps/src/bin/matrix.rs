@@ -25,13 +25,14 @@ mod rtc;
 #[path = "social/text.rs"]
 mod text;
 
-const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | calls ROOM_ID | join ROOM_ID | wait ROOM_ID | start ROOM_ID
+const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID
+       matrix HOST --token FILE calls|join|wait|start ROOM_ID
        matrix --file FILE [calls ROOM_ID]
-Calls lists one MatrixRTC snapshot without joining or starting media.
-Join receives video on the local console with a dedicated Matrix device.
-Wait for a room call or start one with one other joined user. Camera and mic stay off.
-Use a private access token file. Send reads one text line from stdin.
-Only unencrypted rooms support sending. No redirects or homeserver discovery.";
+Use a private token file. Send reads one text line for an unencrypted room.
+Calls lists an unencrypted snapshot without joining. Join on the local console.
+Wait for a call or start one with the other user in a two-person room.
+Camera off and mic muted at entry. T toggles a generated chart. Q hangs up.
+No redirects or homeserver discovery.";
 
 fn read_message() -> Result<String, &'static str> {
     let mut input = input::Input::new();
@@ -100,6 +101,8 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
     #[cfg(not(feature = "matrix-device"))]
     let auth = request::bearer(file)?;
     let path = match cmd {
+        #[cfg(feature = "matrix-device")]
+        ["join-secure", dir, id] => return rtc::join::secure::run(server, id, &auth, dir),
         ["rooms"] => String::from("/_matrix/client/v3/joined_rooms"),
         ["read", id] => format!("{}/messages?dir=b&limit=20", matrix::room_path(id)?),
         ["send", id] => return send(server, id, &auth),

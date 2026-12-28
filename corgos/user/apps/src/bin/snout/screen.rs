@@ -54,17 +54,28 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
     rgb_to_xterm256(r, g, b)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Controls {
+    pub chart: bool,
+    pub camera: bool,
+    pub mic: bool,
+    pub prompt: bool,
+    pub ready: bool,
+    pub voice: bool,
+}
 #[derive(Clone, Copy)]
 pub(crate) enum View {
     Preview,
     Receive,
     Matrix { chart: Option<bool> },
+    Protected(Controls),
     Duplex { fps: u32, encrypted: bool },
 }
 
 #[derive(Default)]
 pub(super) struct Screen {
     rate: Option<u32>,
+    secure: Option<Controls>,
     chart: Option<bool>,
     size: (usize, usize, usize, usize),
     raster: (usize, usize),
@@ -105,7 +116,7 @@ impl Screen {
         view: View,
         mut write_frame: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), &'static str> {
-        if matches!(view, View::Matrix { .. }) && cols < 56 {
+        if matches!(view, View::Matrix { .. } | View::Protected(_)) && cols < 56 {
             return Err("Matrix video needs 56 columns");
         }
         if cols <= CONTROLS.len() || rows < 6 {
@@ -117,14 +128,23 @@ impl Screen {
         } else {
             None
         };
-        if size != self.size || self.chart != chart {
+        let secure = if let View::Protected(c) = view {
+            Some(c)
+        } else {
+            None
+        };
+        if size != self.size || self.chart != chart || self.secure != secure {
+            self.secure = secure;
             self.chart = chart;
             self.size = size;
             self.raster = fit(
                 pic,
                 cols,
                 rows,
-                matches!(view, View::Duplex { .. } | View::Matrix { .. }),
+                matches!(
+                    view,
+                    View::Duplex { .. } | View::Matrix { .. } | View::Protected(_)
+                ),
                 info,
             );
             self.rate = None;
@@ -146,14 +166,44 @@ impl Screen {
                     pic.width, pic.height
                 );
             }
-            if matches!(view, View::Matrix { .. }) {
+            if let Some(c) = secure {
+                let cam = if c.camera {
+                    "\x1b[1;31mCAM ON\x1b[0m"
+                } else {
+                    "Camera off"
+                };
+                let mic = if c.mic {
+                    "\x1b[1;31mMIC ON\x1b[0m"
+                } else {
+                    "Mic muted"
+                };
+                let _ = write!(self, "  {cam}  {mic}");
+            } else if matches!(view, View::Matrix { .. }) {
                 let _ = write!(self, "   Camera off   Mic muted");
             }
             if cols >= 48 && matches!(view, View::Preview) {
                 let _ = write!(self, "   60 s preview");
             }
             if !matches!(view, View::Duplex { .. }) {
-                let controls = if matches!(view, View::Matrix { .. }) {
+                let controls = if let Some(c) = secure {
+                    if c.prompt {
+                        "End-to-end encrypted  Share camera for 60 s? [y/N] [Q]"
+                    } else if !c.ready {
+                        "End-to-end encrypted    [Q] Hang up"
+                    } else if c.camera && c.voice {
+                        "End-to-end encrypted  [C] Stop camera  [M] Mic  [Q]"
+                    } else if c.camera {
+                        "End-to-end encrypted  [C] Stop camera  [Q] Exit"
+                    } else if c.chart && c.voice {
+                        "End-to-end encrypted [T] Pause [C] Camera [M] Mic [Q]"
+                    } else if c.chart {
+                        "End-to-end encrypted [T] Pause [C] Camera [Q] Exit"
+                    } else if c.voice {
+                        "End-to-end encrypted [T] Chart [C] Camera [M] Mic [Q]"
+                    } else {
+                        "End-to-end encrypted [T] Chart [C] Camera [Q] Exit"
+                    }
+                } else if matches!(view, View::Matrix { .. }) {
                     match (chart, cols) {
                         (Some(true), 72..) => {
                             "Media server can access this call   [T] Pause test chart   [Q] Hang up"

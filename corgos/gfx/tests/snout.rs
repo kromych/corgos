@@ -350,3 +350,44 @@ fn matrix_video_keeps_transport_and_capture_status_visible() {
         )
         .is_err());
 }
+
+#[test]
+fn protected_video_repaints_consent_and_capture_indicators() {
+    let mut screen = screen::Screen::default();
+    let picture = Picture {
+        width: 4,
+        height: 4,
+        pixels: vec![0; 16],
+    };
+    let mut c = screen::Controls {
+        ready: true,
+        voice: true,
+        ..Default::default()
+    };
+    for stage in 0..5 {
+        c.prompt = stage == 1;
+        c.camera = stage == 2;
+        c.mic = stage == 3;
+        let mut output = Vec::new();
+        screen
+            .draw(
+                &picture,
+                "Snout  Matrix  VP8",
+                (56, 20),
+                &Default::default(),
+                screen::View::Protected(c),
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        assert!(s.contains("End-to-end encrypted"));
+        assert_eq!(s.contains("CAM ON"), c.camera);
+        assert_eq!(s.contains("Camera off"), !c.camera);
+        assert_eq!(s.contains("MIC ON"), c.mic);
+        assert_eq!(s.contains("Mic muted"), !c.mic);
+        assert_eq!(s.contains("Share camera for 60 s?"), c.prompt);
+    }
+}

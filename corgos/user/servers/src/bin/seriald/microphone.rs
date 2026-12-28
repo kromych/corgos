@@ -13,6 +13,7 @@ pub(super) struct Prompt {
     matched: usize,
     answer: Option<bool>,
     active: bool,
+    interrupted: bool,
 }
 
 impl TtyMux {
@@ -28,6 +29,10 @@ impl TtyMux {
             return false;
         }
         for b in raw.drain(..) {
+            if matches!(b, b'q' | b'Q' | 3 | 4 | 27) {
+                p.interrupted = true;
+                p.answer = Some(false);
+            }
             if p.answer.is_some() {
                 continue;
             }
@@ -79,6 +84,7 @@ impl TtyMux {
                 matched: 0,
                 answer: None,
                 active: false,
+                interrupted: false,
             });
             self.esc_meta_pending = false;
             let text = alloc::format!(
@@ -94,6 +100,9 @@ impl TtyMux {
         }
         if now >= prompt.expires {
             return Err(-ETIMEDOUT);
+        }
+        if prompt.interrupted {
+            return Err(-corgos_abi::posix::EINTR);
         }
         match prompt.answer {
             None => Err(-EAGAIN),

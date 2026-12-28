@@ -24,13 +24,13 @@ def exercise(arch: str, program: Path):
         try:
             guest.login()
             closed()
-            for mode in ["deny", "idle", "exit", "switch"]:
+            for mode in ["deny", "cancel", "idle", "exit", "switch"]:
                 guest.send(f"miccheck {mode}")
                 challenge = guest.expect(b"any other key to deny: ", 8)
                 digits = re.search(rb"Type ([0-9]{4}) then Enter", challenge)
                 if not digits or b"[MIC ON]" in challenge:
                     raise RuntimeError(f"bad microphone prompt: {challenge[-450:]!r}")
-                guest.send("N" if mode == "deny" else digits[1].decode())
+                guest.send({"deny": "N", "cancel": "q"}.get(mode, digits[1].decode()))
                 if mode == "switch":
                     first = guest.expect(b"miccheck five synthetic blocks", 5)
                     if b"[MIC ON]" not in first:
@@ -45,7 +45,7 @@ def exercise(arch: str, program: Path):
                     guest.expect(b"miccheck five synthetic blocks", 5)
                 output = guest.expect(guest.prompt, 8)
                 if b"miccheck passed" not in output or (mode != "switch" and
-                        (b"[MIC ON]" in output) != (mode != "deny")):
+                        (b"[MIC ON]" in output) != (mode not in ("deny", "cancel"))):
                     raise RuntimeError(f"miccheck {mode}: {output[-650:]!r}")
                 closed()
                 print(f"miccheck {mode} passed", flush=True)

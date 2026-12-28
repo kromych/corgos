@@ -10,10 +10,16 @@ mod enroll;
 mod private;
 
 pub const HELP: &str = "       matrix HOST device DIR login @USER:SERVER | logout
-       matrix HOST [--token FILE] device DIR init | show | renew | verify|forget @USER:SERVER DEVICE
+       matrix HOST [--token FILE] device DIR init|show|renew
+       matrix HOST [--token FILE] device DIR verify|forget @USER:SERVER DEVICE
+       matrix HOST --token FILE join-secure DIR ROOM_ID
 Login creates a dedicated session in a new private directory. Use --token DIR/session
 for ordinary Matrix commands. Init publishes this device's public keys.
-Verify only after independently comparing the peer's fingerprints.";
+Verify only after independently comparing the peer's fingerprints.
+Join-secure requires one verified Element peer in an encrypted room.
+C then Y shares MJPEG camera video for up to 60 s. C stops it.
+M requests half-duplex mic for up to 60 s. Enter seriald's fresh four-digit code.
+M again mutes and releases the mic.";
 
 const LOGIN: &str = "/_matrix/client/v3/login";
 const LOGOUT: &str = "/_matrix/client/v3/logout";
@@ -26,7 +32,7 @@ const CANCELLED: &str = "device operation cancelled";
 const SESSION: &str = "expected a private dedicated Matrix session";
 const ACCOUNT: &str = "Matrix login identity mismatch";
 
-fn confirm(prompt: &str) -> Result<()> {
+pub(super) fn confirm(prompt: &str) -> Result<()> {
     control::keyboard(|| {
         control::clear_input()?;
         pprint!("{prompt} [y/N] ");
@@ -102,7 +108,7 @@ fn login_body(user: &str) -> Result<Secret> {
     })
 }
 
-fn identity(client: &Client<'_>) -> Result<Account> {
+pub(super) fn identity(client: &Client<'_>) -> Result<Account> {
     Account::parse(&client.fetch(WHOAMI, true)?)
 }
 
@@ -147,8 +153,20 @@ fn login(server: &str, dir: &str, user: &str) -> Result<String> {
         server,
         auth: &auth,
     };
-    if user != account.user || identity(&client)? != account {
+    if user != account.user {
         return Err(ACCOUNT);
+    }
+    match identity(&client) {
+        Ok(actual) if actual == account => (),
+        Ok(_) => return Err(ACCOUNT),
+        Err(error) => {
+            // This bearer came from the password login just completed, never
+            // from an external file. Avoid orphaning a new device on failure.
+            if revoke(&client).is_err() {
+                return Err("login unconfirmed, check the new device on the homeserver");
+            }
+            return Err(error);
+        }
     }
     let path = format!("{dir}/session");
     let saved = (|| {
@@ -224,11 +242,11 @@ pub fn provision(server: &str, auth: &str, dir: &str, cmd: &[&str]) -> Result<St
     manage(&client, &account, dir, cmd)
 }
 
-fn message(error: Error) -> &'static str {
+pub(super) fn message(error: Error) -> &'static str {
     error.message()
 }
 
-fn query(client: &Client<'_>, peer: &Account) -> Result<Option<VerifiedDevice>> {
+pub(super) fn query(client: &Client<'_>, peer: &Account) -> Result<Option<VerifiedDevice>> {
     let doc = client.post(
         QUERY,
         &json!({"device_keys":{&peer.user:[peer.device]},"timeout":4000}),
@@ -238,7 +256,7 @@ fn query(client: &Client<'_>, peer: &Account) -> Result<Option<VerifiedDevice>> 
         .transpose()
 }
 
-fn matches_local(peer: &VerifiedDevice, local: &Device) -> bool {
+pub(super) fn matches_local(peer: &VerifiedDevice, local: &Device) -> bool {
     peer.ed25519() == local.ed25519() && peer.curve25519() == local.curve25519()
 }
 

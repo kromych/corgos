@@ -24,6 +24,10 @@ fn test(mode: &str) -> Result<(), i32> {
         ..IpcMsg::default()
     };
     check!(sys::ipc_call_timeout(CAP_AUDIO_ENDPOINT, &req, 20_000_000).is_err());
+    if mode == "cancel" {
+        check!(Microphone::open().err() == Some(-EINTR));
+        return Ok(());
+    }
     if mode == "deny" {
         check!(Microphone::open().err() == Some(-EACCES));
         return Ok(());

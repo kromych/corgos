@@ -1,8 +1,10 @@
-//! Foreground MatrixRTC session. The media task never opens a
-//! camera or microphone. It receives only a scoped SFU grant on a private pipe.
+//! Foreground MatrixRTC session. The control worker lends a scoped SFU
+//! grant and authenticated roster on a private pipe. Media stays local.
+#[path = "outgoing.rs"]
+mod outgoing;
 use super::{
     posix,
-    screen::{Screen, View},
+    screen::{Controls, Screen, View},
     session::Session,
     sys, write_frame, PrivateBytes,
 };
@@ -88,7 +90,7 @@ impl Output for Pipes {
     }
 }
 
-fn show(rx: &mut Receiver, screen: &mut Screen, sending: bool) -> Result<()> {
+fn show(rx: &mut Receiver, screen: &mut Screen, controls: Controls) -> Result<()> {
     let size = posix::tty_size(1).ok_or("cannot read console size")?;
     let (width, height) = rx.last_size.ok_or("missing video frame")?;
     let mut pic = Picture {
@@ -101,8 +103,12 @@ fn show(rx: &mut Receiver, screen: &mut Screen, sending: bool) -> Result<()> {
         "Snout  Matrix  VP8",
         size,
         &sys::sysinfo().unwrap_or_default(),
-        View::Matrix {
-            chart: rx.can_publish().then_some(sending),
+        if rx.protected() {
+            View::Protected(controls)
+        } else {
+            View::Matrix {
+                chart: rx.can_publish().then_some(controls.chart),
+            }
         },
         write_frame,
     );
@@ -118,16 +124,21 @@ pub(super) struct Summary {
     duplicates: u32,
     audio_frames: u64,
     underruns: u64,
+    dtx: u64,
+    drains: u64,
+    sent: u32,
+    blocks: u32,
+    rejected: u32,
 }
 impl Summary {
     pub(super) fn report(self) {
-        posix::pprintln!("snout: Matrix call ended  decoded={} displayed={} dropped={} duplicates={} audio_frames={} underruns={}",
-            self.decoded,self.shown,self.loss,self.duplicates,self.audio_frames,self.underruns);
+        posix::pprintln!("snout: Matrix call ended  decoded={} displayed={} dropped={} duplicates={} audio_frames={} underruns={} dtx={} drains={} video_sent={} voice_blocks={} rejected={}",
+            self.decoded,self.shown,self.loss,self.duplicates,self.audio_frames,self.underruns,self.dtx,self.drains,self.sent,self.blocks,self.rejected);
     }
 }
 
 fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<Summary> {
-    let mut chart: Option<Chart> = None;
+    let mut outgoing = outgoing::Outgoing::default();
     let mut speaker = super::speaker::Speaker::default();
     let mut due: Option<u64> = None;
     let mut screen = Screen::default();
@@ -150,6 +161,7 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
     let mut warned = false;
     let mut last = now();
     while session.active() {
+        session.deliver_keys(rx)?;
         if rx.selected().is_some_and(|id| !session.allows(id)) {
             return Err("Matrix participant left");
         }
@@ -164,22 +176,31 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
         if rx.decoded > 0 && now().saturating_sub(last) > 5000 {
             return Err("video stalled");
         }
-        if session.chart_request() && rx.can_publish() && rx.decoded > 0 {
-            if let Some(c) = &mut chart {
-                if rx.can_pause() {
-                    rx.pause_chart(c.sending, pipes)?;
-                    c.sending = !c.sending;
-                    due = Some(now());
-                }
-            } else {
-                chart = Some(Chart::start(rx, pipes)?);
-                due = Some(now());
+        let was_prompting = outgoing.prompting();
+        let prev = outgoing.controls(rx);
+        outgoing.input(session.command(), rx, pipes)?;
+        let controls = outgoing.controls(rx);
+        if prev != controls && !outgoing.prompting() && rx.decoded > 0 {
+            show(rx, &mut screen, controls)?;
+        }
+        if outgoing.silence() {
+            speaker.suspend(rx, now());
+        } else {
+            speaker.update(rx, now());
+        }
+        outgoing.drive(session, rx, pipes, &mut udp)?;
+        if was_prompting && !outgoing.prompting() {
+            screen = Screen::default();
+            due = Some(now());
+        }
+        // A capture callback may have observed Q, foreground loss or a
+        // roster change. Do not drain a pending burst after cancellation.
+        if session.stop_requested() {
+            if !session.active() {
+                break;
             }
+            continue;
         }
-        if let Some(c) = &mut chart {
-            c.drive(rx, pipes, &mut udp)?;
-        }
-        speaker.update(rx, now());
         rx.tick(now(), pipes)?;
         let buffered = pipes.tls.has_buffered_data();
         if posix::poll_timeout(
@@ -235,11 +256,17 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
                 due = Some(due.unwrap_or(u64::MAX).min(ms + delay));
             }
         }
-        if due.is_some_and(|t| now() >= t) {
+        if outgoing.prompting() {
+            // seriald exclusively owns the one-shot physical challenge.
+            due = None;
+            if rx.decoded > 0 {
+                last = now();
+            }
+        } else if due.is_some_and(|t| now() >= t) {
             if !session.active() || !rx.selected().is_some_and(|id| session.allows(id)) {
                 break;
             }
-            show(rx, &mut screen, chart.as_ref().is_some_and(|c| c.sending))?;
+            show(rx, &mut screen, outgoing.controls(rx))?;
             due = None;
             shown += 1;
             last = now();
@@ -253,6 +280,11 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
         duplicates,
         audio_frames: speaker.frames,
         underruns: speaker.underruns,
+        dtx: speaker.dtx,
+        drains: speaker.drains,
+        sent: outgoing.sent,
+        blocks: outgoing.blocks,
+        rejected: rx.rejected,
     })
 }
 
@@ -290,6 +322,15 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
     pipes.signal(&request.0)?;
     drop(request);
     let mut rx = Receiver::new(ws, local, remote, now(), sys::random_bytes)?;
+    if session.protected() {
+        rx.protect(
+            session.identity(),
+            session
+                .participants()
+                .first()
+                .ok_or("expected protected participant")?,
+        )?;
+    }
     let result = watch(session, &mut rx, &mut pipes);
     write_frame(b"\x1b[0m\x1b[H\x1b[2J");
     let _ = rx.leave(&mut pipes);
@@ -301,72 +342,4 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
 #[no_mangle]
 extern "C" fn exit(status: i32) -> ! {
     posix::exit(status)
-}
-
-// The chart is generated from scratch. The publisher has no reference to
-// camera pixels, received pictures or application display buffers.
-struct Chart {
-    encoder: corgos_rtc::encode::Encoder,
-    pixels: alloc::vec::Vec<u32>,
-    data: alloc::vec::Vec<u8>,
-    sending: bool,
-    due: u64,
-    count: usize,
-}
-impl Chart {
-    fn start(rx: &mut Receiver, pipes: &mut Pipes) -> Result<Self> {
-        let sock = posix::UdpSocket::bind_for_tcp(pipes.tls.inner().tcp.fd(), 0)
-            .map_err(|_| "cannot bind publisher socket")?;
-        let local = sock
-            .local_addr()
-            .map_err(|_| "cannot query publisher address")?;
-        let encoder = corgos_rtc::encode::Encoder::new(320, 240, 15, 240)?;
-        pipes.publisher = Some(sock);
-        rx.start_chart(local, now(), pipes)?;
-        Ok(Self {
-            encoder,
-            pixels: vec![0; 320 * 240],
-            data: alloc::vec::Vec::new(),
-            sending: true,
-            due: 0,
-            count: 0,
-        })
-    }
-    fn drive(&mut self, rx: &mut Receiver, pipes: &mut Pipes, packet: &mut Datagram) -> Result<()> {
-        for _ in 0..8 {
-            let sock = pipes.publisher.as_mut().ok_or("missing publisher socket")?;
-            match sock.try_recv_from(&mut packet.0) {
-                Ok((n, ip, port)) => {
-                    rx.publisher_packet((ip, port), &mut packet.0[..n], now(), pipes)?
-                }
-                Err(e) if e == -EAGAIN => break,
-                Err(e) if e == -EMSGSIZE => continue,
-                Err(_) => return Err("publisher receive failed"),
-            }
-        }
-        let ms = now();
-        if !self.sending || ms < self.due {
-            return Ok(());
-        }
-        let Some(force) = rx.request_frame() else {
-            return Ok(());
-        };
-        let phase = (self.count / 6) % 3;
-        self.pixels.fill([0xdd0000, 0x00dd00, 0x0000dd][phase]);
-        let x = self.count * 4 % 300;
-        for row in self.pixels.as_chunks_mut::<320>().0.iter_mut().skip(192) {
-            row[x..x + 16].fill(0x00ffffff);
-        }
-        self.encoder.encode(
-            &self.pixels,
-            force || self.count.is_multiple_of(30),
-            &mut self.data,
-        )?;
-        if !self.data.is_empty() {
-            rx.queue_chart(&self.data, ms)?;
-        }
-        self.count = self.count.wrapping_add(1);
-        self.due = ms + 67;
-        Ok(())
-    }
 }

@@ -398,3 +398,8 @@ fn matrix_queries_require_complete_matching_responses() {
     assert!(enroll::count(&json!({"one_time_key_counts":{"signed_curve25519":-1}})).is_err());
     assert!(enroll::count(&json!({})).is_err());
 }
+
+#[path = "../../user/apps/src/bin/matrix/protection.rs"]
+mod protection;
+#[path = "social/protected.rs"]
+mod protected_tests;

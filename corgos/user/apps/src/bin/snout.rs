@@ -130,9 +130,19 @@ fn usage() {
     pprintln!("       snout --receive PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID");
+    #[cfg(feature = "matrix-device")]
+    pprintln!("       snout --matrix-join-secure HOST[:PORT] --token FILE DIR ROOM_ID");
     pprintln!("       snout --matrix-calls --file SYNC_FILE ROOM_ID");
     pprintln!("       snout --matrix-join|--matrix-start|--matrix-wait HOST[:PORT] --token FILE ROOM_ID");
-    pprintln!("Matrix video requires the local console. Camera off, mic muted.");
+    pprintln!("Matrix video requires the local console. Camera off and mic muted at entry.");
+    pprintln!("T toggles a generated chart in either mode when available. Q hangs up.");
+    #[cfg(feature = "matrix-device")]
+    {
+        pprintln!("Verified protected calls only (see matrix --help)");
+        pprintln!("C then Y shares MJPEG camera video for up to 60 s. C stops it.");
+        pprintln!("M requests half-duplex mic for up to 60 s. Type seriald's fresh four-digit");
+        pprintln!("code then Enter. M again mutes and releases the mic.");
+    }
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
     pprintln!("For two-way video use --answer and --call. Q hangs up.");
     pprintln!("Always verify the other device's SHA-256 fingerprint first.");
@@ -165,6 +175,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
         [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
         [opt] if camera == (0, 0) && opt == "--matrix-receive" => session::receive(),
+        #[cfg(feature = "matrix-device")]
+        [opt, host, token, file, dir, room] if camera == (0, 0) && token == "--token"
+            && opt == "--matrix-join-secure" =>
+        {
+            posix::execve("/bin/matrix", &["matrix", host, "--token", file, "join-secure", dir, room]);
+            Err("cannot start Matrix client")
+        }
         [opt, host, token, file, room] if camera == (0, 0) && token == "--token"
             && matches!(opt.as_str(), "--matrix-join" | "--matrix-start" | "--matrix-wait" | "--matrix-calls") =>
         {

@@ -67,13 +67,27 @@ impl Worker {
         start: Option<(&str, &str)>,
         expires: u64,
     ) -> Result<()> {
+        self.roster(target, start, None, expires)
+    }
+
+    pub(super) fn roster(
+        &self,
+        target: &Target,
+        start: Option<(&str, &str)>,
+        protected_room: Option<&str>,
+        expires: u64,
+    ) -> Result<()> {
         let clock = now();
         let expires = expires.min(clock + MAX_LEASE_MS);
         if expires <= clock {
             return Err("Matrix session expired");
         }
         let mut packet = Secret(String::with_capacity(MAX_FRAME + 1));
-        let op = if start.is_some() { "start" } else { "roster" };
+        let op = match (start, protected_room) {
+            (Some(_), Some(_)) => "start-e2ee",
+            (Some(_), None) => "start",
+            (None, _) => "roster",
+        };
         write!(
             packet.0,
             "{op}\0{}\0{}\0{expires}",
@@ -95,10 +109,42 @@ impl Worker {
             append(&target.service.signal)?;
             append(jwt)?;
             append(identity)?;
+            if let Some(room) = protected_room {
+                append(room)?;
+            }
         }
         for peer in target.peers.keys() {
             append(peer)?;
         }
+        self.write(packet)
+    }
+
+    #[cfg(feature = "matrix-device")]
+    pub(super) fn key(&self, fields: [&str; 9], expires: u64) -> Result<()> {
+        if expires <= now() {
+            return Err(STOP);
+        }
+        let mut packet = Secret(String::with_capacity(2049));
+        write!(
+            packet.0,
+            "key-v1\0{}\0{}\0{expires}",
+            self.owner, self.generation
+        )
+        .map_err(|_| LIMIT)?;
+        for field in fields {
+            if field.is_empty()
+                || !field.bytes().all(|b| b.is_ascii_graphic())
+                || packet.len() + field.len() + 1 > 2048
+            {
+                return Err(LIMIT);
+            }
+            packet.0.push('\0');
+            packet.0.push_str(field);
+        }
+        self.write(packet)
+    }
+
+    fn write(&self, mut packet: Secret) -> Result<()> {
         packet.0.push('\n');
         let mut fds = [PollFd {
             fd: self.fd,

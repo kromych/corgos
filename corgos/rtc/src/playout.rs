@@ -12,6 +12,9 @@ const STALE_MS: u64 = 160;
 const FRAMES_PER_MS: u64 = 48;
 const MAX_GAP: u32 = 60 * 48;
 const BLOCK: usize = 960 * opus::CHANNELS;
+// The foreground audio service admits 120 ms, including the last 20 ms
+// block. A single delayed video frame can take 80-90 ms on a busy guest.
+const SINK_LEAD: usize = 100 * FRAMES_PER_MS as usize;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
@@ -19,12 +22,14 @@ pub struct Stats {
     pub concealed: u64,
     pub dropped: u64,
     pub resets: u64,
+    pub dtx: u64,
 }
 
 struct Packet {
     seq: u16,
     timestamp: u32,
     received: u64,
+    frames: usize,
     bytes: Vec<u8>,
 }
 
@@ -40,6 +45,9 @@ pub struct Buffer {
     start: u64,
     delay: u64,
     cursor: Option<Cursor>,
+    // Keep only sequence and timestamp across idle periods. With no packets
+    // lost, skipped samples identify discontinuous transmission (DTX).
+    expected: Option<(u16, u32)>,
     pcm: Vec<i16>,
     offset: usize,
     end: usize,
@@ -58,6 +66,7 @@ impl Buffer {
             packets: VecDeque::with_capacity(MAX_PACKETS),
             start: 0,
             cursor: None,
+            expected: None,
             pcm: vec![0; opus::MAX_FRAMES * opus::CHANNELS],
             offset: 0,
             end: 0,
@@ -94,11 +103,14 @@ impl Buffer {
             .cursor
             .as_ref()
             .is_some_and(|c| (seq.wrapping_sub(c.seq) as i16) < 0);
-        if late || self.packets.iter().any(|p| p.seq == seq) || opus::packet_frames(packet).is_err()
-        {
+        if late || self.packets.iter().any(|p| p.seq == seq) {
             self.stats.dropped += 1;
             return false;
         }
+        let Ok(frames) = opus::packet_frames(packet) else {
+            self.stats.dropped += 1;
+            return false;
+        };
         if self.cursor.is_none() && self.packets.is_empty() {
             self.start = now_ms.saturating_add(self.delay);
         }
@@ -123,29 +135,37 @@ impl Buffer {
                 seq,
                 timestamp,
                 received: now_ms,
+                frames,
                 bytes: packet.to_vec(),
             },
         );
         true
     }
 
-    fn decode_next(&mut self, now_ms: u64) -> Option<usize> {
+    fn decode_next(&mut self, now_ms: u64, queued: Option<usize>) -> Option<usize> {
         let now = now_ms.saturating_mul(FRAMES_PER_MS);
         let front = self.packets.front()?;
         if self.cursor.is_none() && now_ms < self.start {
             return None;
         }
+        let dtx = self.expected.is_some_and(|(seq, timestamp)| {
+            let gap = front.timestamp.wrapping_sub(timestamp);
+            front.seq == seq && (120..1 << 31).contains(&gap) && gap.is_multiple_of(120)
+        });
         let mut due = self.start.saturating_mul(FRAMES_PER_MS);
         if let Some(cursor) = &self.cursor {
-            due = cursor.due;
-            // Keep the requested lead available for the sink. For a missing
-            // packet leave all but the final 5 ms open for reordering.
-            if now.saturating_add(self.delay * FRAMES_PER_MS) < due {
+            // An actual playback clock takes precedence over the initial
+            // packet arrival estimate, especially after a stall or drift.
+            due = queued.map_or(cursor.due, |n| now.saturating_add(n as u64));
+            if queued.is_none() && now.saturating_add(self.delay * FRAMES_PER_MS) < due {
                 return None;
             }
             let gap = front.timestamp.wrapping_sub(cursor.timestamp);
-            if gap != 0 && gap <= MAX_GAP && gap.is_multiple_of(120) {
-                if now.saturating_add(5 * FRAMES_PER_MS) < due {
+            if !dtx && gap != 0 && gap <= MAX_GAP && gap.is_multiple_of(120) {
+                // Allow reordering until close to playout. With a hardware
+                // queue leave two 20 ms periods for the next pump.
+                let guard = if queued.is_some() { 40 } else { 5 };
+                if now.saturating_add(guard * FRAMES_PER_MS) < due {
                     return None;
                 }
                 let frames = self.decoder.conceal(gap as usize, &mut self.pcm).ok()?;
@@ -180,6 +200,11 @@ impl Buffer {
             timestamp: packet.timestamp.wrapping_add(frames as u32),
             due: due.saturating_add(frames as u64),
         });
+        self.expected = Some((
+            packet.seq.wrapping_add(1),
+            packet.timestamp.wrapping_add(frames as u32),
+        ));
+        self.stats.dtx += u64::from(dtx);
         Some(frames)
     }
 
@@ -195,9 +220,32 @@ impl Buffer {
     /// Return at most 20 ms of interleaved stereo. Call when the audio
     /// sink has room. Long Opus packets span multiple calls.
     pub fn pop(&mut self, now_ms: u64) -> Option<&[i16]> {
+        self.pop_inner(now_ms, None)
+    }
+
+    /// Use the device queue, including blocks already prepared for the
+    /// next write. Re-prime a drained sink instead of repeatedly submitting
+    /// lone packets. Sparse streams wait no more than 100 ms for a batch.
+    pub fn pop_for_sink(&mut self, now_ms: u64, queued: usize) -> Option<&[i16]> {
+        if queued > SINK_LEAD {
+            return None;
+        }
+        self.pop_inner(now_ms, Some(queued))
+    }
+
+    fn pop_inner(&mut self, now_ms: u64, queued: Option<usize>) -> Option<&[i16]> {
         self.expire(now_ms);
         if self.offset == self.end {
-            self.end = self.decode_next(now_ms)? * opus::CHANNELS;
+            if queued == Some(0) {
+                let oldest = self.packets.iter().map(|p| p.received).min()?;
+                if now_ms.saturating_sub(oldest) < SINK_LEAD as u64 / FRAMES_PER_MS
+                    && self.packets.iter().map(|p| p.frames).sum::<usize>()
+                        < SINK_LEAD + BLOCK / opus::CHANNELS
+                {
+                    return None;
+                }
+            }
+            self.end = self.decode_next(now_ms, queued)? * opus::CHANNELS;
             self.offset = 0;
         }
         let start = self.offset;
@@ -211,6 +259,68 @@ mod tests {
     use super::*;
 
     const SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
+
+    #[test]
+    fn sink_rebuffers_after_stall_and_covers_busy_video_ticks() {
+        let mut b = Buffer::with_delay(80).unwrap();
+        let mut seq = 0u16;
+        let mut queued = 0;
+        let mut last = 0;
+        // Each incoming packet holds 20 ms. The video task may not service
+        // sound for 90 ms even while audio continues arriving.
+        for time in [0, 20, 40, 60, 80, 100, 190, 270, 360, 435, 525] {
+            while u64::from(seq) * 20 <= time {
+                b.push(seq, u32::from(seq) * 960, SILENCE, u64::from(seq) * 20);
+                seq += 1;
+            }
+            if time > 100 {
+                let elapsed = (time - last) as usize * 48;
+                assert!(queued > elapsed);
+                queued -= elapsed;
+            }
+            while let Some(pcm) = b.pop_for_sink(time, queued) {
+                queued += pcm.len() / 2;
+            }
+            if time >= 100 {
+                assert!((100 * 48..=120 * 48).contains(&queued));
+            } else {
+                assert_eq!(queued, 0);
+            }
+            last = time;
+        }
+        assert_eq!(b.stats.dropped + b.stats.concealed + b.stats.dtx, 0);
+        assert!(b.push(seq, u32::from(seq) * 960, SILENCE, 710));
+        assert!(b.pop_for_sink(710, 0).is_none());
+        assert!(b.pop_for_sink(809, 0).is_none());
+        assert!(b.pop_for_sink(810, 0).is_some());
+        assert_eq!(b.stats.dtx, 0);
+    }
+
+    #[test]
+    fn contiguous_sequence_and_skipped_samples_distinguish_dtx_from_packet_loss() {
+        let mut b = Buffer::new().unwrap();
+        let start = u32::MAX - 2000;
+        assert!(b.push(u16::MAX, start, SILENCE, 0));
+        assert!(b.pop_for_sink(100, 0).is_some());
+        // Longer than the output lease. Keep just enough RTP metadata to
+        // distinguish resumed speech from loss after the sink is reopened.
+        assert!(b.pop_for_sink(1_500, 0).is_none());
+        let resumed = start.wrapping_add(1_500 * 48);
+        assert!(b.push(0, resumed, SILENCE, 1_500));
+        assert!(b.pop_for_sink(1_600, 0).is_some());
+        assert_eq!(b.stats.dtx, 1);
+        assert!(b.push(1, resumed + 1920, SILENCE, 1_600));
+        assert!(b.pop_for_sink(1_601, 912).is_some());
+        assert_eq!(b.stats.dtx, 2);
+        assert_eq!(b.stats.concealed, 0);
+        assert!(b.push(3, resumed + 3840, SILENCE, 1_620));
+        assert!(b.pop_for_sink(1_620, 3 * 960).is_none());
+        assert!(b.pop_for_sink(1_645, 1680).is_some());
+        assert_eq!(b.stats.concealed, 1);
+        assert!(b.pop_for_sink(1_645, 2640).is_some());
+        assert_eq!(b.stats.dtx, 2);
+        assert_eq!(b.stats.decoded, 4);
+    }
 
     #[test]
     fn deeper_jitter_buffer_reserves_a_bounded_startup_window() {

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 pub const MAX_FRAME: usize = 16 * 1024;
 pub const MAX_GRANT: usize = 8192;
 pub const MAX_PEERS: usize = 32;
+pub mod consent;
 mod lease;
 pub use lease::{Lease, MAX_LEASE_MS};
 pub const SLOT: &str = "m.call#room";

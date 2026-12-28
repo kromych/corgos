@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+import urllib.parse
 
 from fixture_tls import certificates
 from test_corgit_guest_history import Console, PROMPT
@@ -20,6 +22,10 @@ BOB = "@bob:example.org"
 LOGIN = "/_matrix/client/v3/login"
 PUBLISH = b"Create and publish keys for this dedicated device? [y/N] "
 VERIFY = b"Did both fingerprints match exactly? [y/N] "
+ROOM = "!lab:example.org"
+CALL = "org.matrix.msc3401.call.member"
+MEMBER = f"/_matrix/client/v3/rooms/{ROOM}/state/{CALL}/_{ALICE}_FRESH_m.call"
+CONSENT = b"Join this protected call? [y/N] "
 LOGOUT = b"Sign out and remove this session and its local identity? [y/N] "
 
 
@@ -40,13 +46,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         assert auth and auth.startswith("Bearer ")
         return self.server.tokens[auth[7:]]
 
+    def do_PUT(self):
+        assert self.auth() == (ALICE, "FRESH")
+        assert urllib.parse.unquote(self.path) == MEMBER
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if body:
+            assert body["device_id"] == "FRESH" and body["membershipID"] == ALICE + ":FRESH"
+        self.server.writes.append("join" if body else "leave")
+        self.server.member = body
+        self.reply({"event_id": "$updated"})
+
+    def sync(self):
+        lab = self.server
+        lab.syncs += 1
+        rows = [
+            {"type": "m.room.create", "state_key": "", "content": {"room_version": "11"}},
+            {"type": "m.room.member", "state_key": ALICE, "content": {"membership": "join"}},
+            {"type": "m.room.member", "state_key": BOB, "content": {"membership": "join"}},
+            {"type": CALL, "event_id": "$call", "sender": BOB, "origin_server_ts": lab.origin,
+             "state_key": f"_{BOB}_PROVISIONED_m.call",
+             "content": {"application": "m.call", "scope": "m.room", "call_id": "",
+                         "membershipID": BOB + ":PROVISIONED", "device_id": "PROVISIONED",
+                         "foci_preferred": [lab.service], "focus_active": {"focus_selection": "multi_sfu"}}},
+        ]
+        if lab.mode != "plain":
+            event = "$new" if lab.mode == "changed" and lab.syncs > 1 else "$encryption"
+            rows.append({"type": "m.room.encryption", "state_key": "", "event_id": event,
+                         "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
+        room = {"state_after": {"events": rows}, "timeline": {"events": []}}
+        batch = {"next_batch": f"cursor{lab.syncs}", "rooms": {"join": {ROOM: room}}}
+        if lab.member:
+            rows.append({"type": CALL, "sender": ALICE, "state_key": f"_{ALICE}_FRESH_m.call",
+                         "event_id": "$updated", "origin_server_ts": lab.member["created_ts"],
+                         "content": lab.member})
+            if lab.mode == "revoked":
+                batch["device_lists"] = {"left": [BOB]}
+            if lab.mode == "clear":
+                batch["to_device"] = {"events": [{"type": "io.element.call.encryption_keys", "sender": BOB}]}
+        return self.reply(batch)
+
     def do_GET(self):
         if self.path == LOGIN:
             assert not self.headers.get("Authorization")
             flow = "m.login.sso" if self.server.sso else "m.login.password"
             return self.reply({"flows": [{"type": flow}]})
+        if self.path == "/_matrix/client/versions":
+            assert not self.headers.get("Authorization")
+            return self.reply({"versions": ["v1.20"]})
         user, device = self.auth()
+        if self.path == "/_matrix/client/v1/rtc/transports":
+            return self.reply({"transports": [self.server.service]})
+        if self.path.startswith("/_matrix/client/v3/sync?"):
+            return self.sync()
+        if urllib.parse.unquote(self.path) == MEMBER:
+            return self.reply(self.server.member)
         if self.path == "/_matrix/client/v3/account/whoami":
+            if user == ALICE and self.server.fail_identity:
+                return self.reply({"errcode":"M_UNKNOWN"}, 503)
             return self.reply({"user_id": user, "device_id": device})
         if self.path == "/_matrix/client/v3/joined_rooms":
             return self.reply({"joined_rooms": ["!lab:example.org"]})
@@ -117,6 +173,10 @@ def exercise(proc, lab):
     check(external + " logout", b"cannot log in or out")
     check(external + " init", b"operation cancelled", PUBLISH, b"n")
     assert not lab.keys
+    for program in ["matrix", "snout"]:
+        help_text = b"\n".join(console.command(program + " --help"))
+        for control in (b"join-secure", b"generated chart", b"C then Y", b"four-digit", b"half-duplex"):
+            assert control in help_text, (program, control)
     lab.lost = True
     check(external + " init", b"delivery unknown", PUBLISH)
     assert lab.pending and lab.otks[BOB, "PROVISIONED"]
@@ -129,6 +189,11 @@ def exercise(proc, lab):
     lab.sso = True
     check(guest_session + " login " + ALICE, b"does not support password login")
     lab.sso = False
+    lab.fail_identity = True
+    check(guest_session + " login " + ALICE, b"HTTPS request failed", b"Password (hidden, Esc cancels): ",
+          lab.password.encode() + b"\n")
+    assert lab.tokens == {lab.provisioned: (BOB, "PROVISIONED")}
+    lab.fail_identity = False
     check(guest_session + " login " + ALICE, b"Signed in as", b"Password (hidden, Esc cancels): ",
           lab.password.encode() + b"\n")
     check(guest_session + " login " + ALICE, b"already exists")
@@ -144,7 +209,26 @@ def exercise(proc, lab):
     check(verify, b"invalid Matrix device signature")
     lab.corrupt = None
     check(verify, b"operation cancelled", VERIFY, b"n")
+    protected = f"matrix {host} --token alice/session join-secure alice '{ROOM}'"
+    lab.mode, lab.syncs, lab.writes, lab.member = "protected", 0, [], {}
+    lab.origin = time.time_ns() // 1_000_000
+    lab.service = {"type": "livekit", "url": "wss://sfu.example.org",
+                   "livekit_service_url": "https://auth.example.org"}
+    check(protected, b"verify the peer")
     check(verify, b"Verified Matrix device", VERIFY)
+    lab.mode = "plain"
+    check(protected, b"expected unchanged encrypted Element room state")
+    lab.mode = "protected"
+    check(f"snout --matrix-join-secure {host} --token alice/session alice '{ROOM}'",
+          b"operation cancelled", CONSENT, b"n")
+    lab.mode, lab.syncs = "changed", 0
+    check(protected, b"membership changed", CONSENT)
+    assert not lab.writes
+    for mode, expected in [("revoked", b"membership changed"), ("clear", b"refusing cleartext")]:
+        lab.mode, lab.writes = mode, []
+        check(protected, expected, CONSENT)
+        assert lab.writes == ["join", "leave"] and not lab.member
+    print("Protected calls rejected unverified peers, changed policy, device revocation and cleartext keys")
     check(verify, b"Device already verified")
     check(verify.replace(" verify ", " forget "), b"Removed local trust",
           b"Forget fingerprint verification and the local Olm session? [y/N] ")
@@ -163,6 +247,7 @@ def main():
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--matrix", type=Path, help="inject a matrix-device executable into the disposable disk")
+    parser.add_argument("--snout", type=Path, help="inject the matching Snout executable")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="corgos-device-") as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as lab:
@@ -178,11 +263,12 @@ def main():
         lab.socket = ctx.wrap_socket(lab.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
         fs = work / "target" / f"rootfs-{args.arch}"
-        if args.matrix:
-            dest = fs / "bin/matrix"
-            # The assembled tree may use hard links to existing build outputs.
-            dest.unlink()
-            shutil.copy2(args.matrix, dest)
+        for app, replacement in (("matrix", args.matrix), ("snout", args.snout)):
+            if replacement:
+                dest = fs / "bin" / app
+                # The assembled tree may use hard links to existing build outputs.
+                dest.unlink()
+                shutil.copy2(replacement, dest)
         token = fs / "etc/matrix.token"
         token.write_text(lab.provisioned + "\n")
         token.chmod(0o600)
