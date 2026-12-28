@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Run Snout as corgi on an isolated QEMU network with a real LiveKit server.
+
+The publisher sends synthetic RGB frames only. A disposable local Matrix
+fixture issues a subscribe-only grant over HTTPS. Check the colors at the
+terminal renderer and both membership and transport cleanup on hangup.
+"""
+import argparse
+from array import array
+import asyncio
+import base64
+from datetime import timedelta
+import hashlib
+import http.server
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_livekit as lk
+import test_matrix as matrix
+from element_call.guest_proxy import guest_proxy
+from fixture_tls import certificates
+
+
+def mapping(first, second):
+    source = json.dumps([first, second], separators=(",", ":")).encode()
+    return base64.b64encode(hashlib.sha256(source).digest()).decode().rstrip("=")
+
+
+ROOM = mapping(matrix.ROOM, "m.call#room")
+SENDER = mapping("@ada:example.org", "@ada:example.org:CAM")
+VIEWER = mapping("@bob:example.org", "@bob:example.org:VIEW")
+
+
+class Handler(matrix.Handler):
+    def respond(self, data, code=200):
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        super().respond(body.replace(b"wss://sfu.example.org", self.server.sfu.encode()), code)
+
+    def joined(self, query):
+        if self.server.syncs < 3:
+            return super().joined(query)
+        self.server.syncs += 1
+        self.respond({"next_batch": f"state-{self.server.syncs}",
+                      "rooms": {"join": {matrix.ROOM: {"timeline": {"events": []}}}}})
+
+    def do_POST(self):
+        assert self.path == matrix.TOKEN_PATH
+        assert self.headers.get("Authorization") == "Bearer fixture-only"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["member_id"] == "@bob:example.org:VIEW" and body["room_id"] == matrix.ROOM
+        assert body["url"] == self.server.sfu and body["slot_id"] == "m.call#ROOM"
+        self.server.writes.append("grant")
+        self.respond({"url": self.server.sfu, "jwt": self.server.grant()})
+
+
+def login(proc):
+    console = matrix.Console(proc)
+    console.expect(b"tty1 login: ", 110)
+    console.command("corgi", b"Password: ")
+    console.command("")
+    console.command("echo fixture-only > matrix.token && chmod 600 matrix.token")
+    return console
+
+
+def trial(console, server, joined):
+    server.syncs = 0
+    server.writes = []
+    host = f"10.0.2.2:{server.server_port}"
+    cmd = f"snout --matrix-join {host} --token matrix.token '{matrix.ROOM}'"
+    console.command(cmd, b"Join as a viewer? [y/N] ", 30)
+    start = time.monotonic()
+
+    def key(data):
+        console.proc.stdin.write(data)
+        console.proc.stdin.flush()
+
+    key(b"y")
+    before = b"\n".join(console.expect(b"Snout  Matrix  VP8", 35))
+    first = time.monotonic() - start
+    assert b"Camera off" in before and b"Mic muted" in before and b"Media server can access" in before
+    # xterm's 6x6x6 color cube. Require a full cycle in sequence at the
+    # guest renderer, regardless of the phase at which the guest joined.
+    for color in (160, 40, 20):
+        console.expect(f";5;{color};48;5;{color}m".encode(), 10)
+    # The publisher receives roster updates in batches. Keep a short call
+    # open until the observer has actually seen this particular join.
+    assert joined.wait(6), 'publisher did not see viewer join'
+    stop = time.monotonic()
+    key(b"q")
+    console.expect(b"\x1b[0m\x1b[H\x1b[2J", 8)
+    stopped = time.monotonic() - stop
+    result = b"\n".join(console.expect(matrix.PROMPT, 15))
+    assert server.writes == ["join", "grant", "leave"] and not server.active, server.writes
+    assert b"fixture-only" not in result and b"eyJ" not in result
+    match = re.search(rb"decoded=(\d+) displayed=(\d+) dropped=(\d+) duplicates=(\d+) audio_frames=(\d+) underruns=(\d+)", result)
+    assert match and int(match[2]) >= 3, result[-300:]
+    assert int(match[5]) >= 4800 if server.audio else int(match[5]) == 0, match[0]
+    print(f"VP8 RGB sequence passed, first {first:.3f}s, cleared {stopped:.3f}s, return to shell {time.monotonic()-stop:.3f}s,"
+          f" {match[0].decode()}", flush=True)
+
+
+async def exercise(args, server, command, key, secret, url, stun, bindings):
+    from livekit import api, rtc
+
+    def token(publish):
+        grant = api.VideoGrants(room_join=True, room=ROOM, can_publish=publish,
+                                can_subscribe=not publish, can_publish_data=False,
+                                can_publish_sources=["camera", "microphone"] if publish else None)
+        return (api.AccessToken(key, secret).with_identity(SENDER if publish else VIEWER)
+                .with_grants(grant).with_ttl(timedelta(seconds=120)).to_jwt())
+
+    server.grant = lambda: token(False)
+    sender = rtc.Room()
+    left, joined = asyncio.Event(), threading.Event()
+
+    @sender.on("participant_disconnected")
+    def on_leave(participant):
+        if participant.identity == VIEWER:
+            left.set()
+
+    @sender.on("participant_connected")
+    def on_join(participant):
+        if participant.identity == VIEWER:
+            joined.set()
+
+    source = rtc.VideoSource(320, 240)
+    audio = rtc.AudioSource(48000, 1, queue_size_ms=40) if args.audio else None
+    frames = [rtc.VideoFrame(320, 240, rtc.VideoBufferType.RGBA, bytes((*rgb, 255)) * 76800)
+              for rgb in ((215, 0, 0), (0, 215, 0), (0, 0, 215))]
+
+    async def send():
+        n = 0
+        while True:
+            source.capture_frame(frames[(n // 10) % 3])
+            n += 1
+            await asyncio.sleep(1 / 25)
+
+    async def tone():
+        samples = array("h", (round(2200 * math.sin(math.tau * 500 * i / 48000)) for i in range(960)))
+        frame = rtc.AudioFrame(samples.tobytes(), 48000, 1, 960)
+        while True:
+            await audio.capture_frame(frame)
+            await asyncio.sleep(0.019)
+
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        tasks = []
+        try:
+            console = await asyncio.to_thread(login, proc)
+            options = rtc.RoomOptions(auto_subscribe=False, connect_timeout=5, rtc_config=rtc.RtcConfiguration(
+                ice_servers=[rtc.IceServer(urls=["stun:" + stun])]))
+            await sender.connect(url, token(True), options)
+            track = rtc.LocalVideoTrack.create_video_track("pattern", source)
+            await sender.local_participant.publish_track(track, rtc.TrackPublishOptions(
+                source=rtc.TrackSource.SOURCE_CAMERA, video_codec=rtc.VideoCodec.VP8, simulcast=False))
+            tasks.append(asyncio.create_task(send()))
+            if audio:
+                sound = rtc.LocalAudioTrack.create_audio_track("tone", audio)
+                await sender.local_participant.publish_track(sound, rtc.TrackPublishOptions(
+                    source=rtc.TrackSource.SOURCE_MICROPHONE, dtx=False, red=False))
+                tasks.append(asyncio.create_task(tone()))
+            for _ in range(args.cycles):
+                joined.clear()
+                left.clear()
+                await asyncio.to_thread(trial, console, server, joined)
+                await asyncio.wait_for(left.wait(), 5)
+                assert VIEWER not in sender.remote_participants
+                lk.check_bindings(*bindings)
+        finally:
+            proc.kill()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await sender.disconnect()
+            await source.aclose()
+            if audio:
+                await audio.aclose()
+
+
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", "--arch", default="x86_64", choices=("x86_64", "aarch64"))
+    parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--server", required=True, type=Path)
+    parser.add_argument("--audio", action="store_true", help="add synthetic Opus and verify guest playback")
+    parser.add_argument("--cycles", type=int, default=1)
+    args = parser.parse_args()
+    assert 1 <= args.cycles <= 100
+    for name in list(os.environ):
+        if name.upper().startswith(("LIVEKIT_", "LK_")) or name.upper().endswith("_PROXY"):
+            del os.environ[name]
+    logging.getLogger("livekit").setLevel(logging.CRITICAL)
+    if not args.skip_build:
+        subprocess.run([sys.executable, "-B", "run.py", "--build-only", "-r", "-a", args.arch],
+                       cwd=matrix.ROOT, check=True)
+    key, secret = "key" + secrets.token_hex(12), secrets.token_hex(32)
+    with tempfile.TemporaryDirectory(prefix="corgos-sfu-") as tmp, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        work = Path(tmp)
+        server.paths = []
+        server.audio = args.audio
+        server.mode = "denied"  # same fixture profile, successful grant in Handler
+        context = certificates(work)
+        command = matrix.guest(args.arch, args.accel, work)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with lk.server(str(args.server.resolve()), key, secret) as peers:
+                async with guest_proxy(peers[2][1], context) as proxy:
+                    server.sfu = f"wss://10.0.2.2:{proxy.port}"
+                    await exercise(args, server, command, key, secret, *peers)
+                    assert proxy.candidates >= args.cycles
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

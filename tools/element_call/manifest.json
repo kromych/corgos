@@ -1,0 +1,22 @@
+{
+  "element_web": "1.12.38",
+  "element_web_tar_sha256": "ecd24924da6c39a4d2bd73ec8855f710306435bb578705976fb8e8c8071e133c",
+  "element_web_extracted_sha256": "fbda756f053d8e4533b2cc6d6c32607aeeb255d2764c0eaa646504f24d16aaf6",
+  "element_call": "0.30.2",
+  "matrix_js_sdk_declared": "45.4.0",
+  "chromium": "161.0.8219.4",
+  "chromium_headless_revision": "1260",
+  "lk_jwt_service": "0.11.0",
+  "lk_jwt_service_tar_sha256": "322525ef5804fb4f94672f122029ca000741e469dabc8385d21db3f4c37582f5",
+  "livekit_server": "1.14.1",
+  "python_packages": {
+    "matrix-synapse": "1.167.1",
+    "playwright": "1.66.1",
+    "livekit": "1.4.0",
+    "livekit-api": "2.1.0",
+    "livekit-protocol": "2.1.0",
+    "aiohttp": "3.14.5",
+    "cryptography": "51.0.1",
+    "PyJWT": "2.15.1"
+  }
+}
