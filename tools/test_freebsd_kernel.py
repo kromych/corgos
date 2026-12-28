@@ -10,6 +10,8 @@ a dedicated, idle, already configured jail with a matching /usr/src and toolchai
 Probes create a unique directory under /usr/obj. --buildkernel also runs the
 release's GENERIC target, which updates the kernel object tree. TIME_ENV=env
 uses CorgOS telemetry instead of the FreeBSD time utility's wait4(rusage).
+The release's llvm-nm reads the kernel symbols without the Casper file service
+required by /usr/bin/nm.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from test_jails import ARCHES, Jail, ROOT, require, run
 
 SOURCE = "/usr/src/sys/libkern/murmur3_32.c"  # standard entry in sys/conf/files
 SOURCE_ID = "f3f4f4acf0e66c260b26a5c462dba90421eb6df1"
+NM = "/usr/bin/llvm-nm"
 EMPTY_ID = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 MACHINE = {"x86_64": "amd64", "aarch64": "arm64"}
 
@@ -126,6 +129,10 @@ class Probe:
         self.execute(f"/usr/bin/ld.lld --threads=1 -r {obj}/unit.o -o {obj}/linked.o")
         if self.elf_id(f"{obj}/linked.o") == compiled:
             raise RuntimeError("linked output is identical to the compiler input")
+        # genoffset.sh requests decimal values and genassym.sh uses nm's defaults.
+        symbols = self.execute(f"{NM} -t d {obj}/linked.o")
+        for name in ("murmur3_32_hash", "murmur3_32_hash32"):
+            require(rf"^[0-9]+ +T +{name}$", symbols)
         self.check(f"ls -l {self.root}{obj}")
         self.stats("relocatable link")
         print("PASS FreeBSD kernel configuration, object compilation and relocatable link", flush=True)
@@ -133,7 +140,7 @@ class Probe:
             self.buildkernel()
 
     def buildkernel(self) -> None:
-        task = "/usr/bin/make -C /usr/src buildkernel KERNCONF=GENERIC TIME_ENV=env"
+        task = f"/usr/bin/make -C /usr/src buildkernel KERNCONF=GENERIC TIME_ENV=env NM={NM} XNM={NM}"
         if isinstance(self.shell, Adapter):
             self.execute(task)
         else:
