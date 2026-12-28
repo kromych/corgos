@@ -263,6 +263,7 @@ python3 tools/test_corgit_host.py --ssh --large
 python3 tools/test_corgit.py -a x86_64
 python3 tools/test_corgit.py -a x86_64 --workers
 python3 tools/test_corgit.py -a x86_64 --checkout
+python3 tools/test_corgit.py -a aarch64 --accel --partial
 python3 tools/test_corgit_ssh.py -a x86_64 --large
 ```
 
@@ -271,6 +272,8 @@ The SSH guest test sets the OpenSSH `RekeyLimit` to 256 KiB for the default clon
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
 
 The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree and file contents on both sides of the worker boundary, then repeats with a 128 MiB memory limit to verify the serial path. A third clone hits a 1 MiB file size limit in the writer. It must report the limit and leave no worker, partial file, staging lock, index or published ref.
+
+The `--partial` test starts with one commit, deepens the clone and then retrieves the remaining history. It checks the requested blob IDs, offline reuse and branch switches. A simulated HTTP 503 leaves the original checkout intact. The test also checks that automatic requests never reuse an authorization header.
 
 ### Cloning CorgOS
 
@@ -356,6 +359,10 @@ The XPS 13 9370 ran the Corgit build from `0c036a3` on CorgOS `3d61c5e` with 16 
 Times cover each command through exit. After each pair the test called `sync` and compared HEAD, all local branches and tags, the full v2 index and selected files against Git. The two destinations used 16.35 GiB and 204,668 inodes. Device counters over all three phases, including verification, showed 10.5 GiB read and 24.8 GiB written. The host test also checked both copies byte for byte and ran Git's connectivity check. The ARM64 guest completed the same revision changes as `corgi`.
 
 During pack copying, Corgit accounted for 72.7% of busy samples in a 16-second `perf stacks` run at 497 Hz. The hottest Corgit offsets mapped to the SHA-1 compression loop. For a temporary executable, match the sampled offsets against that exact ELF file. The installed `/bin/corgit` can have different symbols. During file creation, `vfsd` accounted for 41.1% and `posixd` for 23.4% of busy samples in another 16-second run. The hottest kernel stacks updated shared page reference counts during IPC.
+
+The same 9370 ran two local `clone --packed` commands on v0.2.5 with a newer Linux master at `a79543c10b20`. Each clone reused a 6,553,224,033-byte pack and its 423,967,392-byte index. The clones took 491.7 and 513.4 seconds and together used 17,128 MiB and 209,556 inodes. Both copies matched the source HEAD, index and four sampled files. This exercises local copying and checkout. It skips network reception and pack indexing.
+
+Checking out `v7.3-rc3` took 342.7 and 304.5 seconds. Both trees reached `fd73f4a66598` with matching indexes and sample hashes. Switching back took 311.7 and 296.6 seconds and restored both copies to the source hashes. These switches were much slower than the earlier run, which started at a different revision. During the tag checkout, `vfsd` accounted for 54.1% of busy samples and Corgit for 34.6%. A comparison at identical revisions is needed to separate the cost of the larger change from changes in the software.
 
 ### Host performance
 

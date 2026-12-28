@@ -196,6 +196,8 @@ The X1 Carbon Gen 6 (`54e9631`) answered calls from the XPS 13 9370 (`75554be`) 
 
 With the X1 on Ethernet the individual 320×240 runs ranged from 29.3 to 29.6 fps. The 640×480 rates were 11.7, 11.7 and 25.8 fps. Prefer 320×240 for smoother motion. These are synthetic results over the physical links. A live call also waits for the camera and console, and MJPEG frame sizes vary with the scene.
 
+On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both endpoints measured 24.1 fps for 301 pairs at 320×240. They measured 23.7 and 23.8 fps for 151 pairs at 640×480. Both received the expected JPEG bytes at each resolution and rendered to memory. Neither camera was active.
+
 ## Further work
 
 A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.

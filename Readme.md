@@ -340,6 +340,8 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 
 Corgit can index a pack as it arrives and resolve independent deltas on several CPUs. For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
 
+In a filtered clone, Corgit can write verified files while the next batch downloads. It reuses data decoded during indexing and keeps the checkout index private until all batches succeed. Later, `show`, `cat-file`, `checkout` and `switch` can retrieve missing files from an anonymous HTTPS origin. Use `fetch --deepen 5` to add five generations of history or `fetch --unshallow` to retrieve the remaining history.
+
 The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
 
 ### Users, Limits, PKI, and Jails
