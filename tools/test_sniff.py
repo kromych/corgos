@@ -50,6 +50,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     b"<img src='/ignored' alt='Cover'>" + b"<!-- hidden -->" * 6000)
         elif self.path == "/books/two":
             body = b"<h1>Second page</h1>"
+        elif self.path == "/limit":
+            # The body fits exactly. Including the final URL and newline in
+            # the same pipe can require the writer to wait for the reader.
+            suffix = b"--><p>Last byte arrived</p>"
+            body = b"<!--" + b"x" * (2 * 1024 * 1024 - len(suffix) - 4) + suffix
         elif self.path == "/news":
             body = b"<script>" + b"x" * 1152000 + b"</script><h1>News headlines</h1>"
         elif self.path == "/ads":
@@ -119,6 +124,9 @@ def exercise(proc, server, other, graphics):
     assert b"Caf?" in output and f"[1] {dest}/books/two".encode() in output, output
     assert other.requests == ["/books/index", "/books/index?q=1"], other.requests
     assert server.mobile == ["/move"] and other.mobile == other.requests
+    send(f"sniff --dump {url}/limit\n")
+    output = expect(prompt)
+    assert b"Last byte arrived" in output, output[-150:]
     send(f"sniff --dump {url}/news\n")
     output = expect(prompt)
     assert b"News headlines" in output and b"xxxxx" not in output, output[-150:]

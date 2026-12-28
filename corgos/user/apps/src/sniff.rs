@@ -77,7 +77,7 @@ fn worker(fd: i32, url: &str, mobile: bool) -> ! {
         Ok((url, body)) => {
             let ok = [url.as_bytes(), b"\n", &body]
                 .into_iter()
-                .all(|data| posix::write(fd, data) == data.len() as isize);
+                .all(|data| crate::blocking_io::write_all(fd, data).is_ok());
             i32::from(!ok)
         }
         Err(index) => index as i32 + 1,
