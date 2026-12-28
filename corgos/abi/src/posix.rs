@@ -662,6 +662,8 @@ pub enum PosixOp {
     Microphone = 132,
     /// Private posixd to seriald one-shot confirmation.
     SerialMicConsent = 133,
+    /// Host root only. Bounded per-jail process, socket and filter diagnostics.
+    JailInspect = 134,
 }
 
 pub const PLAYBACK_OPEN: u64 = 1;

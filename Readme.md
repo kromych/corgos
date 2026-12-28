@@ -1,6 +1,6 @@
 # CorgOS
 
-CorgOS is a multi-user operating system built around a microkernel. It boots via UEFI on x86-64-v3, x86-64-v2 and ARMv8.4-A hardware. It supports processes, pipes, PTYs, sockets, job control and confined Linux ELF64 programs. Drivers, filesystems, networking, graphics, audio and process management run in user space. These services communicate through capability-controlled endpoints and asynchronous notifications.
+CorgOS is a multi-user operating system built around a microkernel. It boots via UEFI on x86-64-v3, x86-64-v2 and ARMv8.4-A hardware. It supports processes, pipes, PTYs, sockets, job control and confined Linux and FreeBSD ELF64 programs. Drivers, filesystems, networking, graphics, audio and process management run in user space. These services communicate through capability-controlled endpoints and asynchronous notifications.
 
 Security starts with a separate address space for each process. The microkernel runs in ring 0 on x86-64 and at EL1 on Arm. CorgOS [randomizes address layouts](#virtual-address-space-layout) at boot for the kernel and at launch for user programs. [Capabilities](#capability-model-and-system-calls) control access to resources, and per-user limits bound their use. [Audit logs](#users-limits-pki-and-jails) record login attempts, privileged program launches and limit violations. [Adversarial tests](docs/reliability_review.md) check permission boundaries and recovery from interrupted operations.
 
@@ -411,7 +411,7 @@ Core microkernel servers start from the initrd outside the regular process table
 
 As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
 
-Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
+Create confined Linux and FreeBSD ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
 
 ### System Diagnostics and Recovery
 
@@ -425,6 +425,8 @@ Use these commands as host root on a running system.
 | `dmesg --limits` | Per-user file size, open file and process limit denials |
 | `e2fsck` | Review the startup filesystem and permission checks |
 | `free -v` | Memory use by allocation class |
+| `cat /proc/jails` | All jails, process counts, CPU time, memory, disk, traffic and filtered operations |
+| `jail inspect NAME` | One jail’s limits, processes, sockets, rule hits and recent network decisions |
 | `cat /proc/stacks` | Snapshot each processor now |
 | `perf stacks 3` | Sample over three seconds |
 | `iostat` | Block I/O counters |

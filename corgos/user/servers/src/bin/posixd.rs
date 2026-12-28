@@ -542,6 +542,18 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     })
                 {
                     Err(e) => Err(e),
+                    Ok(eff_path) if eff_path == "/proc/jails" => {
+                        if !st.is_host_root(pid) || flags & (3 | O_TRUNC | O_CREAT | O_APPEND) != O_RDONLY {
+                            Err(-EACCES)
+                        } else if flags & O_DIRECTORY != 0 {
+                            Err(-ENOTDIR)
+                        } else {
+                            Ok(FdKind::VirtualFile {
+                                content: st.jails.snapshot().into_bytes(),
+                                offset: 0,
+                            })
+                        }
+                    }
                     Ok(eff_path) => match st.vfs_call_owned(
                         PosixOp::Open,
                         &eff_path,
@@ -1512,6 +1524,14 @@ fn handle_jail_ops(
             reply.words[0] = match st.jails.set_limits(name, limits, disk_opt, sys::clock_ns()) {
                 Ok(id) => id as u64,
                 Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::JailInspect as u64 => {
+            let raw = st.read_client_bytes(shm0, (msg.words[0] as usize).min(33));
+            let name = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+            reply.words[0] = match st.inspect_jail(pid, name) {
+                Ok(report) => st.write_client_bytes(shm0, report.as_bytes()) as u64,
+                Err(err) => err as i64 as u64,
             };
         }
         x if x == PosixOp::JailStat as u64 => {
