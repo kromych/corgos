@@ -13,6 +13,7 @@ pub enum Rx {
 pub trait Transport {
     fn attach(&mut self, vid: u16, pid: u16) -> Result<(), i32>;
     fn detach(&mut self) -> Result<(), i32>;
+    /// EBUSY and EAGAIN are safe only for packets never submitted.
     fn send(&mut self, packet: &Tx) -> Result<(), i32>;
     fn recv(&mut self) -> Result<Option<Rx>, i32>;
 }
@@ -23,9 +24,23 @@ struct Adapter {
     pid: u16,
 }
 
+struct Cleanup {
+    deadline: u64,
+    reason: String,
+    reset: Reset,
+}
+
+enum Reset {
+    NotNeeded,
+    Waiting,
+    Confirmed,
+    Unknown,
+}
+
 pub struct Control<T> {
     usb: T,
     adapter: Option<Adapter>,
+    cleanup: Option<Cleanup>,
     host: Host,
     pending: Option<Tx>,
     last: String,
@@ -87,6 +102,7 @@ impl<T: Transport> Control<T> {
         Self {
             usb,
             adapter: None,
+            cleanup: None,
             host: Host::new(),
             pending: None,
             last: String::new(),
@@ -99,6 +115,9 @@ impl<T: Transport> Control<T> {
     /// Detached daemons sleep indefinitely. An idle attachment checks for
     /// unplug once per second, comfortably below the USB lease deadline.
     pub fn wait_ms(&self, now: u64) -> u64 {
+        if let Some(cleanup) = self.cleanup.as_ref() {
+            return cleanup.deadline.saturating_sub(now).clamp(1, 5);
+        }
         let interval = match self.host.state() {
             State::Detached => return 0,
             State::Ready => 1_000,
@@ -190,7 +209,14 @@ impl<T: Transport> Control<T> {
                     self.pending = None;
                     sent = true;
                 }
-                Err(e) if e == -EBUSY || e == -EAGAIN => {}
+                Err(e) if e == -EBUSY || e == -EAGAIN => {
+                    if let Some(Tx::Command(bytes)) = self.pending.as_mut() {
+                        self.host
+                            .retry_command(core::mem::take(bytes))
+                            .map_err(errno)?;
+                        self.pending = None;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -204,22 +230,82 @@ impl<T: Transport> Control<T> {
         Ok(true)
     }
 
+    /// Dropping USB pipes alone does not stop a radio. If the HCI stream
+    /// is still usable, reset once and wait for its Command Complete before
+    /// giving up the lease. A failed IPC call may already have had effects.
+    fn close_after_fault(&mut self, previous: State, code: i32, now: u64) {
+        let reason = if self.host.state() == State::Fault {
+            core::mem::take(&mut self.last)
+        } else {
+            format!("USB error {code}")
+        };
+        self.pending = None;
+        let reset = if matches!(previous, State::Ready | State::Initializing) {
+            Reset::NotNeeded
+        } else if self.host.state() == State::Fault && self.host.credits != 0 {
+            self.host.state = State::Resetting;
+            self.host.issue(now, crate::hci::RESET, &[]);
+            Reset::Waiting
+        } else {
+            Reset::Unknown
+        };
+        self.cleanup = Some(Cleanup {
+            deadline: now.saturating_add(crate::COMMAND_MS),
+            reason,
+            reset,
+        });
+    }
+
+    fn cleanup(&mut self, id: u64, now: u64) {
+        let Some(mut close) = self.cleanup.take() else {
+            return;
+        };
+        if matches!(close.reset, Reset::Waiting) {
+            if now >= close.deadline || self.step(id, now).is_err() {
+                close.reset = Reset::Unknown;
+            } else if self.host.state() == State::Ready {
+                close.reset = Reset::Confirmed;
+            } else {
+                self.cleanup = Some(close);
+                return;
+            }
+        }
+        // A completed HCI event may arrive before the USB Status Stage.
+        let released = self.usb.detach();
+        if released == Err(-EBUSY) && now < close.deadline {
+            self.cleanup = Some(close);
+            return;
+        }
+        self.last = close.reason;
+        match close.reset {
+            Reset::Confirmed => self.last.push_str(", controller reset confirmed"),
+            Reset::NotNeeded => {}
+            _ => self.last.push_str(", radio state unconfirmed"),
+        }
+        if let Err(err) = released {
+            let _ = write!(self.last, ", USB release error {err}");
+        }
+        self.forget_transport();
+    }
+
     /// Limit each turn so a controller producing continuous events leaves
     /// time for client cancellation and other USB endpoints.
     pub fn pump(&mut self, now: u64) {
         let Some(id) = self.adapter.as_ref().map(|a| a.generation) else {
             return;
         };
+        if self.cleanup.is_some() {
+            self.cleanup(id, now);
+            return;
+        }
         for _ in 0..4 {
+            let previous = self.host.state();
             match self.step(id, now) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(code) => {
-                    if self.host.state() != State::Fault {
-                        self.last = format!("USB error {code}");
-                    }
-                    let _ = self.usb.detach();
-                    self.forget_transport();
+                    self.close_after_fault(previous, code, now);
+                    self.cleanup(id, now);
                     break;
                 }
             }
@@ -227,6 +313,9 @@ impl<T: Transport> Control<T> {
     }
 
     fn status(&self) -> String {
+        if let Some(close) = self.cleanup.as_ref() {
+            return format!("Releasing adapter after {}", close.reason);
+        }
         let mut out = format!("{:?}", self.host.state());
         if let Some(a) = &self.adapter {
             let _ = write!(out, " {:04x}:{:04x}", a.vid, a.pid);
@@ -286,6 +375,7 @@ impl<T: Transport> Control<T> {
                 return Ok("bluetoothd selftest passed (software controller)".into());
             }
             ctl::STATUS => return Ok(self.status()),
+            _ if self.cleanup.is_some() => return Err(-EBUSY),
             ctl::ATTACH => self.attach(now, a as u16, b as u16)?,
             ctl::DETACH => self.detach()?,
             _ if self.adapter.is_none() => return Err(-ENODEV),

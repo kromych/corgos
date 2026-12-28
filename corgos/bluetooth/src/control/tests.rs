@@ -10,6 +10,10 @@ struct Radio {
     busy: bool,
     missing: bool,
     fail_reset: bool,
+    silent_reset: bool,
+    silent_disconnect: bool,
+    detach_busy: bool,
+    resets: usize,
     sends: usize,
     input: VecDeque<Rx>,
 }
@@ -23,6 +27,9 @@ impl Transport for Radio {
         Ok(())
     }
     fn detach(&mut self) -> Result<(), i32> {
+        if self.detach_busy {
+            return Err(-EBUSY);
+        }
         self.online = false;
         self.input.clear();
         Ok(())
@@ -41,7 +48,14 @@ impl Transport for Radio {
         match packet {
             Tx::Command(cmd) => {
                 let [lo, hi] = [cmd[0], cmd[1]];
+                if cmd == &[3, 12, 0] {
+                    self.resets += 1;
+                    if self.silent_reset {
+                        return Ok(());
+                    }
+                }
                 let body: &[u8] = match u16::from_le_bytes([lo, hi]) {
+                    0x0406 if self.silent_disconnect => return Ok(()),
                     0x0c03 if self.fail_reset => {
                         self.input.push_back(Rx::Event(vec![14, 4, 1, lo, hi, 1]));
                         return Ok(());
@@ -177,7 +191,7 @@ fn busy_retries_once_timeout_drops_pending_and_loss_invalidates_lease() {
     call(&mut c, ctl::ATTACH, 0x8087, 0x0a2b, 0).unwrap();
     c.pump(1);
     assert_eq!(c.usb.sends, 0);
-    assert!(c.pending.is_some());
+    assert!(c.host.command.as_ref().is_some_and(|cmd| !cmd.sent));
     c.usb.busy = false;
     c.pump(2);
     assert_eq!(c.usb.sends, 4);
@@ -206,4 +220,94 @@ fn busy_retries_once_timeout_drops_pending_and_loss_invalidates_lease() {
         .unwrap()
         .contains("Controller(1)"));
     assert_eq!(c.wait_ms(3001), 0);
+}
+
+fn scanning() -> Control<Radio> {
+    let mut c = Control::new(Radio::default());
+    attach(&mut c);
+    call(&mut c, ctl::SCAN, 10, 0, 5).unwrap();
+    c.pump(5);
+    assert_eq!(c.host.state(), State::Scanning);
+    c
+}
+
+fn malformed_report(c: &mut Control<Radio>) {
+    c.usb.input.push_back(Rx::Event(vec![62, 4, 2, 1, 0, 0]));
+    c.pump(10);
+}
+
+#[test]
+fn scan_fault_resets_before_usb_release_and_waits_for_the_status_stage() {
+    let mut c = scanning();
+    c.usb.detach_busy = true;
+    malformed_report(&mut c);
+    assert_eq!(c.usb.resets, 2);
+    assert!(c.usb.online);
+    assert!(call(&mut c, ctl::STATUS, 0, 0, 10)
+        .unwrap()
+        .contains("Releasing"));
+    assert_eq!(call(&mut c, ctl::SCAN, 1, 0, 10), Err(-EBUSY));
+    c.usb.detach_busy = false;
+    c.pump(15);
+    assert_eq!(c.wait_ms(15), 0);
+    assert!(!c.usb.online);
+    assert_eq!(c.usb.resets, 2);
+    let status = call(&mut c, ctl::STATUS, 0, 0, 15).unwrap();
+    assert!(status.contains("Malformed, controller reset confirmed"));
+}
+
+#[test]
+fn loss_and_missing_or_failed_reset_do_not_claim_the_radio_stopped() {
+    let mut c = scanning();
+    c.usb.online = false;
+    c.pump(7);
+    assert_eq!(c.usb.resets, 1);
+    assert!(call(&mut c, ctl::STATUS, 0, 0, 8)
+        .unwrap()
+        .contains("radio state unconfirmed"));
+
+    for silent in [true, false] {
+        let mut c = scanning();
+        c.usb.silent_reset = silent;
+        c.usb.fail_reset = !silent;
+        malformed_report(&mut c);
+        if silent {
+            assert_eq!(c.host.state(), State::Resetting);
+            c.pump(1000);
+            assert!(c.usb.online);
+            c.pump(10 + crate::COMMAND_MS);
+        }
+        assert_eq!(c.wait_ms(3000), 0);
+        assert_eq!(c.usb.resets, 2);
+        assert!(call(&mut c, ctl::STATUS, 0, 0, 3000)
+            .unwrap()
+            .contains("radio state unconfirmed"));
+    }
+}
+
+#[test]
+fn disconnect_timeout_reuses_only_an_unsubmitted_credit() {
+    for busy in [true, false] {
+        let mut c = Control::new(Radio::default());
+        attach(&mut c);
+        call(&mut c, ctl::CONNECT, 0x0605_0403_0201, 0, 5).unwrap();
+        c.pump(5);
+        assert_eq!(c.host.state(), State::Connected);
+        c.usb.busy = busy;
+        c.usb.silent_disconnect = !busy;
+        call(&mut c, ctl::DISCONNECT, 0, 0, 10).unwrap();
+        c.pump(10);
+        assert_eq!(c.host.state(), State::Disconnecting);
+        c.pump(10 + crate::COMMAND_MS);
+        c.usb.busy = false;
+        c.pump(20 + crate::COMMAND_MS);
+        let status = call(&mut c, ctl::STATUS, 0, 0, 3000).unwrap();
+        if busy {
+            assert_eq!(c.usb.resets, 2);
+            assert!(status.contains("controller reset confirmed"));
+        } else {
+            assert_eq!(c.usb.resets, 1);
+            assert!(status.contains("radio state unconfirmed"));
+        }
+    }
 }
