@@ -185,6 +185,11 @@ def exercise(proc, lab):
     check(external + " init", b"device already registered")
     check(external.replace("device bob", "device duplicate") + " init", b"device already registered")
     check(external + " show", b"Curve25519")
+    for change, restore in [("chmod 644", "chmod 600"), ("sudo chown root", "sudo chown corgi")]:
+        console.check(change + " bob/.device-head && echo CHANGED", b"CHANGED")
+        check(external + " show", b"private Matrix device storage unavailable")
+        console.check(restore + " bob/.device-head && echo RESTORED", b"RESTORED")
+        check(external + " show", b"Ed25519")
     print("Provisioned Matrix device passed consent, upload retry and duplicate registration checks")
     lab.sso = True
     check(guest_session + " login " + ALICE, b"does not support password login")

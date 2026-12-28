@@ -38,7 +38,7 @@ fn read_message() -> Result<String, &'static str> {
     let mut input = input::Input::new();
     let mut buf = [0u8; 512];
     loop {
-        let n = posix::read(0, &mut buf);
+        let n = posix::read_private(0, &mut buf);
         if n < 0 {
             return Err("stdin read failed");
         }

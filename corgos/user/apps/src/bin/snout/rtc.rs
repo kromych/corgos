@@ -10,13 +10,13 @@ use super::{
 };
 use alloc::vec;
 use core::cell::Cell;
-use corgos_abi::posix::{PollFd, EAGAIN, EMSGSIZE, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+use corgos_abi::posix::{PollFd, EAGAIN, EMSGSIZE, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use corgos_apps::{
     load_system_trust_store,
     net_client::{self, Connector, TcpStream},
 };
 use corgos_gfx::picture::Picture;
-use corgos_net::http::{HttpConnector, HttpError, HttpStream, TlsHttpStream};
+use corgos_net::http::{HttpError, HttpStream, TlsHttpStream};
 use corgos_rtc::{ws::Endpoint, Datagram, Output, Receiver, Result};
 
 fn now() -> u64 {
@@ -27,39 +27,12 @@ struct Deadline {
     tcp: TcpStream,
     until: Cell<u64>,
 }
-impl Deadline {
-    fn wait(&self) -> core::result::Result<i32, HttpError> {
-        let left = self.until.get().saturating_sub(now());
-        if left == 0 {
-            return Err(HttpError::IoError);
-        }
-        Ok(left.min(5000) as i32)
-    }
-}
 impl HttpStream for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> core::result::Result<usize, HttpError> {
-        self.tcp
-            .read_timeout(buf, self.wait()?)?
-            .ok_or(HttpError::IoError)
+        self.tcp.read_until(buf, self.until.get())
     }
-    fn write_all(&mut self, mut buf: &[u8]) -> core::result::Result<(), HttpError> {
-        let fd = self.tcp.fd();
-        let mut fds = [PollFd {
-            fd,
-            events: POLLOUT,
-            revents: 0,
-        }];
-        while !buf.is_empty() {
-            if posix::poll_timeout(&mut fds, self.wait()?) <= 0 || fds[0].revents & POLLOUT == 0 {
-                return Err(HttpError::IoError);
-            }
-            let n = posix::sendto(fd, buf, 0, 0);
-            if n <= 0 || n as usize > buf.len() {
-                return Err(HttpError::IoError);
-            }
-            buf = &buf[n as usize..];
-        }
-        Ok(())
+    fn write_all(&mut self, buf: &[u8]) -> core::result::Result<(), HttpError> {
+        self.tcp.write_until(buf, self.until.get())
     }
 }
 
@@ -292,8 +265,9 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
     let ep = Endpoint::parse(session.url())?;
     let clock = net_client::unix_seconds().map_err(|_| "set the system clock before joining")?;
     let store = load_system_trust_store();
+    let deadline = now() + 5000;
     let tcp = Connector
-        .connect(ep.host, ep.port)
+        .connect_until(ep.host, ep.port, deadline)
         .map_err(|_| "cannot connect to LiveKit")?;
     let (_, _, remote) = posix::socket_ipv4(tcp.fd()).map_err(|_| "unknown LiveKit address")?;
     let udp =
@@ -303,7 +277,7 @@ pub(super) fn run(session: &mut Session) -> Result<Summary> {
         .map_err(|_| "cannot identify media socket")?;
     let wire = Deadline {
         tcp,
-        until: Cell::new(now() + 5000),
+        until: Cell::new(deadline),
     };
     let tls = TlsHttpStream::connect_strict(wire, ep.host, clock, &store)
         .map_err(|_| "LiveKit TLS verification failed")?;

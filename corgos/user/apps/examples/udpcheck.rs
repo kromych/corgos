@@ -71,7 +71,14 @@ fn client() -> Result<(), i32> {
     let tcp = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     check!(tcp >= 0);
     posix::bind_interface(tcp, "eth1", CLIENT)?;
-    check!(posix::connect(tcp, SERVER, PORT) == 0);
+    check!(posix::dns_resolve_until("localhost", 1) == Err(-ETIMEDOUT));
+    check!(
+        posix::dns_resolve_until("localhost", deadline())? == u32::from_be_bytes([127, 0, 0, 1])
+    );
+    check!(posix::connect_until(tcp, SERVER, PORT, 1) == -ETIMEDOUT);
+    check!(posix::connect_until(tcp, SERVER, PORT, deadline()) == 0);
+    // No data yet. A stale readiness indication must never make this wait.
+    check!(posix::try_recv(tcp, &mut [0; 1]) == Err(-EAGAIN));
     let sockets = [
         UdpSocket::bind_interface("eth0", CLIENT, 0)?,
         UdpSocket::bind_for_tcp(tcp, 0)?,
@@ -108,6 +115,15 @@ fn client() -> Result<(), i32> {
 }
 
 fn timeouts() -> Result<(), i32> {
+    // This isolated link has no host at .99. A pending connect must wake
+    // on the client's deadline even if the network posts no more events.
+    let tcp = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    check!(tcp >= 0);
+    let silent = u32::from_be_bytes([192, 168, 100, 99]);
+    let end = sys::clock_ns() + 80_000_000;
+    check!(posix::connect_until(tcp, silent, PORT, end) == -ETIMEDOUT);
+    check!((end..end + 500_000_000).contains(&sys::clock_ns()));
+    posix::close(tcp);
     let mut sock = UdpSocket::bind(CLIENT, 0)?;
     let mut dst = [0; 32];
     check!(sock.send_to_until(b"x", SERVER, PORT, 0, || false) == Err(-ETIMEDOUT));

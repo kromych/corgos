@@ -539,7 +539,10 @@ pub enum PosixOp {
     Bind = 51,
     Listen = 52,
     Accept = 53,
+    /// words[5] optionally shortens the TCP handshake deadline (absolute
+    /// monotonic ns). On timeout close the socket before any further use.
     Connect = 54,
+    /// SendTo and RecvFrom return EAGAIN without deferral if words[5] is 1.
     SendTo = 55,
     RecvFrom = 56,
     Shutdown = 57,
@@ -596,6 +599,7 @@ pub enum PosixOp {
     BootSnapshot = 88,
     NetInfo = 90,
     NetPing = 91,
+    /// Optional absolute monotonic deadline in ns in words[5].
     DnsResolve = 92,
     NtpSync = 93,
     NetStat = 94,

@@ -65,7 +65,7 @@ impl HttpConnector for Deadline<Connector> {
         if self.expired() {
             return Err(HttpError::IoError);
         }
-        Ok(Deadline(self.0.connect(host, port)?, self.1))
+        Ok(Deadline(self.0.connect_until(host, port, self.1)?, self.1))
     }
 }
 
@@ -74,18 +74,14 @@ impl HttpStream for Deadline<TcpStream> {
         if self.1 == u64::MAX {
             return self.0.read(buf);
         }
-        let wait = self.1.saturating_sub(sys::clock_ns() / 1_000_000).min(15_000);
-        if wait == 0 {
-            return Err(HttpError::IoError);
-        }
-        self.0.read_timeout(buf, wait as i32)?.ok_or(HttpError::IoError)
+        self.0.read_until(buf, self.1)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        if self.expired() {
-            return Err(HttpError::IoError);
+        if self.1 == u64::MAX {
+            return self.0.write_all(buf);
         }
-        self.0.write_all(buf)
+        self.0.write_until(buf, self.1)
     }
 }
 

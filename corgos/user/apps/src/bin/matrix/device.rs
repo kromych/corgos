@@ -77,7 +77,7 @@ fn login_body(user: &str) -> Result<Secret> {
                 _ => return Err(CONSOLE),
             }
             let mut byte = [0];
-            if posix::read(0, &mut byte) != 1 {
+            if posix::read_private(0, &mut byte) != 1 {
                 return Err(CONSOLE);
             }
             match byte[0] {

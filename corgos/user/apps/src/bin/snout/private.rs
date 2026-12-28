@@ -54,7 +54,7 @@ pub(super) fn save(path: &str, mut data: &[u8]) -> Result<(), &'static str> {
             .as_ref()
             .ok_or("cannot verify private output file")?;
         while !data.is_empty() {
-            let n = posix::write(fd, data);
+            let n = posix::write_private(fd, data);
             if n <= 0 || n as usize > data.len() {
                 return Err("write failed");
             }

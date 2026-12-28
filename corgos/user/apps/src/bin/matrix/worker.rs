@@ -153,7 +153,7 @@ impl Worker {
         }];
         if posix::poll_timeout(&mut fds, 0) != 1
             || fds[0].revents != POLLOUT
-            || posix::write(self.fd, packet.as_bytes()) != packet.len() as isize
+            || posix::write_private(self.fd, packet.as_bytes()) != packet.len() as isize
         {
             return Err(STOP);
         }

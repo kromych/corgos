@@ -88,7 +88,7 @@ fn create(path: &str, data: &[u8]) -> Result<()> {
             && s.st_nlink == 1
             && s.st_size == 0
     });
-    let written = valid && posix::write(fd, data) == data.len() as isize;
+    let written = valid && posix::write_private(fd, data) == data.len() as isize;
     if posix::close(fd) < 0 || !written {
         if valid {
             posix::unlink(path);

@@ -1157,6 +1157,10 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     return (reply, false, false);
                 }
             }
+            if x == PosixOp::Connect as u64 && msg.words[5] != 0 && msg.words[5] <= sys::clock_ns() {
+                reply.words[0] = (-ETIMEDOUT as i64) as u64;
+                return (reply, false, false);
+            }
             let mut req = msg;
             req.words[0] = sid as u64;
             if x == PosixOp::Accept as u64 { req.words[1] = 1; }
@@ -1195,10 +1199,11 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     // if a disconnected NIC never posts another event.
                     let deadline_ns = sys::clock_ns()
                         .saturating_add(corgos_net::stack::TCP_CONNECT_TIMEOUT_NS);
+                    let deadline_ns = if msg.words[5] == 0 { deadline_ns } else { deadline_ns.min(msg.words[5]) };
                     st.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap, deadline_ns });
                     deferred = true;
                 }
-                Ok(r) if x == PosixOp::SendTo as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                Ok(r) if x == PosixOp::SendTo as u64 && msg.words[5] != 1 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetSend {
                         pid,
                         sid,
@@ -1211,7 +1216,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     deferred = true;
                     keep_shm0 = true;
                 }
-                Ok(r) if x == PosixOp::RecvFrom as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                Ok(r) if x == PosixOp::RecvFrom as u64 && msg.words[5] != 1 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetRecv {
                         pid,
                         sid,
@@ -1250,10 +1255,9 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         }
         x if x == PosixOp::DnsResolve as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            if x == PosixOp::Bind as u64
-                && !check_bind_port_allowed(msg.words[2] as u16, st.proc_creds(pid))
-            {
-                reply.words[0] = (-EACCES as i64) as u64;
+            let deadline_ns = if msg.words[5] == 0 { u64::MAX } else { msg.words[5] };
+            if deadline_ns <= sys::clock_ns() {
+                reply.words[0] = (-ETIMEDOUT as i64) as u64;
                 return (reply, false, false);
             }
             if jid != 0 {
@@ -1272,6 +1276,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetDns {
+                        deadline_ns,
                         pid,
                         reply_cap,
                         shm_cap: shm0,

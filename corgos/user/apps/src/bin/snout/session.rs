@@ -179,7 +179,7 @@ impl Session {
                 return Ok(());
             }
             let mut bytes = [0; 4096];
-            let n = posix::read(CONTROL, &mut bytes);
+            let n = posix::read_private(CONTROL, &mut bytes);
             let result = (|| {
                 if n <= 0 {
                     return Err(ENDED);
