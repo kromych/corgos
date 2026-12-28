@@ -1,0 +1,19 @@
+[package]
+name = "corgos_matrix_device"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+
+[features]
+corgos = ["dep:libposix", "dep:libcorgo", "dep:corgos_abi"]
+
+[dependencies]
+vodozemac = { path = "../../vendor/matrix/vodozemac", default-features = false }
+getrandom = { version = "0.4.4", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+libposix = { path = "../user/libposix", optional = true }
+libcorgo = { path = "../user/libcorgo", optional = true }
+corgos_abi = { workspace = true, optional = true }

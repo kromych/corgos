@@ -5,6 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import vendor_matrix
+
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "vendor" / "crates"
 
@@ -29,6 +31,11 @@ def check_crate(path: Path) -> None:
 
 
 def main() -> None:
+    vendor_matrix.verify()
+    for name, directories in vendor_matrix.FIXTURES.items():
+        for path in (VENDOR / name).rglob("*"):
+            if path.is_file() and path.relative_to(VENDOR / name).as_posix().startswith(directories):
+                raise SystemExit("Run tools/vendor_crates.py to remove Matrix test fixtures")
     metadata = subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--frozen"], cwd=ROOT
     )

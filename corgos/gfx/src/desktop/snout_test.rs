@@ -2,7 +2,7 @@
 mod fixture;
 
 use super::*;
-use crate::desktop::{StartItemKind, START_MENU_ITEMS};
+use crate::desktop::{MatrixAction, StartItemKind, START_MENU_ITEMS};
 use alloc::vec;
 use corgos_abi::input::{KEY_F1, KEY_F2, KEY_MOD_CTRL, MOUSE_BTN_LEFT};
 
@@ -165,4 +165,96 @@ fn lan_form_stops_preview_and_requires_an_explicit_operation_and_peer() {
     shell.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 64);
     assert!(shell.snout.lan_peer.is_none());
     assert_eq!(shell.focused_window(), Some(WindowKind::Snout));
+}
+
+#[test]
+fn matrix_handoff_releases_camera_and_requires_protection_by_default() {
+    let (mut shell, r) = launch();
+    let key = |c: u8| InputEvent::key(c as u16, c, 0, true);
+    let (go, back, _) = buttons(r);
+    shell.handle_input(key(b'p'), 0);
+    present(&mut shell, 0, 20);
+    assert!(click(&mut shell, matrix::button(r)).is_empty());
+    assert!(shell.snout.matrix.is_some() && shell.snout.jpeg().is_none() && !shell.snout.active());
+    let form = render(&shell);
+    assert!(click(&mut shell, go).is_empty());
+    for &c in b"matrix.example.org:8448\t" {
+        assert!(shell.handle_input(key(c), 100).is_empty());
+    }
+    assert_ne!(render(&shell), form);
+    assert!(shell.handle_input(key(b'\n'), 101).is_empty());
+    for &c in b"!room:example.org" {
+        assert!(shell.handle_input(key(c), 110).is_empty());
+    }
+    assert_eq!(
+        shell.handle_input(key(b'\n'), 120),
+        [DesktopAction::SnoutMatrix {
+            action: MatrixAction::Join,
+            protected: true,
+            server: "matrix.example.org:8448".into(),
+            room: "!room:example.org".into()
+        }]
+    );
+    assert!(shell.snout.matrix.is_none() && !shell.snout.active());
+    shell.handle_input(key(b'm'), 125);
+    assert_eq!(render(&shell), form);
+    assert!(click(&mut shell, matrix::button(r)).is_empty());
+    assert_ne!(render(&shell), form);
+    for &c in b"example.org\t!room:test" {
+        shell.handle_input(key(c), 126);
+    }
+    assert_eq!(
+        click(&mut shell, go),
+        [DesktopAction::SnoutMatrix {
+            action: MatrixAction::Join,
+            protected: false,
+            server: "example.org".into(),
+            room: "!room:test".into()
+        }]
+    );
+    shell.handle_input(key(b'm'), 130);
+    assert!(shell.snout.matrix.is_some());
+    assert!(click(&mut shell, back).is_empty());
+    assert!(shell.snout.matrix.is_none() && !shell.snout.active());
+}
+
+#[test]
+fn matrix_controls_change_action_and_protection_independently() {
+    use corgos_abi::input::{KEY_F5, KEY_F6};
+    let (mut shell, r) = launch();
+    let (go, _, next) = buttons(r);
+    let key = |c: u8| InputEvent::key(c as u16, c, 0, true);
+    for (n, action) in [MatrixAction::Join, MatrixAction::Wait, MatrixAction::Ring]
+        .into_iter()
+        .enumerate()
+    {
+        for protected in [true, false] {
+            shell.handle_input(key(b'm'), 1);
+            for &c in b"example.org\t!room:test" {
+                assert!(shell.handle_input(key(c), 2).is_empty());
+            }
+            if !protected {
+                shell.handle_input(InputEvent::key(KEY_F6, 0, 0, true), 3);
+            }
+            for i in 0..n {
+                if i == 0 {
+                    shell.handle_input(InputEvent::key(KEY_F5, 0, 0, true), 4);
+                } else {
+                    assert!(click(&mut shell, next).is_empty());
+                }
+            }
+            assert_eq!(
+                click(&mut shell, go),
+                [DesktopAction::SnoutMatrix {
+                    action,
+                    protected,
+                    server: "example.org".into(),
+                    room: "!room:test".into()
+                }]
+            );
+            let verb = ["join", "wait", "start"][n];
+            let suffix = if protected { "-secure" } else { "" };
+            assert_eq!(action.option(protected), format!("--matrix-{verb}{suffix}"));
+        }
+    }
 }

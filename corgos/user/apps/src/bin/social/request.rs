@@ -38,10 +38,10 @@ pub fn file(path: &str) -> Result<String, &'static str> {
     String::from_utf8(bytes).map_err(|_| "expected UTF-8")
 }
 
-pub fn bearer(path: &str) -> Result<Secret, &'static str> {
-    let data = posix::read_private_text(path)
-        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")?;
-    auth::authorization(Secret(data))
+pub fn token_file(path: &str) -> Result<Secret, &'static str> {
+    posix::read_private_text(path)
+        .map(Secret)
+        .map_err(|_| "expected a private token file owned by you (mode 0400 or 0600)")
 }
 
 pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {
@@ -50,7 +50,7 @@ pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {
 
 // Check the same absolute deadline underneath TLS, including handshake
 // and partial HTTP headers. A peer cannot buy more time by dripping bytes.
-struct Deadline<T>(T, u64);
+pub(crate) struct Deadline<T>(pub T, pub u64);
 
 impl<T> Deadline<T> {
     fn expired(&self) -> bool {
@@ -65,7 +65,7 @@ impl HttpConnector for Deadline<Connector> {
         if self.expired() {
             return Err(HttpError::IoError);
         }
-        Ok(Deadline(self.0.connect(host, port)?, self.1))
+        Ok(Deadline(self.0.connect_until(host, port, self.1)?, self.1))
     }
 }
 
@@ -74,18 +74,14 @@ impl HttpStream for Deadline<TcpStream> {
         if self.1 == u64::MAX {
             return self.0.read(buf);
         }
-        let wait = self.1.saturating_sub(sys::clock_ns() / 1_000_000).min(15_000);
-        if wait == 0 {
-            return Err(HttpError::IoError);
-        }
-        self.0.read_timeout(buf, wait as i32)?.ok_or(HttpError::IoError)
+        self.0.read_until(buf, self.1)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        if self.expired() {
-            return Err(HttpError::IoError);
+        if self.1 == u64::MAX {
+            return self.0.write_all(buf);
         }
-        self.0.write_all(buf)
+        self.0.write_until(buf, self.1)
     }
 }
 

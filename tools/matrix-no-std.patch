@@ -1,0 +1,447 @@
+--- a/vodozemac/Cargo.toml
++++ b/vodozemac/Cargo.toml
+@@ -68,0 +69 @@
++default-features = false
+@@ -71,0 +73 @@
++path = "../base64"
+@@ -72,0 +75,2 @@
++default-features = false
++features = ["alloc"]
+@@ -76,4 +80,2 @@
+-features = [
+-    "std",
+-    "alloc",
+-]
++default-features = false
++features = ["alloc"]
+@@ -131,0 +134 @@
++path = "../matrix-pickle"
+@@ -135,0 +139,2 @@
++default-features = false
++features = ["derive"]
+@@ -138,0 +144,2 @@
++default-features = false
++features = ["sys_rng", "std_rng"]
+@@ -142 +149,2 @@
+-features = ["derive"]
++default-features = false
++features = ["alloc", "derive"]
+@@ -145,0 +154,2 @@
++default-features = false
++features = ["alloc"]
+@@ -148,0 +159,2 @@
++default-features = false
++features = ["alloc"]
+@@ -155,0 +168,2 @@
++default-features = false
++features = ["i128"]
+@@ -158,0 +173 @@
++default-features = false
+@@ -197,0 +213,13 @@
++
++[dependencies.no_std_io2]
++version = "=0.9.4"
++default-features = false
++features = ["alloc"]
++
++[dependencies.hashbrown]
++version = "=0.17.2"
++default-features = false
++
++[dependencies.siphasher]
++version = "=1.0.5"
++default-features = false
+--- a/vodozemac/src/cipher/key.rs
++++ b/vodozemac/src/cipher/key.rs
+@@ -17,0 +18 @@
++use alloc::boxed::Box;
+--- a/vodozemac/src/cipher/mod.rs
++++ b/vodozemac/src/cipher/mod.rs
+@@ -18,0 +19 @@
++use alloc::vec::Vec;
+--- a/vodozemac/src/ecies/messages.rs
++++ b/vodozemac/src/ecies/messages.rs
+@@ -15,0 +16,3 @@
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::format;
+--- a/vodozemac/src/ecies/mod.rs
++++ b/vodozemac/src/ecies/mod.rs
+@@ -83,0 +84,5 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::format;
++use alloc::borrow::ToOwned;
+@@ -86 +91 @@
+-use rand::rng;
++use crate::rng;
+@@ -314,2 +319,2 @@
+-impl std::fmt::Debug for EstablishedEcies {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for EstablishedEcies {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/hpke/messages.rs
++++ b/vodozemac/src/hpke/messages.rs
+@@ -15,0 +16,3 @@
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::borrow::ToOwned;
+--- a/vodozemac/src/hpke/mod.rs
++++ b/vodozemac/src/hpke/mod.rs
+@@ -70,0 +71,2 @@
++use alloc::vec::Vec;
++use alloc::string::String;
+@@ -117,2 +119,2 @@
+-impl std::fmt::Debug for Role {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for Role {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -225,2 +227,2 @@
+-impl std::fmt::Debug for EstablishedHpkeChannel {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for EstablishedHpkeChannel {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/hpke/recipient.rs
++++ b/vodozemac/src/hpke/recipient.rs
+@@ -15,0 +16,3 @@
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::borrow::ToOwned;
+@@ -52,2 +55,2 @@
+-impl std::fmt::Debug for HpkeRecipientChannel {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for HpkeRecipientChannel {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -156,2 +159,2 @@
+-impl std::fmt::Debug for UnidirectionalRecipientChannel {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for UnidirectionalRecipientChannel {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/hpke/response_context.rs
++++ b/vodozemac/src/hpke/response_context.rs
+@@ -24,0 +25,2 @@
++use alloc::vec::Vec;
++use alloc::format;
+--- a/vodozemac/src/hpke/sender.rs
++++ b/vodozemac/src/hpke/sender.rs
+@@ -15,0 +16,3 @@
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::borrow::ToOwned;
+@@ -131,2 +134,2 @@
+-impl std::fmt::Debug for UnidirectionalSenderChannel {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for UnidirectionalSenderChannel {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/lib.rs
++++ b/vodozemac/src/lib.rs
+@@ -213,0 +214,9 @@
++
++#![no_std]
++extern crate alloc;
++// matrix-pickle-derive names the I/O traits through std::io.
++extern crate no_std_io2 as std;
++
++fn rng() -> rand::rngs::StdRng {
++    rand::make_rng()
++}
+--- a/vodozemac/src/megolm/group_session.rs
++++ b/vodozemac/src/megolm/group_session.rs
+@@ -15,0 +16 @@
++use alloc::string::String;
+--- a/vodozemac/src/megolm/inbound_group_session.rs
++++ b/vodozemac/src/megolm/inbound_group_session.rs
+@@ -16 +16,3 @@
+-use std::cmp::Ordering;
++use alloc::vec::Vec;
++use alloc::string::String;
++use core::cmp::Ordering;
+--- a/vodozemac/src/megolm/message.rs
++++ b/vodozemac/src/megolm/message.rs
+@@ -17 +17,3 @@
+-use std::fmt::Debug;
++use alloc::vec::Vec;
++use alloc::string::String;
++use core::fmt::Debug;
+@@ -314 +316 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/megolm/ratchet.rs
++++ b/vodozemac/src/megolm/ratchet.rs
+@@ -16,0 +17,2 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
+@@ -18 +20,2 @@
+-use rand::{Rng, rng};
++use rand::Rng;
++use crate::rng;
+--- a/vodozemac/src/megolm/session_keys.rs
++++ b/vodozemac/src/megolm/session_keys.rs
+@@ -15,0 +16,3 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use alloc::string::String;
+--- a/vodozemac/src/olm/account/mod.rs
++++ b/vodozemac/src/olm/account/mod.rs
+@@ -19 +19,3 @@
+-use std::collections::HashMap;
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::collections::BTreeMap as HashMap;
+@@ -839,0 +842 @@
++    use alloc::{boxed::Box,vec::Vec};
+--- a/vodozemac/src/olm/account/one_time_keys.rs
++++ b/vodozemac/src/olm/account/one_time_keys.rs
+@@ -16 +16,22 @@
+-use std::collections::{BTreeMap, HashMap};
++use alloc::vec::Vec;
++use alloc::collections::BTreeMap;
++
++// Preserve the public key type's Eq and Hash, including its representation
++// semantics. Use a fresh keyed map with the same SipHash-1-3 as std.
++#[derive(Clone)]
++pub(super) struct MapState(siphasher::sip::SipHasher13);
++
++impl Default for MapState {
++    fn default() -> Self {
++        use rand::Rng;
++        let mut rng = crate::rng();
++        Self(siphasher::sip::SipHasher13::new_with_keys(rng.next_u64(), rng.next_u64()))
++    }
++}
++
++impl core::hash::BuildHasher for MapState {
++    type Hasher = siphasher::sip::SipHasher13;
++    fn build_hasher(&self) -> Self::Hasher { self.0 }
++}
++
++type HashMap<K, V> = hashbrown::HashMap<K, V, MapState>;
+@@ -163 +184 @@
+-        let mut key_ids_by_key = HashMap::new();
++        let mut key_ids_by_key = HashMap::default();
+--- a/vodozemac/src/olm/messages/message.rs
++++ b/vodozemac/src/olm/messages/message.rs
+@@ -16 +16,3 @@
+-use std::fmt::Debug;
++use alloc::vec::Vec;
++use alloc::string::String;
++use core::fmt::Debug;
+@@ -244 +246 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/messages/mod.rs
++++ b/vodozemac/src/olm/messages/mod.rs
+@@ -20,0 +21,2 @@
++use alloc::vec::Vec;
++use alloc::string::String;
+--- a/vodozemac/src/olm/messages/pre_key.rs
++++ b/vodozemac/src/olm/messages/pre_key.rs
+@@ -16 +16,3 @@
+-use std::fmt::Debug;
++use alloc::vec::Vec;
++use alloc::string::String;
++use core::fmt::Debug;
+--- a/vodozemac/src/olm/session/chain_key.rs
++++ b/vodozemac/src/olm/session/chain_key.rs
+@@ -15,0 +16 @@
++use alloc::boxed::Box;
+--- a/vodozemac/src/olm/session/double_ratchet.rs
++++ b/vodozemac/src/olm/session/double_ratchet.rs
+@@ -16 +16 @@
+-use std::fmt::{Debug, Formatter};
++use core::fmt::{Debug, Formatter};
+@@ -196 +196 @@
+-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+@@ -260 +260 @@
+-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+@@ -329 +329 @@
+-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+@@ -372 +372 @@
+-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/session/message_key.rs
++++ b/vodozemac/src/olm/session/message_key.rs
+@@ -16 +16,3 @@
+-use std::fmt::Debug;
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use core::fmt::Debug;
+@@ -50 +52 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/session/mod.rs
++++ b/vodozemac/src/olm/session/mod.rs
+@@ -24 +24,2 @@
+-use std::fmt::Debug;
++use alloc::{string::String,vec::Vec};
++use core::fmt::Debug;
+@@ -184 +185 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -273 +274 @@
+-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
++    /// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+--- a/vodozemac/src/olm/session/ratchet.rs
++++ b/vodozemac/src/olm/session/ratchet.rs
+@@ -16 +16 @@
+-use std::fmt::Debug;
++use core::fmt::Debug;
+@@ -57 +57 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/session/receiver_chain.rs
++++ b/vodozemac/src/olm/session/receiver_chain.rs
+@@ -16 +16,3 @@
+-use std::fmt::Debug;
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use core::fmt::Debug;
+@@ -117 +119 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -161 +163 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/session/root_key.rs
++++ b/vodozemac/src/olm/session/root_key.rs
+@@ -15,0 +16 @@
++use alloc::boxed::Box;
+--- a/vodozemac/src/olm/session_keys.rs
++++ b/vodozemac/src/olm/session_keys.rs
+@@ -16,0 +17 @@
++use alloc::string::String;
+@@ -60,2 +61,2 @@
+-impl std::fmt::Debug for SessionKeys {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for SessionKeys {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/olm/shared_secret.rs
++++ b/vodozemac/src/olm/shared_secret.rs
+@@ -34,0 +35 @@
++use alloc::boxed::Box;
+--- a/vodozemac/src/pk_encryption.rs
++++ b/vodozemac/src/pk_encryption.rs
+@@ -49,0 +50,3 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use alloc::string::String;
+--- a/vodozemac/src/sas.rs
++++ b/vodozemac/src/sas.rs
+@@ -54,0 +55,4 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::vec;
+@@ -57 +61 @@
+-use rand::rng;
++use crate::rng;
+@@ -129,2 +133,2 @@
+-impl std::fmt::Debug for EstablishedSas {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for EstablishedSas {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+--- a/vodozemac/src/types/curve25519.rs
++++ b/vodozemac/src/types/curve25519.rs
+@@ -16 +16,5 @@
+-use std::fmt::Display;
++use alloc::vec::Vec;
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::format;
++use core::fmt::Display;
+@@ -20 +24 @@
+-use rand::rng;
++use crate::rng;
+@@ -196 +200 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -201,2 +205,2 @@
+-impl std::fmt::Debug for Curve25519PublicKey {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for Curve25519PublicKey {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -204 +208 @@
+-        <str as std::fmt::Debug>::fmt(&s, f)
++        <str as core::fmt::Debug>::fmt(&s, f)
+--- a/vodozemac/src/types/ed25519.rs
++++ b/vodozemac/src/types/ed25519.rs
+@@ -16 +16,4 @@
+-use std::fmt::Display;
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::format;
++use core::fmt::Display;
+@@ -24 +27 @@
+-use rand::rng;
++use crate::rng;
+@@ -163 +166 @@
+-        use std::ops::DerefMut;
++        use core::ops::DerefMut;
+@@ -427 +430 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -432,2 +435,2 @@
+-impl std::fmt::Debug for Ed25519PublicKey {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for Ed25519PublicKey {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -435 +438 @@
+-        <str as std::fmt::Debug>::fmt(&s, f)
++        <str as core::fmt::Debug>::fmt(&s, f)
+@@ -471 +474 @@
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -476,2 +479,2 @@
+-impl std::fmt::Debug for Ed25519Signature {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl core::fmt::Debug for Ed25519Signature {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+@@ -479 +482 @@
+-        <str as std::fmt::Debug>::fmt(&s, f)
++        <str as core::fmt::Debug>::fmt(&s, f)
+--- a/vodozemac/src/types/mod.rs
++++ b/vodozemac/src/types/mod.rs
+@@ -24,0 +25 @@
++use alloc::string::String;
+--- a/vodozemac/src/utilities/mod.rs
++++ b/vodozemac/src/utilities/mod.rs
+@@ -18,0 +19,3 @@
++use alloc::vec::Vec;
++use alloc::string::String;
++use alloc::vec;
+--- a/matrix-pickle/Cargo.toml
++++ b/matrix-pickle/Cargo.toml
+@@ -42,0 +43,6 @@
++default-features = false
++
++[dependencies.no_std_io2]
++version = "=0.9.4"
++default-features = false
++features = ["alloc"]
+--- a/matrix-pickle/src/decode.rs
++++ b/matrix-pickle/src/decode.rs
+@@ -14,0 +15,2 @@
++use alloc::vec::Vec;
++use alloc::boxed::Box;
+--- a/matrix-pickle/src/encode.rs
++++ b/matrix-pickle/src/encode.rs
+@@ -15,0 +16 @@
++use alloc::vec::Vec;
+--- a/matrix-pickle/src/lib.rs
++++ b/matrix-pickle/src/lib.rs
+@@ -30,0 +31,5 @@
++#![no_std]
++extern crate alloc;
++// matrix-pickle-derive names the I/O traits through std::io.
++extern crate no_std_io2 as std;
++
+--- a/base64/src/decode.rs
++++ b/base64/src/decode.rs
+@@ -87,2 +87 @@
+-#[cfg(any(feature = "std", test))]
+-impl error::Error for DecodeError {}
++impl core::error::Error for DecodeError {}

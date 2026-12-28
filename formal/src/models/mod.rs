@@ -10,6 +10,10 @@ pub mod elf_layout;
 pub mod event_driver_ring;
 pub mod fork;
 pub mod jail_path;
+#[cfg(test)]
+mod matrix_call;
+#[cfg(test)]
+mod matrix_capture;
 pub mod microkernel_ipc;
 #[cfg(test)]
 mod nvme_completions;

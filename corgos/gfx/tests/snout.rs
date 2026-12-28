@@ -303,3 +303,175 @@ fn preview_expires_without_saving_or_catching_up() {
         assert!(c.captures.len() <= 120);
     });
 }
+
+#[test]
+fn matrix_video_keeps_transport_and_capture_status_visible() {
+    let mut screen = screen::Screen::default();
+    let picture = Picture {
+        width: 4,
+        height: 4,
+        pixels: vec![0xd70000; 16],
+    };
+    let mut output = Vec::new();
+    for size in [(80, 24), (56, 20)] {
+        screen
+            .draw(
+                &picture,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                screen::View::Matrix { chart: None },
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let text = std::str::from_utf8(&output).unwrap();
+        for label in [
+            "Camera off",
+            "Mic muted",
+            "Media server can access this call",
+            "[Q] Hang up",
+        ] {
+            assert!(text.contains(label));
+        }
+        assert!(!text.contains("CAM ON") && !text.contains("UNENCRYPTED"));
+        output.clear();
+    }
+    assert!(screen
+        .draw(
+            &picture,
+            "Snout  Matrix  VP8",
+            (40, 12),
+            &Default::default(),
+            screen::View::Matrix { chart: None },
+            |_| true
+        )
+        .is_err());
+}
+
+#[test]
+fn matrix_opus_clears_previous_video_and_keeps_capture_status_visible() {
+    let mut screen = screen::Screen::default();
+    let frame = Picture {
+        width: 2,
+        height: 2,
+        pixels: vec![0xff0000; 4],
+    };
+    let size = (56, 20);
+    let public = screen::View::Matrix { chart: None };
+    for view in [
+        public,
+        screen::View::Protected(screen::Controls {
+            mic: true,
+            voice: true,
+            ready: true,
+            ..Default::default()
+        }),
+    ] {
+        let mut output = Vec::new();
+        let mut collect = |bytes: &[u8]| {
+            output.extend_from_slice(bytes);
+            true
+        };
+        screen
+            .draw(
+                &frame,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                view,
+                &mut collect,
+            )
+            .unwrap();
+        output.clear();
+        screen
+            .listen(size, view, |bytes| {
+                output.extend_from_slice(bytes);
+                true
+            })
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        for label in [
+            "\x1b[2J",
+            "Snout  Matrix  Opus",
+            "Camera off",
+            "Audio only",
+            "[Q]",
+        ] {
+            assert!(s.contains(label));
+        }
+        assert!(!s.contains("VP8") && !s.contains("\x1b[38;5;"));
+        if view == public {
+            assert!(s.contains("Media server can access this call") && s.contains("Mic muted"));
+        } else {
+            assert!(
+                s.contains("End-to-end encrypted")
+                    && s.contains("MIC ON")
+                    && s.contains("Speaker paused")
+            );
+        }
+        // A resumed keyframe of the same dimensions and colors still needs
+        // a full repaint after the audio panel replaced it.
+        output.clear();
+        screen
+            .draw(
+                &frame,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                view,
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        assert!(s.contains("\x1b[2J") && s.contains("VP8") && s.contains("\x1b[38;5;"));
+    }
+    assert!(screen.listen((40, 20), public, |_| true).is_err());
+    assert!(screen.listen(size, public, |_| false).is_err());
+}
+
+#[test]
+fn protected_video_repaints_consent_and_capture_indicators() {
+    let mut screen = screen::Screen::default();
+    let picture = Picture {
+        width: 4,
+        height: 4,
+        pixels: vec![0; 16],
+    };
+    let mut c = screen::Controls {
+        ready: true,
+        voice: true,
+        ..Default::default()
+    };
+    for stage in 0..5 {
+        c.prompt = stage == 1;
+        c.camera = stage == 2;
+        c.mic = stage == 3;
+        let mut output = Vec::new();
+        screen
+            .draw(
+                &picture,
+                "Snout  Matrix  VP8",
+                (56, 20),
+                &Default::default(),
+                screen::View::Protected(c),
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        assert!(s.contains("End-to-end encrypted"));
+        assert_eq!(s.contains("CAM ON"), c.camera);
+        assert_eq!(s.contains("Camera off"), !c.camera);
+        assert_eq!(s.contains("MIC ON"), c.mic);
+        assert_eq!(s.contains("Mic muted"), !c.mic);
+        assert_eq!(s.contains("Share camera for 60 s?"), c.prompt);
+    }
+}

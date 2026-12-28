@@ -1157,6 +1157,10 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     return (reply, false, false);
                 }
             }
+            if x == PosixOp::Connect as u64 && msg.words[5] != 0 && msg.words[5] <= sys::clock_ns() {
+                reply.words[0] = (-ETIMEDOUT as i64) as u64;
+                return (reply, false, false);
+            }
             let mut req = msg;
             req.words[0] = sid as u64;
             if x == PosixOp::Accept as u64 { req.words[1] = 1; }
@@ -1195,10 +1199,11 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     // if a disconnected NIC never posts another event.
                     let deadline_ns = sys::clock_ns()
                         .saturating_add(corgos_net::stack::TCP_CONNECT_TIMEOUT_NS);
+                    let deadline_ns = if msg.words[5] == 0 { deadline_ns } else { deadline_ns.min(msg.words[5]) };
                     st.deferred_io.push(DeferredIo::NetConnect { pid, sid, reply_cap, deadline_ns });
                     deferred = true;
                 }
-                Ok(r) if x == PosixOp::SendTo as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                Ok(r) if x == PosixOp::SendTo as u64 && msg.words[5] != 1 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetSend {
                         pid,
                         sid,
@@ -1211,7 +1216,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                     deferred = true;
                     keep_shm0 = true;
                 }
-                Ok(r) if x == PosixOp::RecvFrom as u64 && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                Ok(r) if x == PosixOp::RecvFrom as u64 && msg.words[5] != 1 && (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetRecv {
                         pid,
                         sid,
@@ -1250,10 +1255,9 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
         }
         x if x == PosixOp::DnsResolve as u64 => {
             let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            if x == PosixOp::Bind as u64
-                && !check_bind_port_allowed(msg.words[2] as u16, st.proc_creds(pid))
-            {
-                reply.words[0] = (-EACCES as i64) as u64;
+            let deadline_ns = if msg.words[5] == 0 { u64::MAX } else { msg.words[5] };
+            if deadline_ns <= sys::clock_ns() {
+                reply.words[0] = (-ETIMEDOUT as i64) as u64;
                 return (reply, false, false);
             }
             if jid != 0 {
@@ -1272,6 +1276,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &msg) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetDns {
+                        deadline_ns,
                         pid,
                         reply_cap,
                         shm_cap: shm0,
@@ -1587,9 +1592,67 @@ fn handle_jail_ops(
     Some(reply)
 }
 
+/// Keep EAGAIN a synchronous result. In particular, no DeferredIo may hold
+/// the caller's frame while its owner advances an independent media timer.
+fn udp_op(st: &mut PosixState, pid: u32, mut msg: IpcMsg) -> Result<IpcMsg, i32> {
+    let now = sys::clock_ns();
+    udp_request(&msg, now)?;
+    let [fd, _, addr, port, ..] = msg.words;
+    let proc = st.procs.get(&pid).ok_or(-EBADF)?;
+    let Some(Some(FdKind::Socket(sid))) = proc.fds.get(fd as usize) else {
+        return Err(-EBADF);
+    };
+    let (sid, jail) = (*sid, proc.jail_id);
+    if st.socket_meta.get(&sid).is_none_or(|meta| meta.proto != FILTER_PROTO_UDP) {
+        return Err(-EINVAL);
+    }
+    let binding = msg.tag == PosixOp::UdpBind as u64;
+    if binding {
+        let requested = addr as u16;
+        if !check_bind_port_allowed(requested, st.proc_creds(pid))
+            || (jail != 0 && !st.jails.check_net_bind(jail, FILTER_PROTO_UDP, requested))
+        {
+            return Err(-EACCES);
+        }
+    } else if msg.tag == PosixOp::UdpTrySend as u64 && jail != 0
+        && !st.jails.check_net_egress(jail, FILTER_PROTO_UDP, addr as u32, port as u16)
+    {
+        return Err(-EACCES);
+    }
+    msg.words[0] = sid as u64;
+    // An IPC failure can leave the transfer frame in use. Return EIO so
+    // the client retires it. ETIMEDOUT is reserved for a rejected deadline
+    // before a transfer starts, when the frame is safe to use again.
+    let reply = sys::ipc_call_timeout(SLOT_NET_EP, &msg, 100_000_000).map_err(|_| -EIO)?;
+    if binding && reply.words[0] == 0 {
+        if let Some(meta) = st.socket_meta.get_mut(&sid) {
+            meta.local_port = reply.words[2] as u16;
+        }
+    }
+    Ok(reply)
+}
+
 fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
     let pid = msg.badge as u32;
     let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
+    if (PosixOp::UdpBind as u64..=PosixOp::UdpTryRecv as u64).contains(&msg.tag) {
+        let reply = udp_op(st, pid, msg).unwrap_or_else(|e| IpcMsg {
+            words: [e as u64, 0, 0, 0, 0, 0], ..IpcMsg::default()
+        });
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        return;
+    }
+    if msg.tag == PosixOp::Microphone as u64 {
+        st.handle_microphone(pid, &msg, reply_cap);
+        return;
+    }
+    if msg.tag == PosixOp::AudioStream as u64 {
+        st.handle_playback(pid, &msg, reply_cap);
+        return;
+    }
     if msg.tag == PosixOp::CameraCapture as u64 {
         st.handle_camera(pid, &msg, reply_cap);
         return;
@@ -1649,6 +1712,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let after = sys::clock_ns();
         state.service_console_lock(after, wait_items[0].triggered_badge & (1u64 << WAKE_LOCK_BIT) != 0);
         state.expire_camera(after);
+        state.expire_playback(after);
+        state.expire_microphone(after);
         if state.has_timed_futexes() {
             state.expire_timed_futexes(after);
         }

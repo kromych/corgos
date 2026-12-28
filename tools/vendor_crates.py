@@ -5,6 +5,7 @@ import json
 import subprocess
 
 import check_vendor
+import vendor_matrix
 
 
 def sanitize_fixture() -> None:
@@ -29,6 +30,18 @@ def sanitize_fixture() -> None:
     manifest.write_text(json.dumps(checksums, separators=(",", ":")), encoding="utf-8")
 
 
+def sanitize_matrix() -> None:
+    for name, directories in vendor_matrix.FIXTURES.items():
+        crate = check_vendor.VENDOR / name
+        manifest = crate / ".cargo-checksum.json"
+        checksums = json.loads(manifest.read_bytes())
+        for path in list(checksums["files"]):
+            if path.startswith(directories):
+                (crate / path).unlink()
+                del checksums["files"][path]
+        manifest.write_text(json.dumps(checksums, separators=(",", ":")), encoding="utf-8")
+
+
 if __name__ == "__main__":
     subprocess.run(
         ["cargo", "vendor", "--locked", "--versioned-dirs", "vendor/crates"],
@@ -36,4 +49,5 @@ if __name__ == "__main__":
         check=True,
     )
     sanitize_fixture()
+    sanitize_matrix()
     check_vendor.main()

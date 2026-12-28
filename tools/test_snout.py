@@ -19,16 +19,17 @@ sys.path.insert(0, str(ROOT))
 import run  # noqa: E402
 
 
-def build(arch: str) -> Path:
+def build(arch: str, example: str = "snoutbench") -> Path:
     target = run.ARCH_CONFIG[arch]["user_target"]
     if arch == "x86_64":
         flags = f'--sysroot {run.USER_X64_SYSROOT} -C target-cpu=x86-64-v3 --cfg chacha20_backend="avx2"'
     else:
         flags = f"--sysroot {run.USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve"
+    flags += ' --cfg getrandom_backend="custom"'
     flags += (" -C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie"
               f" -C link-arg=--no-dynamic-linker -C link-arg=-T{ROOT / 'build/user.lds'}")
-    run.run_cargo(["--release", "--target", target, "-p", "corgos_apps", "--example", "snoutbench"], flags)
-    path = ROOT / "target" / target / "release/examples/snoutbench"
+    run.run_cargo(["--release", "--target", target, "-p", "corgos_apps", "--example", example], flags)
+    path = ROOT / "target" / target / "release/examples" / example
     run.check_user_elf(path, arch)
     return path
 
@@ -36,14 +37,15 @@ def build(arch: str) -> Path:
 class Guest:
     prompt = b"corgos:/home/corgi$ "
 
-    def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int):
+    def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int,
+                 second: socket.socket | None = None, *, synthetic_input: bool = False):
         cfg = run.ARCH_CONFIG[arch]
         addr = f"192.168.100.{number}/{24 if number == 1 else 25}"
         esp, ovmf, disk = run.assemble_images(
             arch, True, True, output_dir=work, rc_cmd=f"ip addr add eth0 {addr}",
         )
         root = work / "target" / f"rootfs-{arch}"
-        shutil.copy(program, root / "bin/snoutbench")
+        shutil.copy(program, root / "bin" / program.name)
         run.mkext2.build_ext2_image(root, disk, size_mib=64)
         fd = link.fileno()
         cmd = [
@@ -58,10 +60,21 @@ class Guest:
             "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
             "-netdev", f"socket,id=net0,fd={fd}",
             "-device", f"virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:0{number}",
-            "-device", "virtio-rng-pci", "-nographic",
         ]
+        fds = [fd]
+        if second is not None:
+            # With four PCI INTx lines on Arm virt, keep the second NIC
+            # ahead of RNG so it does not share the console's interrupt.
+            fds.append(second.fileno())
+            cmd.extend(["-netdev", f"socket,id=net1,fd={second.fileno()}",
+                        "-device", f"virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:35:0{number}"])
+        if synthetic_input:
+            # The built-in null backend cannot access host audio devices.
+            cmd.extend(["-audiodev", "none,id=quiet", "-device", "intel-hda",
+                        "-device", "hda-micro,audiodev=quiet"])
+        cmd.extend(["-device", "virtio-rng-pci", "-nographic"])
         self.pending = b""
-        self.proc = subprocess.Popen(cmd, cwd=ROOT, pass_fds=(fd,), stdin=subprocess.PIPE,
+        self.proc = subprocess.Popen(cmd, cwd=ROOT, pass_fds=fds, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def stop(self):
@@ -87,12 +100,15 @@ class Guest:
         self.proc.stdin.write(command.encode() + b"\n")
         self.proc.stdin.flush()
 
-    def identity(self) -> str:
+    def login(self):
         self.expect(b"tty1 login: ", 120)
         self.send("corgi")
         self.expect(b"Password: ")
         self.send("")
         self.expect(self.prompt)
+
+    def identity(self) -> str:
+        self.login()
         self.send("snoutbench --identity /tmp/test.key")
         result = self.expect(self.prompt)
         pin = re.search(rb"(?m)^([0-9a-f]{64})\r?$", result)

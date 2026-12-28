@@ -217,7 +217,7 @@ pub enum DeferredIo {
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
-    NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize },
+    NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
@@ -277,6 +277,10 @@ mod display;
 mod session_lock;
 #[path = "camera.rs"]
 pub mod camera;
+#[path = "playback.rs"]
+mod playback;
+#[path = "microphone.rs"]
+mod microphone;
 
 /// Weak identities only. A controlling terminal must never hold a pipe open
 /// or delay EOF on disconnect. Pipe IDs are monotonic for the server lifetime.
@@ -612,6 +616,8 @@ pub struct PosixState {
     /// One foreground process may control scanout and physical input.
     display_pid: Option<u32>,
     camera: Option<camera::Capture>,
+    playback: Option<playback::Playback>,
+    microphone: Option<microphone::Capture>,
     /// PID of the interactive shell owning each virtual console (`0` = not spawned yet).
     pub vt_shell_pids: [u32; NUM_VTS],
     console_lock: session_lock::ConsoleLock,
@@ -703,6 +709,8 @@ impl PosixState {
             seat_locked: false,
             display_pid: None,
             camera: None,
+            playback: None,
+            microphone: None,
             vt_shell_pids: [0; NUM_VTS],
             console_lock: session_lock::ConsoleLock::new(),
             secondary_shell_pid: 0,
@@ -988,6 +996,7 @@ impl PosixState {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. }
                     if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
                 {
@@ -1020,6 +1029,7 @@ impl PosixState {
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
                     let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
@@ -1029,6 +1039,14 @@ impl PosixState {
         }
         if let Some(capture) = &self.camera {
             let rem = capture.deadline.saturating_sub(now_ns).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        if let Some(stream) = &self.playback {
+            let rem = stream.deadline.saturating_sub(now_ns).max(1);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        if let Some(stream) = &self.microphone {
+            let rem = stream.deadline.saturating_sub(now_ns).max(1);
             best = Some(best.map_or(rem, |b| b.min(rem)));
         }
         if let Some(deadline) = self.console_lock.retry_at {
@@ -3736,14 +3754,18 @@ impl PosixState {
                         }
                     }
                 }
-                DeferredIo::NetDns { pid, reply_cap, shm_cap, len } => {
+                item @ DeferredIo::NetDns { reply_cap, shm_cap, len, deadline_ns, .. } => {
+                    if now_ns >= deadline_ns {
+                        if shm_cap != 0 {
+                            let _ = sys::cap_delete(shm_cap);
+                        }
+                        let mut r = IpcMsg::default();
+                        r.words[0] = (-ETIMEDOUT as i64) as u64;
+                        let _ = sys::ipc_reply(reply_cap, &r);
+                        continue;
+                    }
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetDns {
-                            pid,
-                            reply_cap,
-                            shm_cap,
-                            len,
-                        });
+                        self.deferred_io.push(item);
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -3755,12 +3777,7 @@ impl PosixState {
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetDns {
-                                pid,
-                                reply_cap,
-                                shm_cap,
-                                len,
-                            });
+                            self.deferred_io.push(item);
                         }
                         Ok(r) => {
                             if shm_cap != 0 {

@@ -233,6 +233,8 @@ pub const SOCK_DGRAM: i32 = 2;
 pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+/// Ethernet IPv4 without fragmentation (1500 byte MTU, 20 + 8 byte headers).
+pub const UDP_MAX_PAYLOAD: usize = 1472;
 
 pub const PROT_NONE: i32 = 0;
 pub const PROT_READ: i32 = 1;
@@ -271,6 +273,7 @@ pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
 pub const ENODATA: i32 = 61;
+pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const EADDRINUSE: i32 = 98;
 pub const ECONNREFUSED: i32 = 111;
@@ -536,7 +539,10 @@ pub enum PosixOp {
     Bind = 51,
     Listen = 52,
     Accept = 53,
+    /// words[5] optionally shortens the TCP handshake deadline (absolute
+    /// monotonic ns). On timeout close the socket before any further use.
     Connect = 54,
+    /// SendTo and RecvFrom return EAGAIN without deferral if words[5] is 1.
     SendTo = 55,
     RecvFrom = 56,
     Shutdown = 57,
@@ -593,6 +599,7 @@ pub enum PosixOp {
     BootSnapshot = 88,
     NetInfo = 90,
     NetPing = 91,
+    /// Optional absolute monotonic deadline in ns in words[5].
     DnsResolve = 92,
     NtpSync = 93,
     NetStat = 94,
@@ -633,7 +640,85 @@ pub enum PosixOp {
     Pread = 125,
     /// Query the caller's connected socket, words[0] = fd. On success
     /// reply[1..4] carries the interface IPv4, prefix length and peer IPv4.
+    /// reply[4..6] is the NIC key when available.
     SocketIpv4 = 126,
+    /// Bind a fresh UDP socket to an active local IPv4, port (0 allocates)
+    /// and optional NIC key. The address must select exactly one interface.
+    UdpBind = 127,
+    /// Query the bound IPv4 and actual UDP port in reply[1..3].
+    UdpLocal = 128,
+    /// Nonblocking datagram I/O. Unlike SendTo and RecvFrom, never enqueue
+    /// a deferred request. The absolute monotonic deadline is in words[5].
+    UdpTrySend = 129,
+    /// Consume one datagram or return EAGAIN. EMSGSIZE consumes a truncated
+    /// datagram without delivering its prefix as a successful receive.
+    UdpTryRecv = 130,
+    /// One foreground playback stream. No raw mixer, input or volume RPCs.
+    AudioStream = 131,
+    /// One explicitly authorized foreground microphone session.
+    Microphone = 132,
+    /// Private posixd to seriald one-shot confirmation.
+    SerialMicConsent = 133,
+}
+
+pub const PLAYBACK_OPEN: u64 = 1;
+pub const PLAYBACK_WRITE: u64 = 2;
+pub const PLAYBACK_STATUS: u64 = 3;
+pub const PLAYBACK_CLOSE: u64 = 4;
+pub const PLAYBACK_RELAY_BADGE: u64 = 1;
+pub const PLAYBACK_IDLE_NS: u64 = 1_000_000_000;
+/// Up to 120 ms of stereo 48 kHz signed 16-bit PCM.
+pub const PLAYBACK_MAX_FRAMES: usize = 5760;
+
+/// Validate both sides of the playback relay. An opening request has no
+/// token. All subsequent operations reference a live audiod generation.
+pub fn playback_request(msg: &crate::ipc::IpcMsg, now: u64) -> Result<(), i32> {
+    let [op, token, frames, reserved, spare, deadline] = msg.words;
+    let writing = op == PLAYBACK_WRITE;
+    if msg.tag != PosixOp::AudioStream as u64 || !(PLAYBACK_OPEN..=PLAYBACK_CLOSE).contains(&op)
+        || (op == PLAYBACK_OPEN) != (token == 0)
+        || reserved != 0 || spare != 0
+        || msg.cap_count != u8::from(writing)
+        || (writing && msg.caps[0] == 0)
+        || writing != (frames > 0) || frames > PLAYBACK_MAX_FRAMES as u64
+    {
+        return Err(-EINVAL);
+    }
+    if deadline <= now {
+        return Err(-ETIMEDOUT);
+    }
+    Ok(())
+}
+
+/// Validate the UDP request before forwarding any client capability.
+pub fn udp_request(msg: &crate::ipc::IpcMsg, now_ns: u64) -> Result<(), i32> {
+    let [fd, n, addr, port, reserved, deadline] = msg.words;
+    let send = msg.tag == PosixOp::UdpTrySend as u64;
+    let recv = msg.tag == PosixOp::UdpTryRecv as u64;
+    if fd > i32::MAX as u64 || msg.cap_count != u8::from(send || recv) {
+        return Err(-EINVAL);
+    }
+    if send || recv {
+        if msg.caps[0] == 0 || reserved != 0
+            || (send && (addr == 0 || addr > u32::MAX as u64 || port == 0 || port > u16::MAX as u64))
+            || (recv && (addr != 0 || port != 0))
+        {
+            return Err(-EINVAL);
+        }
+        if n > UDP_MAX_PAYLOAD as u64 {
+            return Err(-EMSGSIZE);
+        }
+    } else if msg.tag == PosixOp::UdpBind as u64 {
+        if n == 0 || n > u32::MAX as u64 || addr > u16::MAX as u64 {
+            return Err(-EINVAL);
+        }
+    } else if msg.tag != PosixOp::UdpLocal as u64 || msg.words[1..5] != [0; 4] {
+        return Err(-EINVAL);
+    }
+    if deadline <= now_ns {
+        return Err(-ETIMEDOUT);
+    }
+    Ok(())
 }
 
 /// Decode a single positional read into the caller's shared memory.
@@ -747,6 +832,77 @@ pub const fn same_tmux_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_limits_foreground_relay_to_one_stereo_block() {
+        let mut msg = crate::ipc::IpcMsg {
+            tag: PosixOp::AudioStream as u64,
+            words: [PLAYBACK_OPEN, 0, 0, 0, 0, 100],
+            ..Default::default()
+        };
+        assert_eq!(playback_request(&msg, 99), Ok(()));
+        assert_eq!(playback_request(&msg, 100), Err(-ETIMEDOUT));
+        msg.words[1] = 7;
+        assert_eq!(playback_request(&msg, 0), Err(-EINVAL));
+        for op in [PLAYBACK_STATUS, PLAYBACK_CLOSE] {
+            msg.words[0] = op;
+            assert_eq!(playback_request(&msg, 0), Ok(()));
+        }
+        msg.words = [PLAYBACK_WRITE, 7, PLAYBACK_MAX_FRAMES as u64, 0, 0, 100];
+        assert_eq!(playback_request(&msg, 0), Err(-EINVAL));
+        msg.cap_count = 1;
+        msg.caps[0] = 9;
+        assert_eq!(playback_request(&msg, 0), Ok(()));
+        for (idx, value) in [(0, 9), (1, 0), (2, 0), (2, PLAYBACK_MAX_FRAMES as u64 + 1), (3, 1), (4, 1)] {
+            let mut invalid = msg;
+            invalid.words[idx] = value;
+            assert_eq!(playback_request(&invalid, 0), Err(-EINVAL));
+        }
+        msg.cap_count = 2;
+        assert_eq!(playback_request(&msg, 0), Err(-EINVAL));
+    }
+
+    #[test]
+    fn udp_requests_validate_caps_lengths_endpoints_and_deadlines() {
+        let ip = u32::from_be_bytes([10, 1, 2, 3]) as u64;
+        let mut msg = crate::ipc::IpcMsg {
+            tag: PosixOp::UdpBind as u64,
+            words: [3, ip, 0, 0, 0, 100],
+            ..Default::default()
+        };
+        assert_eq!(udp_request(&msg, 99), Ok(()));
+        assert_eq!(udp_request(&msg, 100), Err(-ETIMEDOUT));
+        msg.words[2] = 65536;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.tag = PosixOp::UdpLocal as u64;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.words = [3, 0, 0, 0, 0, 100];
+        assert_eq!(udp_request(&msg, 0), Ok(()));
+        msg.cap_count = 1;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.tag = PosixOp::UdpTrySend as u64;
+        msg.words = [3, UDP_MAX_PAYLOAD as u64, ip, 5001, 0, 100];
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.caps[0] = 7;
+        assert_eq!(udp_request(&msg, 0), Ok(()));
+        msg.words[1] += 1;
+        assert_eq!(udp_request(&msg, 0), Err(-EMSGSIZE));
+        msg.words[1] = 0;
+        for (idx, value) in [(0, u64::MAX), (2, 1 << 32), (3, 0), (3, 65536), (4, 1)] {
+            let mut invalid = msg;
+            invalid.words[idx] = value;
+            assert_eq!(udp_request(&invalid, 0), Err(-EINVAL));
+        }
+        msg.tag = PosixOp::UdpTryRecv as u64;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.words = [3, 0, 0, 0, 0, 100];
+        assert_eq!(udp_request(&msg, 0), Ok(()));
+        msg.cap_count = 2;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+        msg.tag = PosixOp::RecvFrom as u64;
+        msg.cap_count = 0;
+        assert_eq!(udp_request(&msg, 0), Err(-EINVAL));
+    }
 
     #[test]
     fn camera_relay_requires_posix_and_a_live_bounded_request() {

@@ -140,7 +140,24 @@ impl<S: corgos_net::http::HttpStream> Reply<'_, S> {
     }
 }
 
-pub fn receipt(stream: &mut impl corgos_net::http::HttpStream) -> Result<(), &'static str> {
+impl<S> Drop for Reply<'_, S> {
+    fn drop(&mut self) {
+        self.data.fill(0);
+        core::hint::black_box(&self.data);
+    }
+}
+
+struct Chunks(alloc::vec::Vec<u8>);
+impl Drop for Chunks {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        core::hint::black_box(&self.0);
+    }
+}
+
+pub fn reply(
+    stream: &mut impl corgos_net::http::HttpStream,
+) -> Result<serde_json::Value, &'static str> {
     let mut reply = Reply {
         stream,
         data: alloc::vec![0; 16 * 1024],
@@ -194,8 +211,9 @@ pub fn receipt(stream: &mut impl corgos_net::http::HttpStream) -> Result<(), &'s
     if !json {
         return Err(UNKNOWN);
     }
-    let mut decoded = alloc::vec::Vec::new();
+    let mut decoded = Chunks(alloc::vec::Vec::new());
     let data = if chunked {
+        decoded.0.reserve_exact(reply.data.len());
         loop {
             let hex = reply.line()?.split(';').next().ok_or(UNKNOWN)?;
             let size = usize::from_str_radix(hex.trim(), 16).map_err(|_| UNKNOWN)?;
@@ -203,12 +221,12 @@ pub fn receipt(stream: &mut impl corgos_net::http::HttpStream) -> Result<(), &'s
                 while !reply.line()?.is_empty() {}
                 break;
             }
-            decoded.extend_from_slice(reply.take(size)?);
+            decoded.0.extend_from_slice(reply.take(size)?);
             if reply.take(2)? != b"\r\n" {
                 return Err(UNKNOWN);
             }
         }
-        decoded.as_slice()
+        decoded.0.as_slice()
     } else if let Some(size) = length {
         reply.take(size)?
     } else {
@@ -216,11 +234,18 @@ pub fn receipt(stream: &mut impl corgos_net::http::HttpStream) -> Result<(), &'s
         &reply.data[reply.pos..reply.end]
     };
     let doc = json::parse(core::str::from_utf8(data).map_err(|_| UNKNOWN)?).map_err(|_| UNKNOWN)?;
+    if !doc.is_object() || doc.get("errcode").is_some() {
+        return Err(UNKNOWN);
+    }
+    Ok(doc)
+}
+
+pub fn receipt(stream: &mut impl corgos_net::http::HttpStream) -> Result<(), &'static str> {
+    let doc = reply(stream)?;
     let id = doc["event_id"].as_str().ok_or(UNKNOWN)?;
     if id.starts_with('$')
         && (2..=255).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_graphic())
-        && doc.get("errcode").is_none()
     {
         Ok(())
     } else {

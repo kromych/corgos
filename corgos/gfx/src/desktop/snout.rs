@@ -9,6 +9,9 @@ use crate::{
 use alloc::{format, string::String, vec::Vec};
 use corgos_abi::input::{InputEvent, KEY_BS, KEY_ESC};
 
+#[path = "snout_matrix.rs"]
+mod matrix;
+
 const LIMIT_MS: u64 = 60_000;
 const STALL_MS: u64 = 5_000;
 
@@ -16,6 +19,7 @@ const STALL_MS: u64 = 5_000;
 pub struct Snout {
     preview: Option<Preview>,
     lan_peer: Option<String>,
+    matrix: Option<matrix::Form>,
     message: String,
 }
 
@@ -57,6 +61,7 @@ impl Snout {
     pub fn stop(&mut self, message: impl Into<String>) {
         self.preview = None;
         self.lan_peer = None;
+        self.matrix = None;
         self.message = message.into();
     }
 
@@ -186,7 +191,9 @@ impl DesktopShell {
         actions: &mut Vec<DesktopAction>,
     ) {
         let (toggle, save, lan) = buttons(rect);
-        if self.snout.lan_peer.is_some() {
+        if self.snout.matrix.is_some() {
+            self.snout.matrix_click(rect, x, y, actions);
+        } else if self.snout.lan_peer.is_some() {
             if toggle.contains(x, y) {
                 self.snout.call(false, actions);
             } else if save.contains(x, y) {
@@ -194,6 +201,8 @@ impl DesktopShell {
             } else if lan.contains(x, y) {
                 self.snout.stop("");
             }
+        } else if matrix::button(rect).contains(x, y) {
+            self.snout.enter_matrix();
         } else if lan.contains(x, y) {
             self.snout.enter_lan();
         } else if toggle.contains(x, y) {
@@ -214,17 +223,20 @@ impl DesktopShell {
         actions: &mut Vec<DesktopAction>,
     ) {
         if ev.code == KEY_ESC {
-            if self.snout.active() || self.snout.lan_peer.is_some() {
+            if self.snout.active() || self.snout.lan_peer.is_some() || self.snout.matrix.is_some() {
                 self.snout.stop("");
             } else {
                 self.close_window(WindowKind::Snout);
             }
         } else if ev.ctrl() || ev.alt() {
             return;
+        } else if self.snout.matrix.is_some() {
+            self.snout.edit_matrix(ev, actions);
         } else if self.snout.lan_peer.is_some() {
             self.snout.edit_peer(ev, actions);
         } else {
             match ev.ascii().to_ascii_lowercase() {
+                b'm' => self.snout.enter_matrix(),
                 b'l' => self.snout.enter_lan(),
                 b'p' => self.snout.start(now_ms),
                 b's' if self.snout.jpeg().is_some() => actions.push(DesktopAction::SaveSnout),
@@ -314,20 +326,32 @@ pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canv
     let (toggle, save, lan) = buttons(r);
     let live = state.active();
     let ready = state.jpeg().is_some();
-    let labels = if state.lan_peer.is_some() {
-        ["Call [C]", "Answer [A]", "Back [Esc]"]
+    let labels = if let Some(form) = &state.matrix {
+        [form.submit_label(), "Back [Esc]", "Next [F5]", "Mode [F6]"]
+    } else if state.lan_peer.is_some() {
+        ["Call [C]", "Answer [A]", "Back [Esc]", ""]
     } else {
         [
             if live { "Stop [Esc]" } else { "Preview [P]" },
             "Save photo [S]",
             "LAN [L]",
+            "Matrix [M]",
         ]
     };
     for (button, text, primary, enabled) in [
         (toggle, labels[0], !live, true),
-        (save, labels[1], ready, ready || state.lan_peer.is_some()),
+        (
+            save,
+            labels[1],
+            ready,
+            ready || state.lan_peer.is_some() || state.matrix.is_some(),
+        ),
         (lan, labels[2], false, true),
+        (matrix::button(r), labels[3], false, true),
     ] {
+        if text.is_empty() {
+            continue;
+        }
         let (bg, fg) = if primary {
             (pal.accent_dark, pal.accent_text)
         } else if enabled {
@@ -353,10 +377,16 @@ pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canv
         if live { pal.red } else { pal.muted },
     );
 
-    let top = r.y + TITLE_BAR_H + 8;
-    let area = Rect::new(r.x + 10, top, r.w - 20, toggle.y - top - 8);
+    let area = matrix::area(r);
     let status;
-    let message = if let Some(peer) = &state.lan_peer {
+    let message = if let Some(form) = &state.matrix {
+        matrix::draw(canvas, area, pal, form);
+        if state.message.is_empty() {
+            "Tab switches fields. Confirm the call on the console."
+        } else {
+            state.message.as_str()
+        }
+    } else if let Some(peer) = &state.lan_peer {
         lan_form(canvas, area, pal, peer);
         if state.message.is_empty() {
             "Continue on the console. Both people must confirm."

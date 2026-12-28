@@ -54,16 +54,29 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
     rgb_to_xterm256(r, g, b)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Controls {
+    pub chart: bool,
+    pub camera: bool,
+    pub mic: bool,
+    pub prompt: bool,
+    pub ready: bool,
+    pub voice: bool,
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum View {
     Preview,
     Receive,
+    Matrix { chart: Option<bool> },
+    Protected(Controls),
     Duplex { fps: u32, encrypted: bool },
 }
 
 #[derive(Default)]
 pub(super) struct Screen {
     rate: Option<u32>,
+    secure: Option<Controls>,
+    chart: Option<bool>,
     size: (usize, usize, usize, usize),
     raster: (usize, usize),
     cells: Vec<[u8; 2]>,
@@ -94,6 +107,149 @@ impl Screen {
         ok.then_some(()).ok_or(DISPLAY_ERROR)
     }
 
+    fn layout(
+        &mut self,
+        pic: Option<&Picture>,
+        title: &str,
+        (cols, rows): (usize, usize),
+        info: &SysInfo,
+        view: View,
+    ) -> Result<(), &'static str> {
+        if matches!(view, View::Matrix { .. } | View::Protected(_)) && cols < 56 {
+            return Err("Matrix calls need 56 columns");
+        }
+        if cols <= CONTROLS.len() || rows < 6 {
+            return Err("console too small for preview");
+        }
+        let (width, height) = pic.map_or((0, 0), |p| (p.width, p.height));
+        let size = (cols, rows, width, height);
+        let chart = if let View::Matrix { chart } = view {
+            chart
+        } else {
+            None
+        };
+        let secure = if let View::Protected(c) = view {
+            Some(c)
+        } else {
+            None
+        };
+        if size != self.size || self.chart != chart || self.secure != secure {
+            self.secure = secure;
+            self.chart = chart;
+            self.size = size;
+            self.raster = pic.map_or((0, 0), |pic| {
+                fit(
+                    pic,
+                    cols,
+                    rows,
+                    matches!(
+                        view,
+                        View::Duplex { .. } | View::Matrix { .. } | View::Protected(_)
+                    ),
+                    info,
+                )
+            });
+            self.rate = None;
+            let (w, h) = self.raster;
+            self.cells.fill([0; 2]);
+            self.cells.resize(w * h.div_ceil(2), [0; 2]);
+            let _ = self.write_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+            if let View::Duplex { encrypted, .. } = view {
+                let status = if encrypted {
+                    "\x1b[1;36mTLS 1.3"
+                } else {
+                    "\x1b[1;31mUNENCRYPTED"
+                };
+                let _ = write!(self, "{status}\x1b[0m  {title}");
+            } else if let Some(pic) = pic {
+                let _ = write!(
+                    self,
+                    "\x1b[1;36m{title}   {}x{}\x1b[0m",
+                    pic.width, pic.height
+                );
+            } else {
+                let _ = write!(self, "\x1b[1;36m{title}\x1b[0m");
+            }
+            if let Some(c) = secure {
+                let cam = if c.camera {
+                    "\x1b[1;31mCAM ON\x1b[0m"
+                } else {
+                    "Camera off"
+                };
+                let mic = if c.mic {
+                    "\x1b[1;31mMIC ON\x1b[0m"
+                } else {
+                    "Mic muted"
+                };
+                let _ = write!(self, "  {cam}  {mic}");
+            } else if matches!(view, View::Matrix { .. }) {
+                let _ = write!(self, "   Camera off   Mic muted");
+            }
+            if cols >= 48 && matches!(view, View::Preview) {
+                let _ = write!(self, "   60 s preview");
+            }
+            if !matches!(view, View::Duplex { .. }) {
+                let controls = if let Some(c) = secure {
+                    if c.prompt {
+                        "End-to-end encrypted  Share camera for 60 s? [y/N] [Q]"
+                    } else if !c.ready {
+                        "End-to-end encrypted    [Q] Hang up"
+                    } else if c.camera && c.voice {
+                        "End-to-end encrypted  [C] Stop camera  [M] Mic  [Q]"
+                    } else if c.camera {
+                        "End-to-end encrypted  [C] Stop camera  [Q] Exit"
+                    } else if c.chart && c.voice {
+                        "End-to-end encrypted [T] Pause [C] Camera [M] Mic [Q]"
+                    } else if c.chart {
+                        "End-to-end encrypted [T] Pause [C] Camera [Q] Exit"
+                    } else if c.voice {
+                        "End-to-end encrypted [T] Chart [C] Camera [M] Mic [Q]"
+                    } else {
+                        "End-to-end encrypted [T] Chart [C] Camera [Q] Exit"
+                    }
+                } else if matches!(view, View::Matrix { .. }) {
+                    match (chart, cols) {
+                        (Some(true), 72..) => {
+                            "Media server can access this call   [T] Pause test chart   [Q] Hang up"
+                        }
+                        (Some(false), 72..) => {
+                            "Media server can access this call   [T] Send test chart   [Q] Hang up"
+                        }
+                        (Some(true), _) => "Media server can access this call [T] Pause [Q] Exit",
+                        (Some(false), _) => "Media server can access this call [T] Chart [Q] Exit",
+                        _ => "Media server can access this call   [Q] Hang up",
+                    }
+                } else if matches!(view, View::Receive) {
+                    "Receiving    [Q] Hang up"
+                } else {
+                    CONTROLS
+                };
+                let x = (cols - controls.len()) / 2 + 1;
+                let _ = write!(self, "\x1b[{rows};{x}H{controls}");
+            }
+            if pic.is_none() {
+                let label = if secure.is_some_and(|c| c.mic) {
+                    "Audio only    Speaker paused"
+                } else {
+                    "Audio only"
+                };
+                let x = (cols - label.len()) / 2 + 1;
+                let _ = write!(self, "\x1b[{};{x}H{label}", rows / 2);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn listen(
+        &mut self,
+        size: (usize, usize),
+        view: View,
+        mut write_frame: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), &'static str> {
+        self.layout(None, "Snout  Matrix  Opus", size, &SysInfo::default(), view)?;
+        self.flush(&mut write_frame)
+    }
+
     pub(super) fn draw(
         &mut self,
         pic: &Picture,
@@ -103,37 +259,7 @@ impl Screen {
         view: View,
         mut write_frame: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), &'static str> {
-        if cols <= CONTROLS.len() || rows < 6 {
-            return Err("console too small for preview");
-        }
-        let size = (cols, rows, pic.width, pic.height);
-        if size != self.size {
-            self.size = size;
-            self.raster = fit(pic, cols, rows, matches!(view, View::Duplex { .. }), info);
-            self.rate = None;
-            let (w, h) = self.raster;
-            self.cells.fill([0; 2]);
-            self.cells.resize(w * h.div_ceil(2), [0; 2]);
-            let _ = self.write_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
-            if let View::Duplex { encrypted, .. } = view {
-                let status = if encrypted { "\x1b[1;36mTLS 1.3" } else { "\x1b[1;31mUNENCRYPTED" };
-                let _ = write!(self, "{status}\x1b[0m  {title}");
-            } else {
-                let _ = write!(self, "\x1b[1;36m{title}   {}x{}\x1b[0m", pic.width, pic.height);
-            }
-            if cols >= 48 && matches!(view, View::Preview) {
-                let _ = write!(self, "   60 s preview");
-            }
-            if !matches!(view, View::Duplex { .. }) {
-                let controls = if matches!(view, View::Receive) {
-                    "Receiving    [Q] Hang up"
-                } else {
-                    CONTROLS
-                };
-                let x = (cols - controls.len()) / 2 + 1;
-                let _ = write!(self, "\x1b[{rows};{x}H{controls}");
-            }
-        }
+        self.layout(Some(pic), title, (cols, rows), info, view)?;
         if let View::Duplex { fps, .. } = view {
             if self.rate != Some(fps) {
                 self.rate = Some(fps);

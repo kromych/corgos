@@ -18,24 +18,27 @@ mod json;
 mod lines;
 #[path = "matrix/protocol.rs"]
 mod matrix;
-#[path = "matrix/rtc.rs"]
-mod rtc;
 #[path = "social/request.rs"]
 mod request;
+#[path = "matrix/rtc.rs"]
+mod rtc;
 #[path = "social/text.rs"]
 mod text;
 
-const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | calls ROOM_ID
+const HELP: &str = "usage: matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID
+       matrix HOST --token FILE calls|join|wait|start ROOM_ID
        matrix --file FILE [calls ROOM_ID]
-Calls lists one MatrixRTC snapshot without joining or starting media.
-Use a private access token file. Send reads one text line from stdin.
-Only unencrypted rooms support sending. No redirects or homeserver discovery.";
+Use a private token file. Send reads one text line for an unencrypted room.
+Calls lists an unencrypted snapshot without joining. Join on the local console.
+Wait for a call or start one with the other user in a two-person room.
+Camera off and mic muted at entry. T toggles a generated chart. Q hangs up.
+No redirects or homeserver discovery.";
 
 fn read_message() -> Result<String, &'static str> {
     let mut input = input::Input::new();
     let mut buf = [0u8; 512];
     loop {
-        let n = posix::read(0, &mut buf);
+        let n = posix::read_private(0, &mut buf);
         if n < 0 {
             return Err("stdin read failed");
         }
@@ -81,15 +84,31 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
     if let ["--file", path, "calls", id] = args {
         return rtc::saved(id, &request::file(path)?);
     }
+    #[cfg(feature = "matrix-device")]
+    if let [server, "device", dir, cmd @ ..] = args {
+        return rtc::join::device::dedicated(server, dir, cmd);
+    }
     let [server, "--token", file, cmd @ ..] = args else {
         return Err(HELP);
     };
     text::server(server, 443)?;
-    let auth = request::bearer(file)?;
+    #[cfg(feature = "matrix-device")]
+    let auth = rtc::join::device::bearer(server, file)?;
+    #[cfg(not(feature = "matrix-device"))]
+    let auth = auth::authorization(request::token_file(file)?)?;
     let path = match cmd {
+        #[cfg(feature = "matrix-device")]
+        ["device", dir, action @ ..] => {
+            return rtc::join::device::provision(server, &auth, dir, action);
+        }
+        #[cfg(feature = "matrix-device")]
+        [mode @ ("join-secure" | "start-secure" | "wait-secure"), dir, id] => {
+            return rtc::join::secure::run(server, id, &auth, dir, mode)
+        }
         ["rooms"] => String::from("/_matrix/client/v3/joined_rooms"),
         ["read", id] => format!("{}/messages?dir=b&limit=20", matrix::room_path(id)?),
         ["send", id] => return send(server, id, &auth),
+        [mode @ ("join" | "wait" | "start"), id] => return rtc::join::run(server, id, &auth, mode),
         ["calls", id] => {
             let deadline = (sys::clock_ns() / 1_000_000).saturating_add(rtc::BUDGET_MS);
             return rtc::discover(
@@ -97,7 +116,7 @@ fn run(args: &[&str]) -> Result<String, &'static str> {
                 id,
                 |url, private| request::get_until(url, private.then_some(&auth), deadline),
                 || sys::clock_ns() / 1_000_000,
-            )
+            );
         }
         _ => return Err(HELP),
     };
@@ -113,7 +132,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let argv = posix::read_args(arg0);
     let args: Vec<_> = argv.iter().skip(1).map(String::as_str).collect();
     match args.as_slice() {
-        ["-h" | "--help"] => pprintln!("{HELP}"),
+        ["-h" | "--help"] => {
+            pprintln!("{HELP}");
+            #[cfg(feature = "matrix-device")]
+            pprintln!("{}", rtc::join::device::HELP);
+        }
         _ => match run(&args) {
             Ok(output) => pprint!("{output}"),
             Err(e) => {

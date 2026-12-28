@@ -327,3 +327,79 @@ fn matrix_receipt_is_bounded_and_rejects_redirects() {
 
 #[path = "social/rtc.rs"]
 mod rtc_tests;
+
+#[path = "../../user/apps/src/bin/matrix/enroll.rs"]
+mod enroll;
+
+#[test]
+fn matrix_device_sessions_are_host_bound_and_bounded() {
+    let owner = enroll::account("@pat:example.org", "SNOUT").unwrap();
+    let mut data = String::new();
+    let host = "homeserver.example.org:8448";
+    assert!(enroll::session(host, "plain-token").unwrap().is_none());
+    enroll::save(&mut data, host, &owner, "fixture-only").unwrap();
+    let (user, token) = enroll::session(host, &data).unwrap().unwrap();
+    assert_eq!(user, owner);
+    assert_eq!(token, "fixture-only");
+    assert!(enroll::session("homeserver.example.org", &data).is_err());
+    assert!(enroll::session("unrelated.example.org:8448", &data).is_err());
+    assert!(enroll::session(host, &format!("{data}\nfield")).is_err());
+    for value in ["", "two\nlines", "token\r", "a b", &"a".repeat(3073)] {
+        assert!(enroll::save(&mut String::new(), host, &owner, value).is_err());
+    }
+}
+
+#[test]
+fn matrix_password_login_always_requests_a_new_device() {
+    use serde_json::json;
+    assert!(!enroll::supports_password(
+        &json!({"flows":[{"type":"m.login.sso"}]})
+    ));
+    assert!(enroll::supports_password(
+        &json!({"flows":[{"type":"m.login.password"}]})
+    ));
+    let user = "@pat:example.org";
+    let example = "123 \" \\ α";
+    let mut out = String::new();
+    enroll::login(&mut out, user, example).unwrap();
+    let body = json::parse(&out).unwrap();
+    assert_eq!(body["identifier"], json!({"type":"m.id.user","user":user}));
+    assert_eq!(body["password"], example);
+    assert_eq!(body["refresh_token"], false);
+    assert!(body.get("device_id").is_none());
+    assert!(enroll::login(&mut String::new(), user, "").is_err());
+    assert!(enroll::login(&mut String::new(), user, "a\nb").is_err());
+}
+
+#[test]
+fn matrix_queries_require_complete_matching_responses() {
+    use serde_json::json;
+    let owner = enroll::account("@pat:example.org", "SNOUT").unwrap();
+    let empty = json!({"device_keys":{}, "failures":{}});
+    assert_eq!(enroll::query(&empty, &owner), Ok(None));
+    let keys = json!({"user_id":owner.user, "device_id":owner.device});
+    let mut doc = json!({"device_keys":{&owner.user:{&owner.device:keys}}});
+    assert_eq!(enroll::query(&doc, &owner), Ok(Some(&keys)));
+    doc["device_keys"][&owner.user][&owner.device]["device_id"] = json!("OTHER");
+    assert!(enroll::query(&doc, &owner).is_err());
+    for bad in [
+        json!({}),
+        json!({"device_keys":{},"failures":{"example.org":{}}}),
+        json!({"device_keys":{&owner.user:null}}),
+        json!({"device_keys":{&owner.user:{&owner.device:null}}}),
+    ] {
+        assert!(enroll::query(&bad, &owner).is_err());
+    }
+    assert_eq!(enroll::count(&json!({"one_time_key_counts":{}})), Ok(0));
+    assert_eq!(
+        enroll::count(&json!({"one_time_key_counts":{"signed_curve25519":23}})),
+        Ok(23)
+    );
+    assert!(enroll::count(&json!({"one_time_key_counts":{"signed_curve25519":-1}})).is_err());
+    assert!(enroll::count(&json!({})).is_err());
+}
+
+#[path = "../../user/apps/src/bin/matrix/protection.rs"]
+mod protection;
+#[path = "social/protected.rs"]
+mod protected_tests;

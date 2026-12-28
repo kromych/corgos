@@ -1,24 +1,51 @@
 MATRIX(1)                   CorgOS Manual                   MATRIX(1)
 
 NAME
-    matrix - list Matrix rooms, read events and send plain text
+    matrix - read Matrix rooms, manage a call device and join Element calls
 
 SYNOPSIS
-    matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | calls ROOM_ID
+    matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID
+    matrix HOST --token FILE calls|join|wait|start ROOM_ID
+    matrix HOST --token FILE join-secure|start-secure|wait-secure DIR ROOM_ID
+    matrix HOST device DIR login @USER:SERVER | logout
+    matrix HOST [--token FILE] device DIR init|show|renew
+    matrix HOST [--token FILE] device DIR verify|forget @USER:SERVER DEVICE
     matrix --file FILE [calls ROOM_ID]
 
 DESCRIPTION
-    Uses the homeserver's HTTPS API. Read up to 512 KiB. Use a single-link regular token file you own (0400 or 0600, 1..4096 bytes) on the root ext filesystem or in /tmp. Quote room IDs. This client has no end-to-end encryption. Encrypted messages appear as placeholders and sending to encrypted rooms is disabled.
+    Use the homeserver's HTTPS address without a scheme. Quote room IDs. Use a private, single-link token file you own (0400 or 0600, 1..4096 bytes) on the root ext filesystem or in /tmp. There is no homeserver discovery or redirection. Responses are limited to 512 KiB.
 
 OPTIONS
     rooms
-        List up to 256 joined room IDs
+        List up to 256 joined room IDs.
     read ROOM_ID
-        Inspect the latest 20 events
+        Inspect the latest 20 events. Encrypted messages appear as placeholders.
     send ROOM_ID
-        Read one line of text and send it to a plaintext room
+        Read one text line from stdin and send it to an unencrypted room.
     calls ROOM_ID
-        Inspect a single filtered MatrixRTC snapshot for an unencrypted joined room. Lists eligible room call memberships and LiveKit availability without joining, playing or sending media.
+        Inspect one unencrypted MatrixRTC snapshot without joining or starting media.
+    join ROOM_ID
+        Confirm the room, participants and service on the foreground console. The media server can access this call. Use a dedicated device.
+    wait ROOM_ID
+        Wait for a call in an unencrypted room. Press A to answer, D to decline or Q to cancel.
+    start ROOM_ID
+        Ring the other user in an idle two-person room on this homeserver. Press Q to cancel.
+    device DIR login @USER:SERVER
+        On a homeserver with password login, enter the password at the local prompt. A new device gets a private DIR/session file bound to HOST. Use --token DIR/session for calls. Keep DIR private and use a new directory for each device.
+    device DIR init
+        Confirm publication of signing and one-time keys. With an externally provisioned token, put --token FILE before device. Use a dedicated call device because protected sync discards unrelated to-device traffic.
+    device DIR show | renew
+        Show local fingerprints or replenish one-time keys. Use renew with the original directory after an interrupted upload.
+    device DIR verify @USER:SERVER DEVICE
+        Compare both fingerprints with the peer over a separate trusted channel. Confirm only an exact match. This pins that device locally.
+    device DIR forget @USER:SERVER DEVICE
+        Remove local trust and sessions for that peer.
+    join-secure DIR ROOM_ID
+        Join one verified Element peer in an encrypted room. Room members can see call membership. Media requires verified end-to-end keys. A peer or policy change ends the call. See snout(1) for camera, microphone and test chart controls.
+    start-secure DIR ROOM_ID, wait-secure DIR ROOM_ID
+        Ring or wait for one pinned device in a two-person encrypted room. Only authenticated encrypted notifications and declines are accepted. A answers, D declines and Q cancels.
+    device DIR logout
+        Confirm sign-out of this dedicated login and removal of its local identity. External token files and other sessions are unaffected.
     --file FILE
         Read saved joined_rooms or messages offline. Add calls ROOM_ID to inspect a recorded sync with state_after. Expiry refers to the recording.
 

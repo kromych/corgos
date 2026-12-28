@@ -63,10 +63,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.respond(f"OK {length}".encode())
 
 
-def guest(arch, accel, work, usb_net=False):
+def guest(arch, accel, work, usb_net=False, *, synthetic_input=False):
     cfg = run.ARCH_CONFIG[arch]
-    esp, ovmf, disk = run.assemble_images(arch, True, False, output_dir=work, console_log=True,
-                                          rc_cmd=None if usb_net else "ip addr add eth1 10.0.2.15/24")
+    rc = None if usb_net or synthetic_input else "ip addr add eth1 10.0.2.15/24"
+    esp, ovmf, disk = run.assemble_images(arch, True, False, output_dir=work, console_log=True, rc_cmd=rc)
     root = work / "target" / f"rootfs-{arch}"
     (root / "etc/ssl").mkdir(exist_ok=True)
     (root / "etc/ssl/local-roots.pem").write_bytes((work / "ca.pem").read_bytes())
@@ -75,6 +75,12 @@ def guest(arch, accel, work, usb_net=False):
     semihosting = [] if accel and arch == "aarch64" else cfg["semihosting"]
     controller = ["-device", "qemu-xhci,id=xhci"] if usb_net else []
     nic = "usb-net,bus=xhci.0" if usb_net else "virtio-net-pci,disable-legacy=on"
+    second = ["-netdev", "user,id=n1", "-device", f"{nic},netdev=n1"]
+    if synthetic_input:
+        # Use the second NIC's slot for HDA. Adding both devices can
+        # prevent the console receiving interrupts on Arm virt.
+        second = ["-audiodev", "none,id=quiet", "-device", "intel-hda",
+                  "-device", "hda-micro,audiodev=quiet"]
     return [
         f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], *acceleration,
         "-cpu", "host" if accel else cfg["cpu"], "-m", "1024M", "-smp", "4", *semihosting,
@@ -87,7 +93,7 @@ def guest(arch, accel, work, usb_net=False):
         "-device", "virtio-blk-pci,drive=disk0,disable-legacy=on",
         *controller,
         "-netdev", "user,id=n0", "-device", f"{nic},netdev=n0",
-        "-netdev", "user,id=n1", "-device", f"{nic},netdev=n1",
+        *second,
         "-device", "virtio-rng-pci", "-nographic",
     ]
 

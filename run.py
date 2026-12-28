@@ -297,11 +297,13 @@ def build_arch(
         uflags = (
             f"--sysroot {u_sysroot} -C target-cpu={u_cpu} "
             f'--cfg chacha20_backend="{chacha_cfg}" '
+            '--cfg getrandom_backend="custom" '
             f"-C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{u_lds}"
         )
     else:
         uflags = (
             f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve "
+            '--cfg getrandom_backend="custom" '
             f"-C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{u_lds}"
         )
     run_cargo(
@@ -585,6 +587,18 @@ def stage_license(rootfs: Path) -> None:
     dst = directory / "LICENSE"
     shutil.copyfile(ROOT / "LICENSE", dst)
     dst.chmod(0o644)
+    for name, source in [
+        ("vodozemac-LICENSE", "vodozemac/LICENSE"),
+        ("base64-LICENSE", "base64/LICENSE-APACHE"),
+    ]:
+        notice = directory / name
+        shutil.copyfile(ROOT / "vendor/matrix" / source, notice)
+        notice.chmod(0o644)
+    for source in sorted((ROOT / "vendor/rtc").iterdir()):
+        if source.name.endswith(("-LICENSE", "-PATENTS", "-AUTHORS")):
+            notice = directory / source.name
+            shutil.copyfile(source, notice)
+            notice.chmod(0o644)
 
 
 def stage_hwdata(rootfs: Path) -> None:

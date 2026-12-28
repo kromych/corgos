@@ -1,15 +1,25 @@
-//! Read-only MatrixRTC room call discovery. Only the configured homeserver
-//! receives requests. No URL in a transport or a room event is followed.
+//! Discovery only contacts the configured homeserver. Interactive joining
+//! is a separate operation with explicit local consent.
 use crate::{json, matrix, text};
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     format,
     string::{String, ToString},
 };
 use core::fmt::Write;
 use serde_json::Value;
 
-const SLOT: &str = "m.call#room";
+#[path = "calls.rs"]
+pub mod calls;
+#[cfg(not(test))]
+#[path = "join.rs"]
+pub mod join;
+#[path = "room.rs"]
+pub mod room;
+#[path = "service.rs"]
+pub mod service;
+
+use corgos_net::matrix::SLOT;
 const SLOT_EVENT: &str = "m.rtc.slot";
 const MEMBER: &str = "m.rtc.member";
 const SLOT_MSC: &str = "org.matrix.msc4143.rtc.slot";
@@ -51,9 +61,18 @@ fn transport_path(body: &str) -> Result<&'static str, &'static str> {
     Err("homeserver does not advertise MatrixRTC")
 }
 
-fn sync_path(room: &str) -> Result<String, &'static str> {
+fn sync_path(room: &str, since: Option<&str>, timeout: u16) -> Result<String, &'static str> {
+    sync_path_for(room, since, timeout, false)
+}
+
+pub(super) fn sync_path_for(
+    room: &str,
+    since: Option<&str>,
+    timeout: u16,
+    ringing: bool,
+) -> Result<String, &'static str> {
     matrix::room_path(room)?;
-    let filter = serde_json::json!({
+    let mut filter = serde_json::json!({
         "presence": {"types":[]}, "account_data": {"types":[]},
         "room": {
             "rooms": [room],
@@ -62,11 +81,37 @@ fn sync_path(room: &str) -> Result<String, &'static str> {
                 "types":["m.room.create","m.room.encryption","m.room.member",SLOT_EVENT,SLOT_MSC,LEGACY],
                 "lazy_load_members":false
             },
-            "timeline": {"limit":100, "types":[MEMBER,MEMBER_MSC,"m.room.redaction"]}
+            "timeline": {"limit":100, "types":[MEMBER,MEMBER_MSC,"m.room.redaction",
+                "m.room.create","m.room.encryption","m.room.member",SLOT_EVENT,SLOT_MSC,LEGACY]}
         }
     });
-    Ok(format!("/_matrix/client/v3/sync?full_state=true&use_state_after=true&set_presence=offline&timeout=0&filter={}",
-        matrix::encode(&filter.to_string())))
+    let types = filter["room"]["timeline"]["types"]
+        .as_array_mut()
+        .ok_or(INVALID)?;
+    if ringing {
+        types.push(Value::from("m.room.encrypted"));
+    } else {
+        types.extend(
+            [
+                calls::NOTICE,
+                calls::DECLINE,
+                "m.rtc.notification",
+                "m.rtc.decline",
+            ]
+            .map(Value::from),
+        );
+    }
+    let params = match since {
+        None => String::from("full_state=true&use_state_after=true&set_presence=offline&timeout=0"),
+        Some(cursor) => format!(
+            "since={}&use_state_after=true&set_presence=offline&timeout={timeout}",
+            matrix::encode(cursor)
+        ),
+    };
+    Ok(format!(
+        "/_matrix/client/v3/sync?{params}&filter={}",
+        matrix::encode(&filter.to_string())
+    ))
 }
 
 /// A single initial sync does not acknowledge to-device messages by
@@ -78,7 +123,7 @@ pub fn discover(
     now_ms: impl Fn() -> u64,
 ) -> Result<String, &'static str> {
     text::server(server, 443)?;
-    let sync = sync_path(room)?;
+    let sync = sync_path(room, None, 0)?;
     let start = now_ms();
     let mut fetch = |path: &str, authenticated| {
         let result = get(&format!("https://{server}{path}"), authenticated);
@@ -94,10 +139,91 @@ pub fn discover(
         Err(e) => return Err(e),
     };
     let requested = now_ms();
-    let doc = json::parse(&fetch(&sync, true)?)?;
+    let mut doc = json::parse(&fetch(&sync, true)?)?;
+    complete_create(&mut doc, room, |path| json::parse(&fetch(path, true)?))?;
     // A server's TTL is relative to the response. Count the whole round
     // trip against it so a slow download cannot extend a membership.
     snapshot(room, &doc, now_ms().saturating_sub(requested), service)
+}
+
+// Synapse omits the creation event from room-scoped sync for v12 rooms
+// because the event itself has no room_id. Never drop the room filter or
+// import unrelated rooms. Only recover the immutable event from this room's
+// authenticated state. The protected profile also compares both policies.
+fn complete_create(
+    doc: &mut Value,
+    room: &str,
+    get: impl FnOnce(&str) -> Result<Value, &'static str>,
+) -> Result<(), &'static str> {
+    complete_create_for(doc, room, false, get)
+}
+
+pub(super) fn complete_create_for(
+    doc: &mut Value,
+    room: &str,
+    protected: bool,
+    get: impl FnOnce(&str) -> Result<Value, &'static str>,
+) -> Result<(), &'static str> {
+    if room.contains(':') || room.len() != 44 {
+        return Ok(());
+    }
+    let Some(rows) = doc
+        .pointer_mut("/rooms/join")
+        .and_then(|rooms| rooms.get_mut(room))
+        .and_then(|room| room.pointer_mut("/state_after/events"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    if rows.iter().any(|e| e["type"] == "m.room.create") {
+        return Ok(());
+    }
+    let state = get(&format!("{}/state", matrix::room_path(room)?))?;
+    let events = state.as_array().ok_or(INCOMPLETE)?;
+    if events.len() > 1024 || rows.len() >= 1024 {
+        return Err(LIMIT);
+    }
+    let mut create = None;
+    let mut confirmed = false;
+    for event in events {
+        check_room(event, room)?;
+        match event["type"].as_str().ok_or(INCOMPLETE)? {
+            "m.room.encryption" if protected => {
+                // The fallback may only confirm the exact policy already
+                // present in state_after. It cannot supply or change it.
+                if confirmed
+                    || event["state_key"] != ""
+                    || redacted(event)
+                    || event["content"]["algorithm"] != "m.megolm.v1.aes-sha2"
+                    || ident(&event["event_id"]).is_none()
+                    || !rows.iter().any(|row| {
+                        row["type"] == "m.room.encryption"
+                            && row["event_id"] == event["event_id"]
+                            && row["content"] == event["content"]
+                    })
+                {
+                    return Err(INCOMPLETE);
+                }
+                confirmed = true;
+            }
+            "m.room.encryption" | "m.room.encrypted" => return Err(ENCRYPTED),
+            "m.room.create" => {
+                if create.is_some()
+                    || event["state_key"] != ""
+                    || event["content"]["room_version"] != "12"
+                {
+                    return Err(INCOMPLETE);
+                }
+                create = Some(event);
+            }
+            _ => {}
+        }
+    }
+    if protected && !confirmed {
+        return Err(INCOMPLETE);
+    }
+    rows.push(create.ok_or(INCOMPLETE)?.clone());
+    Ok(())
 }
 
 pub fn saved(room: &str, data: &str) -> Result<String, &'static str> {
@@ -120,19 +246,26 @@ fn namespace(value: &Value) -> Option<&str> {
 
 fn livekit(transport: &Value) -> Result<bool, &'static str> {
     let kind = namespace(&transport["type"]).ok_or(BAD_TRANSPORT)?;
-    if kind != "m.livekit" {
+    if !matches!(kind, "m.livekit" | "livekit") {
         return Ok(false);
     }
     let url = transport["url"].as_str().ok_or(BAD_TRANSPORT)?;
-    let rest = url.strip_prefix("wss://").ok_or(BAD_TRANSPORT)?;
+    endpoint(url, "wss://")?;
+    Ok(true)
+}
+
+fn endpoint<'a>(url: &'a str, scheme: &str) -> Result<&'a str, &'static str> {
+    let rest = url.strip_prefix(scheme).ok_or(BAD_TRANSPORT)?;
     if url.len() > 2048
+        || rest.split('/').any(|p| matches!(p, "." | ".."))
+        || rest.contains('%')
         || !url.bytes().all(|b| b.is_ascii_graphic())
         || rest.contains(['@', '#', '?', '\\'])
         || text::server(rest.split('/').next().unwrap_or(""), 443).is_err()
     {
         return Err(BAD_TRANSPORT);
     }
-    Ok(true)
+    Ok(url)
 }
 
 fn transports(body: &str, unstable: bool) -> Result<&'static str, &'static str> {
@@ -147,6 +280,13 @@ fn transports(body: &str, unstable: bool) -> Result<&'static str, &'static str> 
         return Err(LIMIT);
     }
     for item in list {
+        if item["type"] == "livekit" && item.get("url").is_none() {
+            endpoint(
+                item["livekit_service_url"].as_str().ok_or(BAD_TRANSPORT)?,
+                "https://",
+            )?;
+            return Ok("LiveKit authorization service advertised");
+        }
         if livekit(item)? {
             return Ok("m.livekit advertised");
         }
@@ -178,92 +318,44 @@ fn check_room(event: &Value, room: &str) -> Result<(), &'static str> {
 
 fn events<'a>(room: &'a Value, section: &str) -> Result<&'a [Value], &'static str> {
     match room.get(section) {
-        None if section != "state_after" && section != "timeline" => Ok(&[]),
+        None => Ok(&[]),
         Some(block) => block["events"]
             .as_array()
             .map(|v| v.as_slice())
             .ok_or(INCOMPLETE),
-        None => Err(INCOMPLETE),
     }
 }
 
 fn snapshot(room: &str, doc: &Value, age: u64, service: &str) -> Result<String, &'static str> {
-    let joined = doc["rooms"]["join"]
-        .get(room)
-        .ok_or("room missing from joined rooms")?;
-    if joined.get("state").is_some()
-        || doc["rooms"]["leave"].get(room).is_some()
-        || doc["next_batch"].as_str().is_none_or(str::is_empty)
-    {
-        return Err(INCOMPLETE);
-    }
-    let mut created = false;
-    let mut slot = None;
-    let mut legacy = false;
-    let mut users = BTreeMap::new();
-    let state = events(joined, "state_after")?;
-    if state.len() > 1024 {
-        return Err(LIMIT);
-    }
-    for event in state {
-        check_room(event, room)?;
-        let key = event["state_key"].as_str().ok_or(INCOMPLETE)?;
-        let content = &event["content"];
-        match event["type"].as_str().ok_or(INCOMPLETE)? {
-            "m.room.encryption" => return Err(ENCRYPTED),
-            "m.room.create" if key.is_empty() && !created && content.is_object() => created = true,
-            "m.room.create" => return Err(INCOMPLETE),
-            "m.room.member" => {
-                let id = user(&event["state_key"]).ok_or(INCOMPLETE)?;
-                let active = content["membership"] == "join" && !redacted(event);
-                if users.insert(id, active).is_some() {
-                    return Err(INCOMPLETE);
-                }
-            }
-            SLOT_EVENT | SLOT_MSC if key == SLOT => {
-                if slot.is_some() {
-                    return Err(INCOMPLETE);
-                }
-                if content.get("encryption").is_some() {
-                    return Err(ENCRYPTED);
-                }
-                slot = Some(
-                    content["status"] == "open"
-                        && content["application"]["type"] == "m.call"
-                        && !redacted(event),
-                );
-            }
-            LEGACY => legacy = true,
-            _ => {}
-        }
-    }
-    if !created || !users.values().any(|m| *m) {
-        return Err(INCOMPLETE);
-    }
+    let mut state = room::Room::new(room);
+    state.apply(
+        doc,
+        room::Time {
+            request: 0,
+            now: age,
+            wall: 0,
+        },
+        false,
+    )?;
     let mut out = format!("MatrixRTC snapshot for {room} (unencrypted)\nHomeserver  {service}\n");
-    if slot != Some(true) {
-        if legacy {
-            return Err("legacy Matrix room-state calls unsupported");
-        }
+    let roster = state.members(age);
+    if !state.open() && roster.is_empty() {
         out.push_str("No open m.call#room slot in this snapshot\n");
     } else {
         let mut members = BTreeMap::new();
         let mut publishers = 0;
-        for event in winners(joined, room, age)? {
-            let sender = user(&event["sender"]).ok_or(INVALID)?;
-            if users.get(sender) != Some(&true) || !eligible(event) {
-                continue;
-            }
-            let publishes = match published(&event["content"]) {
-                Ok(publishes) => publishes,
-                Err(_) => continue,
-            };
-            publishers += usize::from(publishes);
-            *members.entry(sender).or_insert(0usize) += 1;
+        for member in &roster {
+            publishers += usize::from(member.url.is_some());
+            *members.entry(&member.sender).or_insert(0usize) += 1;
         }
+        let kind = if state.open() {
+            "m.call#room open"
+        } else {
+            "Element room call"
+        };
         let _ = writeln!(
             out,
-            "{SLOT} open    Users {}    LiveKit publishers {publishers}",
+            "{kind}    Users {}    LiveKit publishers {publishers}",
             members.len()
         );
         for (sender, count) in members {
@@ -276,89 +368,6 @@ fn snapshot(room: &str, doc: &Value, age: u64, service: &str) -> Result<String, 
 
 fn redacted(event: &Value) -> bool {
     event["unsigned"].get("redacted_because").is_some()
-}
-
-// Do not treat a later invalidation as a join just because an older valid
-// member has the same key. Resolve collisions before testing eligibility.
-fn winners<'a>(
-    joined: &'a Value,
-    room: &str,
-    age: u64,
-) -> Result<alloc::vec::Vec<&'a Value>, &'static str> {
-    let timeline = events(joined, "timeline")?;
-    let sticky = events(joined, "sticky")?;
-    let msc = events(joined, "msc4354_sticky")?;
-    if timeline.len() + sticky.len() + msc.len() > 512 {
-        return Err(LIMIT);
-    }
-    let mut removed = BTreeSet::new();
-    let mut seen = BTreeMap::new();
-    let mut map = BTreeMap::new();
-    for event in timeline.iter().chain(sticky).chain(msc) {
-        check_room(event, room)?;
-        match event["type"].as_str().ok_or(INVALID)? {
-            "m.room.encrypted" => return Err(ENCRYPTED),
-            "m.room.redaction" => {
-                for target in [&event["redacts"], &event["content"]["redacts"]] {
-                    if let Some(id) = ident(target) {
-                        removed.insert(id);
-                    }
-                }
-                continue;
-            }
-            MEMBER | MEMBER_MSC => {}
-            _ => continue,
-        }
-        let id = ident(&event["event_id"])
-            .filter(|id| id.starts_with('$'))
-            .ok_or(INVALID)?;
-        if redacted(event) {
-            removed.insert(id);
-            continue;
-        }
-        let content = &event["content"];
-        let sender = user(&event["sender"]).ok_or(INVALID)?;
-        let Some(key) = alias(content, "sticky_key", "msc4354_sticky_key")?.and_then(ident) else {
-            continue;
-        };
-        let Some(stickiness) = alias(event, "sticky", "msc4354_sticky")? else {
-            continue;
-        };
-        let duration = stickiness["duration_ms"]
-            .as_u64()
-            .filter(|v| *v > 0)
-            .ok_or(INVALID)?;
-        let rank = event["origin_server_ts"]
-            .as_u64()
-            .and_then(|v| v.checked_add(duration))
-            .ok_or(INVALID)?;
-        let ttl = alias(
-            &event["unsigned"],
-            "sticky_duration_remaining_ms",
-            "msc4354_sticky_duration_ttl_ms",
-        )?
-        .map(|v| v.as_u64().ok_or(INVALID))
-        .transpose()?
-        .unwrap_or(0);
-        if ttl > duration.min(3_600_000) {
-            return Err(INVALID);
-        }
-        if let Some(previous) = seen.insert(id, (sender, rank, content)) {
-            if previous != (sender, rank, content) {
-                return Err(INCOMPLETE);
-            }
-        }
-        let entry = map.entry((sender, key)).or_insert(((rank, id), ttl, event));
-        if (rank, id) > entry.0 {
-            *entry = ((rank, id), ttl, event);
-        } else if (rank, id) == entry.0 {
-            entry.1 = entry.1.min(ttl);
-        }
-    }
-    Ok(map
-        .into_values()
-        .filter_map(|((_, id), ttl, event)| (ttl > age && !removed.contains(id)).then_some(event))
-        .collect())
 }
 
 fn alias<'a>(node: &'a Value, stable: &str, msc: &str) -> Result<Option<&'a Value>, &'static str> {
@@ -388,9 +397,9 @@ fn eligible(event: &Value) -> bool {
         })
 }
 
-fn published(content: &Value) -> Result<bool, &'static str> {
+fn published(content: &Value) -> Result<Option<&Value>, &'static str> {
     let Some(t) = content.get("transports") else {
-        return Ok(false);
+        return Ok(None);
     };
     if !t.is_object()
         || t.get("can_subscribe").is_some_and(|v| {
@@ -400,11 +409,13 @@ fn published(content: &Value) -> Result<bool, &'static str> {
     {
         return Err(INVALID);
     }
-    let mut publishes = false;
+    let mut result = None;
     if let Some(items) = t.get("published") {
         for transport in items.as_array().ok_or(INVALID)? {
-            publishes |= livekit(transport)?;
+            if livekit(transport)? && result.replace(transport).is_some() {
+                return Err("multiple LiveKit transports unsupported");
+            }
         }
     }
-    Ok(publishes)
+    Ok(result)
 }

@@ -25,6 +25,70 @@ For a YUY2 camera or a choice of several cameras, use `snout --camera BUS:SLOT -
 
 ## Matrix room calls
 
+Use a dedicated Matrix device on the active local console. An ordinary account such as `corgi` can make a call. Set the clock, check the homeserver certificate and join the room using your Matrix account first. Supply the homeserver's HTTPS host and optional port without a scheme. Quote the full room ID. Snout leaves the camera and microphone closed when you join.
+
+### Join an encrypted Element call
+
+On a homeserver that allows password sign-in, start in your home directory. The first command prompts for your password and creates a new private directory. Keep the whole directory together. Its contents let someone act as your device.
+
+```sh
+matrix chat.example.org device matrix login @alice:example.org
+matrix chat.example.org device matrix init
+matrix chat.example.org device matrix show
+matrix chat.example.org device matrix verify @bob:example.org BOBSDEVICE
+snout --matrix-join-secure chat.example.org --token matrix/session matrix '!room:example.org'
+```
+
+Replace `BOBSDEVICE` with the device ID of the browser joining the call. Compare **both** displayed public fingerprints with the peer over an independent trusted channel before confirming. Verification pins one device locally. A new browser session may have a new ID. Use `device matrix forget @bob:example.org BOBSDEVICE` to withdraw trust. Use `device matrix renew` to replenish one-time keys and `device matrix logout` to sign out of this dedicated login and remove the local identity.
+
+You can also provision a dedicated device access token separately. Supply `--token FILE` before `device`, then use the same file and directory for the call. Keep the file private, owned by you, with one link and mode `0400` or `0600`. Protected calls consume that device's to-device queue and discard unrelated traffic. Sharing an existing Element session can cause it to miss messages.
+
+For an existing call, have the peer start Element in the encrypted room and publish a camera or microphone track. Check the account, device, peer, room and service on the console. After confirmation, Matrix exchanges media keys with the pinned peer over Olm. Snout checks protected frames before decoding them. **End-to-end encrypted** describes the media. The room can see membership, and the service can observe traffic timing. Changing the peer device, membership or room encryption policy ends the call. Rejoin explicitly after a disconnect.
+
+| Key | Action |
+| --- | --- |
+| **T** | Send a generated moving test chart, or pause it. The camera stays off. |
+| **C**, then **Y** | Share the default MJPEG camera for up to 60 seconds. **C** stops sharing. **N** declines. |
+| **M** | Request the microphone. Enter the four digits from the local console prompt and press Enter. **M** mutes and releases it. Playback pauses during transmission. |
+| **Q** | Hang up locally and request removal from the room call. Check for an unconfirmed leave if connectivity failed. |
+
+Capture requires verified media keys, foreground ownership and publication permission. Each 60-second capture window needs fresh consent. Microphone input requires a supported HDA microphone route. Requesting the microphone stops an active camera before the challenge. Press **C**, then **Y** to share the camera again. Voice is half duplex. Keep the camera covered until you want to share.
+
+### Ring or answer in an encrypted room
+
+For a two-person room, pin exactly one of the other person's devices. With the same directory and session as above, use one of the following commands on the local console.
+
+```sh
+snout --matrix-start-secure chat.example.org --token matrix/session matrix '!room:example.org'
+snout --matrix-wait-secure chat.example.org --token matrix/session matrix '!room:example.org'
+```
+
+The first command asks before ringing the other member. The second waits in the foreground for a call. Press **A** to answer, **D** to decline or **Q** to cancel. Snout checks the encrypted notification against the pinned device and the current call. Declining does not request a media grant or open any capture device. A call already in progress can be joined with `--matrix-join-secure`.
+
+### Join, wait or ring in an unencrypted room
+
+The media server can access these calls. The network connection uses TLS and DTLS-SRTP. Physical capture stays off. When the service permits publishing, **T** sends a test chart. **Q** hangs up.
+
+```sh
+snout --matrix-join chat.example.org --token matrix.token '!room:example.org'
+snout --matrix-wait chat.example.org --token matrix.token '!room:example.org'
+snout --matrix-start chat.example.org --token matrix.token '!room:example.org'
+```
+
+Use `--matrix-join` for an existing call. Use `--matrix-wait` to wait in the foreground. Press **A** to answer, **D** to decline or **Q** to cancel. Use `--matrix-start` to ring the other member of an idle two-person room on the same server. The other participant needs to publish a supported track.
+
+### Use the desktop
+
+From **Start > Snout Camera**, press **M**. Enter the homeserver and room ID. Press **F5** or select **Next** to cycle between **Join**, **Wait** and **Ring**. The default uses the verified device in `~/matrix`. **Mode [F6]** selects an unencrypted room with `~/matrix.token`. Check the status above the fields and press Enter from the room field. Snout stops preview, releases the display and asks for confirmation on the console. Hang up to return to the desktop.
+
+### Supported deployments
+
+The verified path targets the [tested Element Web release](../tools/element_call/README.md) with one remote participant using Element room-state membership. Snout needs a LiveKit service reachable over secure WebSockets and UDP on the same IPv4 address. It supports VP8 video and Opus audio. If the peer mutes the camera, Snout clears the picture and continues playing audio. A replacement track or stream identifier requires a fresh join.
+
+TURN-only networks, multiple media servers, encrypted sticky memberships, cross-signing and automatic reconnect are outside this profile. Matrix text commands still show encrypted events as placeholders. The [implementation notes](snout_matrix_plan.md) describe the checks and remaining work.
+
+### Inspect a room without joining
+
 Check an unencrypted room you already belong to. Both commands run the same read-only Matrix client. Use the HTTPS homeserver host and a private access token file you own with mode `0400` or `0600`. Quote the full room ID.
 
 ```sh
@@ -34,7 +98,7 @@ matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.or
 
 The snapshot shows whether the room call slot is open. Each user ID is followed by the number of current call memberships seen for that user. A LiveKit publisher is a membership advertising a LiveKit transport. An open slot can be empty. The homeserver’s own transport listing is independent of what other participants publish.
 
-The client never joins, sends a notification, opens a camera or contacts an advertised media service. The access token stays on the connection to the configured homeserver. Encrypted rooms and slots require key handling that CorgOS does not yet implement. Matrix audio and video playback, publishing and legacy room-state calls are unavailable. The LAN modes below use a separate protocol.
+These snapshot commands do not join, notify, open devices or contact an advertised media service. The access token stays on the configured homeserver connection.
 
 ### How discovery works
 
@@ -96,7 +160,7 @@ Both advertise packed YUY2 at 5 fps. The 3400A sends 160×120 pixels in packets 
 
 ## Video calls on a LAN
 
-Use two CorgOS machines on a trusted private IPv4 network. For two-way video, check `snout --preview test.jpg` on each machine and quit with **Q**. Both cameras must support MJPEG. For one-way snapshots only the sender needs a camera. Snout does not record calls or use a microphone.
+Use two CorgOS machines on a trusted private IPv4 network. For two-way video, check `snout --preview test.jpg` on each machine and quit with **Q**. Both cameras must support MJPEG. For one-way snapshots only the sender needs a camera. Direct LAN calls use no microphone and make no recording.
 
 At each active local console, run this once in your home directory.
 
@@ -193,6 +257,26 @@ rtc="$PWD/target/rtc-local"
 
 The test checks the server’s TCP and UDP sockets on `127.0.0.1` before joining and during the call. ICE lite and a local STUN address keep discovery local. The peers use one-minute [grants](https://docs.livekit.io/frontends/reference/tokens-grants/) for a fresh room. The publisher sends synthetic 320×240 VP8 frames. A subscribe-only viewer decodes red, green and blue in order using a [one-frame queue](https://docs.livekit.io/reference/python/livekit/rtc/video_stream.html). The publisher must observe the viewer leave. The call has a 25-second deadline. The test needs no account or camera and records nothing.
 
+### Test native Matrix video and voice
+
+The [Element fixture](../tools/element_call/README.md) runs an unmodified browser and disposable servers on loopback. The browser uses generated frames and virtual audio. The guest receives the room state and grant, negotiates its own connections and renders on the console as `corgi`. No system trust settings or real account are needed.
+
+```sh
+python3 tools/test_matrix.py -a x86_64
+python3 tools/test_matrix_device.py -a x86_64
+python3 tools/test_audio.py -a x86_64
+python3 tools/test_mic.py -a x86_64
+python3 tools/test_framecheck.py -a x86_64
+target/rtc-local/.venv/bin/python -IBu tools/test_livekit_guest.py --server target/rtc-local/bin/livekit-server --chart --audio --cycles 2
+target/rtc-local/.venv/bin/python -IBu tools/test_livekit_guest.py --server target/rtc-local/bin/livekit-server --audio-only
+target/rtc-local/.venv/bin/python -IBu tools/test_livekit_guest.py --server target/rtc-local/bin/livekit-server --mute-video
+target/element-fixture/.venv/bin/python -IBu tools/test_element_guest.py --login
+target/element-fixture/.venv/bin/python -IBu tools/test_element_guest.py --secure --chart --mic --rotate
+target/element-fixture/.venv/bin/python -IBu tools/test_element_controls.py --secure
+```
+
+Use `-a aarch64` for ARM64. The frame test needs Node and the pinned Element assets. It compares encoded frames with the stock worker in both directions. Review the call summary for decoded and displayed pictures, losses, audio frames, driver drains, discontinuities, sent pictures, voice blocks and rejected packets. A driver drain can coincide with intentional silence.
+
 ### Test the guest TCP stack
 
 Build release images first. The following example uses two disposable x86-64 guests, each with its own private key and an Ethernet link only to the other guest. Use `-a aarch64` for both commands to test ARM64.
@@ -230,6 +314,6 @@ On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both end
 
 ## Further work
 
-A blocked TCP stream can delay later frames, so keep audio independent of the video backlog. `audiod` currently supports playback. Headset calls need microphone routing, input DMA, capture permission, a bounded jitter buffer and clock synchronization. Speakerphone operation also needs echo control.
+Direct LAN video still uses TCP. The separate Matrix path supports half-duplex HDA input. Full-duplex speakerphone operation needs echo control and hardware validation.
 
-Internet calling needs a separate connectivity and transport design. Evaluate [ICE](https://www.rfc-editor.org/rfc/rfc8445.html) for UDP connectivity and [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) when a direct path is unavailable. Relay operation, browser interoperability and recording are outside the initial LAN scope.
+The Matrix path uses direct UDP connectivity checks. [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) would extend support to networks that block the direct path.

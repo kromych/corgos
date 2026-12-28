@@ -1,6 +1,6 @@
 # CorgOS
 
-CorgOS is a microkernel multi-user operating system with processes, pipes, PTYs, sockets, permissions, job control, resource lmits and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
+CorgOS is a microkernel multi-user operating system with processes, pipes, PTYs, sockets, permissions, job control, resource limits and confined Linux ELF64 jail support. It targets x86-64-v3, x86-64-v2, and ARMv8.4-A hardware over UEFI firmware. Device drivers, filesystems, networking, graphics, audio, and POSIX services execute as isolated userspace daemons communicating through capability-gated endpoints and asynchronous notifications.
 
 ![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
 
@@ -37,6 +37,7 @@ Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-wa
   - [Consoles, Shortcuts, and Shell](#consoles-shortcuts-and-shell)
   - [Terminal Sessions](#terminal-sessions)
   - [Desktop, Audio, and Games](#desktop-audio-and-games)
+  - [Matrix and Element Calls](#matrix-and-element-calls)
   - [System Administration, Time, and Networking](#system-administration-time-and-networking)
   - [Web Browser](#web-browser)
   - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
@@ -193,7 +194,7 @@ Log in on the active local console and run `desktop` in the foreground as your o
 
 SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
 
-The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. CPU performance counters and Bark playback require root. Ordinary users can listen and speak in Snout calls on the active console. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -226,6 +227,30 @@ For [unencrypted two-way video](docs/snout.md#unencrypted-calls-on-one-subnet) o
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
+
+### Matrix and Element Calls
+
+[Snout](docs/snout.md#matrix-room-calls) can join, ring and answer one-to-one calls with Element Web. It supports VP8 video and Opus voice, including audio-only calls. If the other person mutes their camera, Snout clears the picture and keeps playing audio.
+
+For an encrypted call, join the room with your Matrix account first. On a homeserver that allows password sign-in, run these commands from your home directory on the active console. Substitute your homeserver, account, peer and the peer’s Element device ID.
+
+```sh
+matrix chat.example.org device matrix login @alice:example.org
+matrix chat.example.org device matrix init
+matrix chat.example.org device matrix verify @bob:example.org BOBSDEVICE
+```
+
+Compare both fingerprints with the other person over an independent channel before confirming. Keep the new `~/matrix` directory private. Use a dedicated device because Snout consumes its incoming device messages. Room members can see who joined the call.
+
+Open **Start > Snout Camera** and press **M**. Enter the homeserver and room ID. Use **F5** to choose **Join**, **Wait** or **Ring** and press **Enter**. The desktop switches to the console for confirmation and returns when you hang up. You can also [ring or wait from the shell](docs/snout.md#ring-or-answer-in-an-encrypted-room). To join an existing call, run
+
+```sh
+snout --matrix-join-secure chat.example.org --token matrix/session matrix '!room:example.org'
+```
+
+Both capture devices start off. Press **C**, then **Y** to share the camera. Press **M** and enter the displayed code to speak. The microphone prompt stops an active camera. Voice is half duplex, so press **M** again to mute and listen. Each grant lasts up to 60 seconds. Press **Q** to hang up.
+
+The default mode requires a verified device and end-to-end encrypted media. **F6** selects [unencrypted rooms](docs/snout.md#join-wait-or-ring-in-an-unencrypted-room) using `~/matrix.token`. The media server can access those calls and Snout keeps physical capture off. Both modes need a LiveKit server reachable over secure WebSockets and UDP at the same IPv4 address. See [supported deployments](docs/snout.md#supported-deployments) for the tested versions and limits.
 
 ### System Administration, Time, and Networking
 
@@ -311,9 +336,9 @@ matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.or
 
 `feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. `vfsd` checks ownership, links, mode and size on the file it reads. The clients take the file path on the command line and refuse redirects.
 
-IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. It has no end-to-end encryption support. Encrypted events appear as placeholders.
+IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. Encrypted chat messages appear as placeholders. [Snout calls](#matrix-and-element-calls) support end-to-end encrypted media.
 
-Use `calls` or [`snout --matrix-calls`](docs/snout.md#matrix-room-calls) to inspect an unencrypted room’s MatrixRTC call. The snapshot lists participants and reports LiveKit availability. Matrix media and encrypted calls are still unsupported.
+Use `calls` or [`snout --matrix-calls`](docs/snout.md#inspect-a-room-without-joining) to list participants and check LiveKit availability in an unencrypted room without joining its call.
 
 `mail` prompts for the password on a terminal. It uses IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465, both over implicit TLS. Use printable ASCII credentials. Append `:PORT` to override either port. Use `list` to find the IMAP UID, then `read` to display the plain text without marking the message as seen. The complete raw message, including MIME encoding and headers, must fit in 256 KiB. `send` submits a UTF-8 text file up to 256 KiB to one recipient. HTML, attachments, STARTTLS and OAuth are unsupported.
 
@@ -462,11 +487,11 @@ Clone the repository with submodules:
 git clone --recurse-submodules https://github.com/kromych/corgos
 ```
 
-The repository includes the crate versions in `Cargo.lock` under `vendor/crates`. With the toolchain and firmware installed, builds and tests run with `--frozen` and need no crates.io cache. The [dependency update instructions](vendor/Readme.md) cover refreshing the sources and verifying their checksums.
+The repository includes the registry packages in `Cargo.lock` under `vendor/crates`. The [Matrix device libraries](vendor/Readme.md#matrix-devices) and [native media sources](vendor/Readme.md#snout-media-libraries) are also vendored. Building Snout and running its host tests require `clang` and `ar`. With the toolchain and firmware installed, builds and tests run with `--frozen` and need no crates.io cache. The [dependency update instructions](vendor/Readme.md) cover refreshing the sources and verifying their checksums.
 
 ### Workspace Layout
 
-The Cargo workspace separates hardware-independent logic into host-testable `no_std` libraries (`corgos/abi`, `corgos/fs`, `corgos/net`, `corgos/usb`, `corgos/wifi`, `corgos/nvme`, `corgos/audio`, `corgos/gfx`, `corgos/pkg`, `corgos/gdb`, `corgos/elf_posix`, and `support/*`) so protocols, parsers, filesystems, and allocators run under host `cargo test` and fuzz suites before booting in QEMU. Bounded protocol models, bit-vector proofs, and concurrency tests live under `formal/`. The UEFI loader lives in `corgos/boot/loader`, the upper-half microkernel in `corgos/kernel/start`, core daemons in `corgos/user/servers`, user libraries in `corgos/user/libcorgo` and `corgos/user/libposix`, and CLI applications in `corgos/user/apps`. Manual pages live in `data/man/` and are regenerated by `tools/gen_manpages.py`.
+The Cargo workspace separates hardware-independent logic into host-testable `no_std` libraries (`corgos/abi`, `corgos/fs`, `corgos/net`, `corgos/matrix_device`, `corgos/rtc`, `corgos/usb`, `corgos/wifi`, `corgos/nvme`, `corgos/audio`, `corgos/gfx`, `corgos/pkg`, `corgos/gdb`, `corgos/elf_posix`, and `support/*`) so protocols, parsers, filesystems, and allocators run under host `cargo test` and fuzz suites before booting in QEMU. Bounded protocol models, bit-vector proofs, and concurrency tests live under `formal/`. The UEFI loader lives in `corgos/boot/loader`, the upper-half microkernel in `corgos/kernel/start`, core daemons in `corgos/user/servers`, user libraries in `corgos/user/libcorgo` and `corgos/user/libposix`, and CLI applications in `corgos/user/apps`. Manual pages live in `data/man/` and are regenerated by `tools/gen_manpages.py`.
 
 The planned system Rust compiler is [badc](https://github.com/kromych/badc) once its Rust frontend, currently on `exp/rust`, is ready. The current build uses `rustc` and the installed `rust-src` component.
 
@@ -526,6 +551,8 @@ The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SS
 
 The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The default uses VirtIO-Net. Pass `--usb-net` to exercise two CDC-ECM adapters through `xhcid` and `netd`. The server waits for all 32 transfers and deliberately sends one wrong byte count in a later run to check failure handling.
 
+The [Snout guest tests](docs/snout.md#test-native-matrix-video-and-voice) exercise media playback, device enrollment and foreground capture permissions. The optional [Element fixture](tools/element_call/README.md) runs a stock browser, Synapse and LiveKit on loopback with disposable accounts and synthetic media. The [implementation notes](docs/snout_matrix_plan.md) cover encrypted ringing, key rotation, resource use over repeated calls and the remaining hardware tests.
+
 The [host TCP benchmark](docs/perf_parallel_scp.md#shared-nic-queues) runs eight uploads and eight downloads through the shared NIC ring used by Wi-Fi, USB and Realtek Ethernet. It checks every byte and reports elapsed time and peak queued frames.
 
 ### Verification Gates and Coding Standards
@@ -542,6 +569,8 @@ The commit gate runs `tools/check_limits.py`, `cargo clippy -- -D warnings` acro
 The push gate adds dual-architecture QEMU verification and GDB/LLDB stub validation, with optional Linux KVM acceleration via `CORGOS_KVM_HOST`. It skips these live checks if either QEMU executable is missing from `PATH` or `CORGOS_SKIP_QEMU_GATE=1` is set.
 
 The bounded protocol models in `formal/` check invariants and deadlocks. Progress checks verify that every reachable model state has a path to completion, even when unrelated work could continue indefinitely. This establishes possible progress within the model. Time bounds and starvation under arbitrary schedules remain outside the guarantee. Hosted tests also exercise the kernel's capability table, object lifetimes, and IPC directly.
+
+The Matrix models check [playback ownership and expiry](formal/src/models/matrix_call.rs) and [camera and microphone consent](formal/src/models/matrix_capture.rs), including cancellation and revocation.
 
 Replay the hosted IPC, TCP, DNS and storage fault tests with a fixed seed. They exercise delayed cancellation, dropped, reordered and duplicate packets, canceled DNS lookups, failed metadata reads, partial writes and failed flushes. The crash archive model checks rotation and retries after a lost reply. The terminal session model checks ownership, descriptor accounting, disconnects during handoff and recovery after temporary pipe exhaustion. The fork model follows one inherited descriptor through parent and child startup in either order, failed delivery and parent exit. It assumes that a surviving sender can deliver its bind, abort or exit request.
 
@@ -680,7 +709,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.6"
+revision = "v0.2.7"
 log_device = com1
 log_level = info
 wait_for_start = false

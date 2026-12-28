@@ -44,6 +44,8 @@ HOST_CRATES = [
     ("corgos/usb", "corgos_usb"),
     ("corgos/wifi", "corgos_wifi"),
     ("corgos/net", "corgos_net"),
+    ("corgos/rtc", "corgos_rtc"),
+    ("corgos/matrix_device", "corgos_matrix_device"),
     ("corgos/nvme", "corgos_nvme"),
     ("corgos/pkg", "corgos_pkg"),
     ("corgos/elf_posix", "corgos_elf_posix"),
@@ -182,13 +184,14 @@ def run_commit_gate() -> None:
             rustflags=(
                 f"--sysroot {USER_X64_SYSROOT} -C target-cpu=x86-64-v3 "
                 f'--cfg chacha20_backend="avx2" '
+                '--cfg getrandom_backend="custom" '
                 f"-C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}"
             ),
         )
         run_step(
             "Clippy userspace ARMv8.4-A (-D warnings)",
             ["cargo", "clippy", "--frozen", "--target", "aarch64-unknown-none", *p_args, "--", "-D", "warnings"],
-            rustflags=f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}",
+            rustflags='--cfg getrandom_backend="custom" ' f"--sysroot {USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve -C relocation-model=pic -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-T{U_LDS}",
         )
 
     # 3. Host crate unit/integration tests and formal verification proofs.

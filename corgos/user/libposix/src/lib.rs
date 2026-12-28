@@ -30,6 +30,36 @@ struct ShmScratch {
     va: u64,
 }
 
+/// Media operations have independent timers. Do not hold the process-wide
+/// scratch mutex over a socket wait or a playback transfer.
+struct TransferWindow<const PAGES: usize> {
+    cap: CapId,
+    va: u64,
+}
+
+impl<const PAGES: usize> TransferWindow<PAGES> {
+    fn new() -> Result<Self, i32> {
+        let cap = sys::frame_alloc(PAGES).map_err(|_| -ENOMEM)?.0;
+        let bytes = PAGES as u64 * 4096;
+        let va = heap::reserve_va_range(bytes);
+        if sys::vm_map(CAP_SELF_ASPACE, cap, va, VmPerms::READ | VmPerms::WRITE, PAGES as u64).is_err() {
+            heap::release_va_range(va, bytes);
+            let _ = sys::cap_delete(cap);
+            return Err(-ENOMEM);
+        }
+        Ok(Self { cap, va })
+    }
+}
+
+impl<const PAGES: usize> Drop for TransferWindow<PAGES> {
+    fn drop(&mut self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, PAGES as u64).is_ok() {
+            heap::release_va_range(self.va, PAGES as u64 * 4096);
+        }
+        let _ = sys::cap_delete(self.cap);
+    }
+}
+
 static SHM: Mutex<Option<ShmScratch>> = Mutex::new(None);
 
 #[inline]
@@ -545,6 +575,13 @@ mod camera;
 pub use camera::MjpegStream;
 use camera::capture_frame;
 
+mod udp;
+pub use udp::UdpSocket;
+mod playback;
+pub use playback::{AudioStatus, AudioStream};
+mod microphone;
+pub use microphone::{MicStatus, Microphone};
+
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {
     let req = posix_msg(PosixOp::AcquireDisplay);
@@ -604,7 +641,13 @@ pub fn close(fd: i32) -> i32 {
 }
 
 pub fn read(fd: i32, buf: &mut [u8]) -> isize {
-    read_into(fd, buf, PosixOp::Read, 0)
+    read_into::<false>(fd, buf, PosixOp::Read, 0)
+}
+
+/// Read from an already authorized descriptor. Wipe the IPC scratch copy
+/// before unlocking the shared buffer, even on a short or failed transfer.
+pub fn read_private(fd: i32, buf: &mut [u8]) -> isize {
+    read_into::<true>(fd, buf, PosixOp::Read, 0)
 }
 
 /// Read at offset without changing the open file description's cursor.
@@ -612,10 +655,10 @@ pub fn pread(fd: i32, buf: &mut [u8], offset: i64) -> isize {
     if offset < 0 {
         return -EINVAL as isize;
     }
-    read_into(fd, buf, PosixOp::Pread, offset)
+    read_into::<false>(fd, buf, PosixOp::Pread, offset)
 }
 
-fn read_into(fd: i32, buf: &mut [u8], op: PosixOp, offset: i64) -> isize {
+fn read_into<const PRIVATE: bool>(fd: i32, buf: &mut [u8], op: PosixOp, offset: i64) -> isize {
     if buf.is_empty() {
         return 0;
     }
@@ -627,24 +670,39 @@ fn read_into(fd: i32, buf: &mut [u8], op: PosixOp, offset: i64) -> isize {
         req.words[2] = offset as u64;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
-        let Ok(rep) = sys::ipc_call(CAP_POSIX_ENDPOINT, &req) else {
-            return -EIO as isize;
-        };
-        let n = rep.words[0] as i64;
-        if n > chunk as i64 {
-            return -EIO as isize;
-        }
-        if n > 0 {
+        let n = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO as i64, |r| r.words[0] as i64);
+        let result = if n > chunk as i64 {
+            -EIO as isize
+        } else if n > 0 {
             let take = n as usize;
             buf[..take].copy_from_slice(&shm.bytes[..take]);
             take as isize
         } else {
             n as isize
+        };
+        if PRIVATE {
+            wipe_scratch(&mut shm.bytes[..chunk]);
         }
+        result
     })
 }
 
+fn wipe_scratch(bytes: &mut [u8]) {
+    bytes.fill(0);
+    core::hint::black_box(bytes);
+}
+
 pub fn write(fd: i32, buf: &[u8]) -> isize {
+    write_from::<false>(fd, buf)
+}
+
+/// Write to an already authorized descriptor. Wipe each IPC scratch copy
+/// after the server replies. The caller still owns the source bytes.
+pub fn write_private(fd: i32, buf: &[u8]) -> isize {
+    write_from::<true>(fd, buf)
+}
+
+fn write_from<const PRIVATE: bool>(fd: i32, buf: &[u8]) -> isize {
     if buf.is_empty() {
         return 0;
     }
@@ -658,7 +716,12 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
             req.words[1] = chunk as u64;
             req.caps[0] = shm.cap;
             req.cap_count = 1;
-            sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO as isize, |r| r.words[0] as i64 as isize)
+            let n = sys::ipc_call(CAP_POSIX_ENDPOINT, &req)
+                .map_or(-EIO as isize, |r| r.words[0] as i64 as isize);
+            if PRIVATE {
+                wipe_scratch(&mut shm.bytes[..chunk]);
+            }
+            if n > chunk as isize { -EIO as isize } else { n }
         });
         if res <= 0 {
             return if total > 0 { total as isize } else { res };
@@ -743,8 +806,7 @@ pub fn read_private_text(path: &str) -> Result<String, i32> {
             }
             core::str::from_utf8(&shm.bytes[..n as usize]).map(String::from).map_err(|_| -EINVAL)
         });
-        shm.bytes[..PRIVATE_FILE_MAX].fill(0);
-        core::hint::black_box(&shm.bytes[..PRIVATE_FILE_MAX]);
+        wipe_scratch(&mut shm.bytes[..PRIVATE_FILE_MAX]);
         result
     })
 }
@@ -910,10 +972,17 @@ pub fn sync() -> i32 {
 }
 
 pub fn dns_resolve(host: &str) -> Result<u32, i32> {
+    dns_resolve_until(host, 0)
+}
+
+/// Bound the resolver wait, including a silent interface. Zero uses the
+/// ordinary resolver lifetime. Deadlines use the monotonic clock in ns.
+pub fn dns_resolve_until(host: &str, deadline_ns: u64) -> Result<u32, i32> {
     with_shm(|shm| {
         let n = shm.write_path(host);
         let mut req = posix_msg(PosixOp::DnsResolve);
         req.words[0] = n as u64;
+        req.words[5] = deadline_ns;
         req.caps[0] = shm.cap;
         req.cap_count = 1;
         let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
@@ -1294,7 +1363,13 @@ pub fn socket_ipv4(fd: i32) -> Result<(u32, u8, u32), i32> {
 }
 
 pub fn connect(fd: i32, ip_be: u32, port: u16) -> i32 {
+    connect_until(fd, ip_be, port, 0)
+}
+
+/// Shorten the normal TCP handshake timeout. Close fd on failure.
+pub fn connect_until(fd: i32, ip_be: u32, port: u16, deadline_ns: u64) -> i32 {
     let mut req = posix_msg(PosixOp::Connect);
+    req.words[5] = deadline_ns;
     req.words[0] = fd as u64;
     req.words[1] = ip_be as u64;
     req.words[2] = port as u64;
@@ -1302,9 +1377,19 @@ pub fn connect(fd: i32, ip_be: u32, port: u16) -> i32 {
 }
 
 pub fn sendto(fd: i32, data: &[u8], ip_be: u32, port: u16) -> isize {
+    sendto_impl(fd, data, ip_be, port, false)
+}
+
+/// A poll indication may be stale. Never sleep waiting for space.
+pub fn try_send(fd: i32, data: &[u8]) -> isize {
+    sendto_impl(fd, data, 0, 0, true)
+}
+
+fn sendto_impl(fd: i32, data: &[u8], ip_be: u32, port: u16, nonblock: bool) -> isize {
     with_shm(|shm| {
         let n = shm.write_bytes(data);
         let mut req = posix_msg(PosixOp::SendTo);
+        req.words[5] = u64::from(nonblock);
         req.words[0] = fd as u64;
         req.words[1] = n as u64;
         req.words[2] = ip_be as u64;
@@ -1316,9 +1401,18 @@ pub fn sendto(fd: i32, data: &[u8], ip_be: u32, port: u16) -> isize {
 }
 
 pub fn recvfrom(fd: i32, buf: &mut [u8]) -> Result<(usize, u32, u16), i32> {
+    recvfrom_impl(fd, buf, false)
+}
+
+pub fn try_recv(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    recvfrom_impl(fd, buf, true).map(|(n, _, _)| n)
+}
+
+fn recvfrom_impl(fd: i32, buf: &mut [u8], nonblock: bool) -> Result<(usize, u32, u16), i32> {
     let max_len = buf.len().min(SHM_BYTES);
     with_shm(|shm| {
         let mut req = posix_msg(PosixOp::RecvFrom);
+        req.words[5] = u64::from(nonblock);
         req.words[0] = fd as u64;
         req.words[1] = max_len as u64;
         req.caps[0] = shm.cap;

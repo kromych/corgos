@@ -325,7 +325,12 @@ path = "src/bin/acpi.rs"
 name = "efivar"
 path = "src/bin/efivar.rs"
 
+[features]
+default = ["matrix-device"]
+matrix-device = ["dep:corgos_matrix_device"]
+
 [dependencies]
+corgos_matrix_device = { path = "../../matrix_device", features = ["corgos"], optional = true }
 roxmltree = { version = "0.21.3", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 aynid_engine = { path = "../../../vendor/aynid" }
@@ -337,6 +342,7 @@ corgos_gfx.workspace = true
 corgos_git.workspace = true
 corgos_net = { path = "../../net" }
 corgos_pkg.workspace = true
+corgos_rtc = { path = "../../rtc" }
 ini_file.workspace = true
 libcorgo = { path = "../libcorgo" }
 libposix = { path = "../libposix" }

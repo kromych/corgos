@@ -136,7 +136,7 @@ mod posix {
         });
         3
     }
-    pub fn write(fd: i32, data: &[u8]) -> isize {
+    pub fn write_private(fd: i32, data: &[u8]) -> isize {
         assert_eq!(fd, 3);
         let n = data.len().min(50);
         LOCAL.with_borrow_mut(|s| s.saved.as_mut().unwrap().extend_from_slice(&data[..n]));

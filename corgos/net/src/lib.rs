@@ -20,6 +20,8 @@ pub mod stack;
 #[cfg(feature = "tls")]
 pub mod http;
 #[cfg(feature = "tls")]
+pub mod matrix;
+#[cfg(feature = "tls")]
 pub mod pki;
 #[cfg(feature = "tls")]
 pub mod poly1305;

@@ -404,6 +404,27 @@ impl ClipboardView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatrixAction {
+    #[default]
+    Join,
+    Wait,
+    Ring,
+}
+
+impl MatrixAction {
+    pub fn option(self, protected: bool) -> &'static str {
+        match (self, protected) {
+            (Self::Join, true) => "--matrix-join-secure",
+            (Self::Join, false) => "--matrix-join",
+            (Self::Wait, true) => "--matrix-wait-secure",
+            (Self::Wait, false) => "--matrix-wait",
+            (Self::Ring, true) => "--matrix-start-secure",
+            (Self::Ring, false) => "--matrix-start",
+        }
+    }
+}
+
 /// Side-effect requests returned to `/bin/desktop` for POSIX VFS / Wayland IPC execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopAction {
@@ -412,6 +433,7 @@ pub enum DesktopAction {
     OpenPicture(String),
     SaveSnout,
     SnoutLan { answer: bool, peer: String },
+    SnoutMatrix { server: String, room: String, protected: bool, action: MatrixAction },
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),

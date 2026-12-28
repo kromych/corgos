@@ -29,6 +29,47 @@ impl TcpStream {
         }
     }
 
+    fn wait_until(&self, events: i16, deadline_ms: u64) -> Result<(), HttpError> {
+        let left = deadline_ms
+            .saturating_sub(sys::clock_ns() / 1_000_000)
+            .min(15_000);
+        if left == 0 || !self.ready(events, left as i32)? {
+            return Err(HttpError::IoError);
+        }
+        Ok(())
+    }
+
+    /// Poll and attempt a single nonblocking transfer. A stale readiness
+    /// indication must not convert a deadline into a deferred IPC.
+    pub fn read_until(&self, buf: &mut [u8], deadline_ms: u64) -> Result<usize, HttpError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            self.wait_until(POLLIN, deadline_ms)?;
+            match posix::try_recv(self.0, buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e == -corgos_abi::posix::EAGAIN => continue,
+                Err(_) => return Err(HttpError::IoError),
+            }
+        }
+    }
+
+    pub fn write_until(&self, mut buf: &[u8], deadline_ms: u64) -> Result<(), HttpError> {
+        while !buf.is_empty() {
+            self.wait_until(POLLOUT, deadline_ms)?;
+            let n = posix::try_send(self.0, buf);
+            if n == -(corgos_abi::posix::EAGAIN as isize) {
+                continue;
+            }
+            if n <= 0 || n as usize > buf.len() {
+                return Err(HttpError::IoError);
+            }
+            buf = &buf[n as usize..];
+        }
+        Ok(())
+    }
+
     /// A quiet socket returns None. EOF and socket errors end the transfer.
     pub fn read_timeout(&self, buf: &mut [u8], ms: i32) -> Result<Option<usize>, HttpError> {
         if buf.is_empty() {
@@ -37,7 +78,9 @@ impl TcpStream {
         if !self.ready(POLLIN, ms)? {
             return Ok(None);
         }
-        usize::try_from(posix::read(self.0, buf)).map(Some).map_err(|_| HttpError::IoError)
+        usize::try_from(posix::read(self.0, buf))
+            .map(Some)
+            .map_err(|_| HttpError::IoError)
     }
 }
 
@@ -72,6 +115,21 @@ impl HttpConnector for Connector {
     type Stream = TcpStream;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<TcpStream, HttpError> {
+        self.connect_until(host, port, u64::MAX)
+    }
+}
+
+impl Connector {
+    pub fn connect_until(
+        &mut self,
+        host: &str,
+        port: u16,
+        deadline_ms: u64,
+    ) -> Result<TcpStream, HttpError> {
+        let deadline_ns = deadline_ms.saturating_mul(1_000_000);
+        if sys::clock_ns() >= deadline_ns {
+            return Err(HttpError::ConnectFailed);
+        }
         if host.is_empty()
             || host.len() > 253
             || port == 0
@@ -86,13 +144,14 @@ impl HttpConnector for Connector {
         tls::mix_entropy(&entropy);
         entropy.fill(0);
         core::hint::black_box(&entropy);
-        let ip = posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?;
+        let ip =
+            posix::dns_resolve_until(host, deadline_ns).map_err(|_| HttpError::ConnectFailed)?;
         let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if fd < 0 {
             return Err(HttpError::ConnectFailed);
         }
         let stream = TcpStream(fd);
-        if posix::connect(fd, ip, port) != 0 {
+        if posix::connect_until(fd, ip, port, deadline_ns) != 0 || sys::clock_ns() >= deadline_ns {
             return Err(HttpError::ConnectFailed);
         }
         Ok(stream)
