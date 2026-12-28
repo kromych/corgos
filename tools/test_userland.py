@@ -83,6 +83,21 @@ def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
             if b"requires the active local console" not in output or b"[desktop-smoke] PASS" in output:
                 raise RuntimeError(f"expected desktop refusal {phase}: {output[-400:]!r}")
 
+        def scanout(acquired: bytes) -> int:
+            marker = b"acquired: " + acquired
+            data = expect(marker, 15)
+            sample = re.search(rb"surfaces: 1 frames_composited: (\d+) vram_px: \d+\r?\n" + marker + rb"$", data)
+            if not sample:
+                raise RuntimeError(f"expected one retained desktop surface: {data[-400:]!r}")
+            return int(sample[1])
+
+        def alt_two() -> None:
+            result = qmp.cmd("send-key", {"keys": [
+                {"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "2"},
+            ]})
+            if "error" in result:
+                raise RuntimeError(f"{keyboard} input failed: {result!r}")
+
         try:
             qmp = QmpClient(control)
             check_denial(expect(b"tty1 login: ", 120), "before login")
@@ -120,21 +135,32 @@ def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
             send(SMOKE + " & wait %+")
             check_denial(expect(prompt), "in the background")
             print("Desktop refused pre-login and background launches on tty1")
-            # Observe real scanout acquisition via a separate terminal job.
-            # Switch away while desktop is alive, then verify the old shell
-            # regained control and the next graphics client can acquire it.
-            probe = "; ".join(["sleep 1; cat /proc/gfx"] * 5)
-            send(f"sh -c '{probe}' & desktop; wait; echo SEAT_RELEASED")
-            expect(b"acquired: yes", 15)
+            send("sysctl -w hw.console.lock_sec=5")
+            expect(b"hw.console.lock_sec = 5")
+            expect(prompt)
+            # The probe keeps writing behind the private VT. Its locked sample
+            # must stay hidden until seriald replays tty1 after authentication.
+            send("clear; sh /fixtures/seat.sh & desktop; sysctl -w hw.console.lock_sec=600; wait; echo SEAT_RELEASED")
+            before = scanout(b"yes")
+            expect(b"Console locked. Login password: ", 15)
+            alt_two()
+            time.sleep(1.5)  # Allow a full sampling interval while locked.
+            send("invalid")
+            denied = expect(b"Console locked. Try again. Login password: ", 10)
+            if any(leak in denied for leak in (b"invalid", b"tty2 login:", b"acquired:", prompt)):
+                raise RuntimeError(f"locked desktop exposed tty input or output: {denied[-400:]!r}")
+            send("corgos")
+            held = scanout(b"no")
+            restored = scanout(b"yes")
+            if not before <= held < restored:
+                raise RuntimeError(f"expected a desktop repaint after unlock: {before}, {held}, {restored}")
+            print(f"{keyboard} VT switch blocked while locked, desktop retained and repainted after unlock")
             # Use real HID reports for the handoff and the serial shortcut to return.
-            result = qmp.cmd("send-key", {"keys": [
-                {"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "2"},
-            ]})
-            if "error" in result:
-                raise RuntimeError(f"{keyboard} input failed: {result!r}")
+            alt_two()
             expect(b"tty2 login: ", 15)
             proc.stdin.write(b"\x1b1")
             proc.stdin.flush()
+            expect(b"hw.console.lock_sec = 600", 15)
             expect(b"\nSEAT_RELEASED", 15)
             expect(prompt)
             send("cat /proc/gfx")
@@ -161,6 +187,7 @@ def exercise(work: Path, ps2: bool) -> None:
     )
     root = work / "target" / "rootfs-x86_64"
     shutil.copytree(ROOT / "corgos/net/tests/fixtures/social", root / "fixtures")
+    (root / "fixtures/seat.sh").write_text("sleep 1\ncat /proc/gfx\n" * 12)
     shutil.copyfile(ROOT / "docs/screenshots/screensaver.png", root / "sample.png")
     run.mkext2.build_ext2_image(root, disk, size_mib=64)
     cmd = [

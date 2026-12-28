@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod auth;
 pub mod btop;
 pub mod cli_tools;
+pub mod console_lock;
 pub mod coredump;
 pub mod editor;
 pub mod elf_loader;

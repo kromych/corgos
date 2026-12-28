@@ -157,6 +157,10 @@ The shell reports a missing command with status 127. A command that exists but c
 
 Edit UTF-8 files up to 1 MiB with `nano [file]`. The editor highlights configuration files, C, shell scripts, Python, and Lua. Use `Ctrl+W` to search, `Ctrl+K` to cut a line, `Ctrl+U` to paste, `Ctrl+S` to save, `Ctrl+O` to write under another name, and `Ctrl+X` to exit. It checks for changes on disk before replacing a file.
 
+Password-protected sessions on the primary console lock after ten minutes without input. The lock covers the foreground application and desktop. Type the original login password and press Enter to resume. A program can keep running and writing to the hidden console while locked. Switching consoles requires unlocking first. Each console has its own idle timer. SSH sessions and the secondary serial port are independent.
+
+Use `sysctl hw.console.lock_sec` to check the timeout. For five minutes, run `sudo sysctl -w hw.console.lock_sec=300`. The range is 5 to 86400 seconds. Zero disables future automatic locks. It does not unlock a session. To keep the setting across boots, put `sysctl -w hw.console.lock_sec=300` in `/etc/rc.sh`. The passwordless Live and test login for `corgi` can blank the screen but cannot lock it.
+
 ### Terminal Sessions
 
 Run `tmux new -s work` under your own account on the console or over SSH. No `sudo` is needed. Press `Ctrl+B`, release it and press `d` to detach. Reconnect with `tmux attach -t work` after logging in again. The shell keeps its working directory and running programs, even if the SSH connection drops before you detach.
@@ -193,6 +197,8 @@ view /tmp/console.png
 Three terminal games run over both the local console and SSH PTY sessions. Launch `minesweeper` with `--easy`, `--medium`, or `--hard`. Launch `tetris` for a 10x20 7-bag SRS board with ghost piece and hold slot. Launch `loderunner` for multi-level brick digging, ladders, ropes, gold collection, and pursuing guards.
 
 Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the console, over SSH or in `tmux`. Only an idle shell directly on the active console starts it automatically. Use `screensaver -t` to check the effective timeout, `screensaver -t 180` to set three minutes for this shell, or `screensaver off` to disable it. Use `screensaver -t default` to follow `hw.console.screensaver_sec` again. The system default is 300 seconds.
+
+The automatic saver runs for five seconds at up to five frames per second, then clears the console and waits for input. On battery power it skips the animation. This stops the redraws while leaving the panel backlight on. Running `screensaver` yourself keeps the animation going until you press a key. Disabling the saver leaves the console lock timer in effect.
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
@@ -345,7 +351,7 @@ Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the k
 
 Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
 
-Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
+Host root can review console logins and unlock attempts, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
 `dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
 

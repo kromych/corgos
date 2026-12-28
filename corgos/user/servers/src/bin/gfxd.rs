@@ -29,7 +29,9 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use corgos_abi::boot::FB_ROTATE_0;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
-use corgos_abi::input::{InputEvent, INPUT_KEY, KEY_BS, KEY_KP_ADD, KEY_KP_SUBTRACT};
+use corgos_abi::input::{
+    InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, KEY_BS, KEY_KP_ADD, KEY_KP_ENTER, KEY_KP_SUBTRACT,
+};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{EINVAL, EIO, ENOMEM, ENOSYS, EPERM};
 use corgos_abi::vm::VmPerms;
@@ -743,6 +745,8 @@ struct ServerState {
     user_scale: Option<u32>,
     has_audio: bool,
     input_ring: Option<InputShmRing>,
+    lock_epoch: u32,
+    keys_down: [bool; KEY_KP_ENTER as usize + 1],
     intel: Option<IntelBackend>,
     comp: Compositor,
     prev_vram: Vec<u32>,
@@ -758,8 +762,47 @@ struct ServerState {
 }
 
 impl ServerState {
+    fn console_locked(&self) -> bool {
+        // Without the shared page we cannot safely take over the text VT.
+        self.input_ring.is_none_or(|ring| ring.console_locked())
+    }
+
+    /// The private text VT temporarily owns scanout. Surface mappings and the
+    /// authorized client survive, but a client exit during the lock is final.
+    fn sync_console_lock(&mut self) {
+        let Some(ring) = self.input_ring else { return };
+        let epoch = ring.console_lock_epoch();
+        if epoch == self.lock_epoch {
+            return;
+        }
+        self.lock_epoch = epoch;
+        self.comp.seat_events.retain(|ev| ev.kind == INPUT_DISPLAY_CHANGED);
+        self.comp.cursor_buttons = 0;
+        self.keys_down.fill(false);
+        if epoch & 1 != 0 {
+            self.release_display();
+            // Unplugging an external monitor restores the integrated panel
+            // before fbcon can repaint it. Erase its old, inactive scanout.
+            if self.internal_fb_va != 0 && self.internal_fb_va != self.fb_va {
+                let pixels = self.internal_geom.phys_stride as usize
+                    * self.internal_geom.phys_h as usize;
+                // SAFETY: _start keeps the entire stride * height GOP mapping
+                // writable for the lifetime of gfxd, including while inactive.
+                unsafe { core::ptr::write_bytes(self.internal_fb_va as *mut u32, 0, pixels) }
+                wc_fence();
+            }
+        } else if !self.display_acquired && self.client_badge != 0 && !self.surfaces.is_empty() {
+            let resized = !self.comp.seat_events.is_empty();
+            self.acquire_display();
+            self.composite_and_present();
+            if resized {
+                self.notify_display_changed();
+            }
+        }
+    }
+
     fn acquire_display(&mut self) {
-        if self.display_acquired {
+        if self.display_acquired || self.console_locked() {
             return;
         }
         self.display_acquired = true;
@@ -802,10 +845,16 @@ impl ServerState {
         // Drop stale console key-release events (e.g. shell Enter release) so newly launched
         // Wayland clients do not receive a spurious wake and double-redraw at startup.
         self.comp.seat_events.clear();
+        self.keys_down.fill(false);
         self.comp.damage.mark_all(self.geom.logical_bounds());
     }
 
     fn release_display(&mut self) {
+        if let Some(ring) = self.input_ring {
+            // While locked, is_gfx_active() is false regardless. Keep the
+            // intended route so unlock can't send desktop keys to the shell.
+            ring.set_gfx_active(!self.surfaces.is_empty());
+        }
         if !self.display_acquired {
             return;
         }
@@ -814,9 +863,6 @@ impl ServerState {
         self.backbuffer_stale = false;
         if let Some(ref mut ig) = self.intel {
             ig.disp.disable_hw_cursor(&mut ig.mmio);
-        }
-        if let Some(ring) = self.input_ring {
-            ring.set_gfx_active(false);
         }
         let _ = sys::fb_console_set_suspended(CAP_PERF_READER, false);
     }
@@ -850,6 +896,9 @@ impl ServerState {
     }
 
     fn composite_and_present(&mut self) {
+        if self.console_locked() {
+            return;
+        }
         // Direct single-opaque-surface Write-Combining fast path: bypasses `comp.backbuffer`
         // and `prev_vram` diffing when one opaque surface covers the entire damage rect on
         // 1x/2x Deg0 or 1x CW90 BGRX scanouts with hardware cursor active.
@@ -1118,7 +1167,7 @@ impl ServerState {
     }
 
     fn apply_active_hw_cursor(&mut self) {
-        if !self.display_acquired {
+        if !self.display_acquired || self.console_locked() {
             return;
         }
         let mut hw_cur_ok = false;
@@ -1526,6 +1575,7 @@ impl ServerState {
     }
 
     fn handle_ipc(&mut self, msg: IpcMsg) -> IpcMsg {
+        self.sync_console_lock();
         let mut reply = IpcMsg::default();
         let cap0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
         let mut cap0_consumed = false;
@@ -1535,6 +1585,15 @@ impl ServerState {
         match msg.tag {
             _ if !display_request_allowed(self.client_badge, msg.badge, msg.tag) => {
                 reply.words[0] = (-EPERM as i64) as u64;
+            }
+            WL_OP_CAPTURE_SCREENSHOT | WL_OP_DISPLAY_CTRL
+                if self.console_locked()
+                    && (msg.tag == WL_OP_CAPTURE_SCREENSHOT || msg.words[0] != WL_DISP_STATUS_TEXT) =>
+            {
+                reply.words[0] = (-EPERM as i64) as u64;
+            }
+            WL_OP_CLIENT_ENTER if self.input_ring.is_none() => {
+                reply.words[0] = (-EIO as i64) as u64;
             }
             WL_OP_CLIENT_ENTER => {
                 self.end_client();
@@ -1648,6 +1707,7 @@ impl ServerState {
             {
                 reply.words[0] = (-EINVAL as i64) as u64;
             }
+            WL_OP_POLL_EVENT if self.console_locked() => {}
             WL_OP_POLL_EVENT => {
                 if let Some(ev) = self.comp.pop_seat_event() {
                     let (w0, w1) = ev.to_u64s();
@@ -2022,6 +2082,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         user_scale: None,
         has_audio: (cfg.hw_present & 32) != 0,
         input_ring,
+        lock_epoch: 0,
+        keys_down: [false; KEY_KP_ENTER as usize + 1],
         intel,
         comp,
         prev_vram: vec![0u32; logical_pixels],
@@ -2048,6 +2110,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut hotplug = corgos_gfx::intel_ext::HotplugRetry::default();
     let mut input_pending = false;
     loop {
+        state.sync_console_lock();
         // Run due work on timeout and during sustained IPC or input traffic.
         let Some(timeout) = hotplug.wait_timeout(input_pending, sys::clock_ns) else {
             let was_ext = state.intel.as_ref().is_some_and(|ig| ig.ext_active.is_some());
@@ -2099,6 +2162,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             Err(corgos_abi::syscall::SysError::TimedOut) if input_pending => {}
             Err(_) => continue,
         }
+        state.sync_console_lock();
 
         // 1. Hardware VBlank / FIFO-underrun / HPD MSI from Intel Display Engine:
         if let Some(vi) = vblank_slot {
@@ -2140,10 +2204,25 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     // and VBlank before continuing without another input IRQ.
                     input_pending = true;
                     for _ in 0..INPUT_RING_CAP {
+                        if !state.display_acquired || ring.console_lock_epoch() != state.lock_epoch {
+                            input_pending = false;
+                            break;
+                        }
                         let Some(ev) = ring.pop() else {
                             input_pending = false;
                             break;
                         };
+                        // The release of Enter (or another password key) can
+                        // arrive after the lock prompt has already gone away.
+                        if ev.kind == INPUT_KEY {
+                            if let Some(down) = state.keys_down.get_mut(ev.code as usize) {
+                                if !ev.is_pressed() && !*down {
+                                    continue;
+                                }
+                                *down = ev.is_pressed();
+                            }
+                        }
+                        ring.record_gfx_input(ev, state.comp.cursor_buttons, sys::clock_ns);
                         if ev.kind == INPUT_KEY && ev.code == KEY_BS && ev.is_pressed()
                             && ev.ctrl() && ev.alt()
                         {
@@ -2221,10 +2300,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         }
                         got_any = true;
                     }
-                    if emergency_release && state.display_acquired {
+                    if emergency_release && state.display_acquired && !state.console_locked() {
                         state.end_client();
                     }
-                    if moved && state.display_acquired {
+                    if moved && state.display_acquired && !state.console_locked() {
                         if state.comp.hw_cursor {
                             if let Some(ref mut ig) = state.intel {
                                 let (px, py) = transform_cursor_pos(

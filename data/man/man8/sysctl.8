@@ -1,13 +1,13 @@
 SYSCTL(8)                   CorgOS Manual                   SYSCTL(8)
 
 NAME
-    sysctl - view or modify non-security runtime policies
+    sysctl - view or modify runtime policies
 
 SYNOPSIS
     sysctl [-a] [-n] [-w] [key | key=value ...]
 
 DESCRIPTION
-    Reads or updates runtime policies in posixd. Immutable security.* keys reject writes with EPERM even as root.
+    Reads or updates runtime policies in posixd. Immutable security.* keys reject writes with EPERM even as root. hw.console.lock_sec controls the inactivity lock for password-backed logins on the primary console, including the desktop. The default is 600 seconds. Set 5 to 86400 seconds, or 0 to disable future locks. Type the original login password to resume. SSH, secondary serial and passwordless Live logins are exempt.
 
 OPTIONS
     -a, --all
@@ -15,7 +15,7 @@ OPTIONS
     -n, --values
         Print values without key names
     -w, --write
-        Update writable non-security keys (host root only)
+        Update writable keys (host root only)
 
 SEE ALSO
     ulimit(1), hostname(1)

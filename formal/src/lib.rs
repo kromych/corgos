@@ -43,3 +43,8 @@ mod affinity;
 #[cfg(test)]
 #[path = "../../corgos/user/servers/src/ahci_wait.rs"]
 mod ahci_wait;
+
+#[cfg(test)]
+#[path = "../../corgos/user/servers/src/input_ring.rs"]
+#[allow(dead_code)]
+mod input_ring;

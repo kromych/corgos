@@ -178,7 +178,7 @@ impl PosixState {
             ..IpcMsg::default()
         };
         let reply = call(SLOT_SERIAL_EP, &req, SERIAL_NS)?;
-        if reply.words[0] != u64::from(vt) + 1 {
+        if reply.words[0] != u64::from(vt) + 1 || reply.words[2] != 0 {
             return Err(-EPERM);
         }
         who.generation = reply.words[1];

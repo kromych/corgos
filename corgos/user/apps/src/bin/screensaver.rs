@@ -3,6 +3,7 @@
 //! Renders animated multi-frame jumping corgi sprites using the exact `CORGI_PALETTE`
 //! colors over falling Matrix Katakana symbols. Sleeps in `posix::poll_timeout` between
 //! frames without busy-polling and exits immediately on any keypress or `Ctrl+C`.
+//! Automatic launches switch to a static dark console and wait solely for input.
 
 #![no_std]
 #![no_main]
@@ -11,9 +12,9 @@ extern crate alloc;
 
 use alloc::string::String;
 use corgos_abi::fbcon::{MAX_FB_COLS, MAX_FB_ROWS};
-use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLPRI};
 use corgos_apps::terminal::{frame_size, write_frame};
-use corgos_elf_posix::screensaver::{diff_canvas_into_ansi, SaverCanvas, Screensaver};
+use corgos_elf_posix::screensaver::{diff_canvas_into_ansi, IdlePreview, SaverCanvas, Screensaver};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
@@ -22,6 +23,7 @@ struct CliOpts {
     fps: u64,
     size_override: Option<(usize, usize)>,
     ascii_only: bool,
+    idle: bool,
     max_frames: Option<u32>,
     no_clear: bool,
     show_help: bool,
@@ -40,6 +42,7 @@ fn parse_cli(args: &[String]) -> CliOpts {
         fps: 12,
         size_override: None,
         ascii_only: false,
+        idle: false,
         max_frames: None,
         no_clear: false,
         show_help: false,
@@ -69,6 +72,10 @@ fn parse_cli(args: &[String]) -> CliOpts {
             }
             "--ascii" => {
                 opts.ascii_only = true;
+                i += 1;
+            }
+            "--idle" => {
+                opts.idle = true;
                 i += 1;
             }
             "--once" => {
@@ -101,6 +108,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("  --fps N               Animation frame rate (5..30, default 12)");
         pprintln!("  --size WxH            Override terminal columns x rows");
         pprintln!("  --ascii               Use 7-bit ASCII symbols instead of Katakana/half-blocks");
+        pprintln!("  --idle                Clear after a short preview, immediately on battery");
         pprintln!("  --once                Render one frame and exit");
         pprintln!("  --frames N            Render N frames and exit");
         pprintln!("  --no-clear            Keep final frame on screen after exit");
@@ -109,9 +117,41 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
-    let (mut cols, mut rows) = frame_size(opts.size_override);
-    let is_tty = posix::isatty(0);
+    let raw = opts.max_frames.is_none() && posix::isatty(0);
+    if raw {
+        let _ = posix::set_tty_mode(0, false, false);
+    }
+    if write_frame(b"\x1b[?25l\x1b[2J\x1b[H") && animate(&opts) {
+        // The animation buffers have been dropped. No redraws or timer wakeups.
+        if write_frame(b"\x1b[0m\x1b[2J\x1b[H") {
+            wait_for_input(-1, true);
+        }
+    }
+
+    if opts.no_clear {
+        let _ = write_frame(b"\x1b[0m\x1b[?25h\n");
+    } else {
+        let _ = write_frame(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
+    }
+    if raw {
+        let _ = posix::set_tty_mode(0, true, true);
+    }
+    posix::exit(0);
+}
+
+/// Return true only for the automatic transition to a static console.
+fn animate(opts: &CliOpts) -> bool {
     let interactive = opts.max_frames.is_none();
+    let preview = if interactive && opts.idle {
+        let battery = posix::read_file_to_string("/proc/battery").unwrap_or_default();
+        let Some(preview) = IdlePreview::start(sys::clock_ns(), &battery) else {
+            return true;
+        };
+        Some(preview)
+    } else {
+        None
+    };
+    let (mut cols, mut rows) = frame_size(opts.size_override);
     let frame_ms = (1000 / opts.fps).max(33);
     let seed = sys::clock_ns() ^ ((posix::getpid() as u64) << 32) ^ 0xC061_2026_1337;
 
@@ -119,15 +159,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut prev_canvas: Option<SaverCanvas> = None;
     let mut curr_canvas = SaverCanvas::new(cols, rows);
     let mut ansi = String::new();
-    let mut key_buf = [0u8; 32];
-
-    if interactive && is_tty {
-        let _ = posix::set_tty_mode(0, false, false);
-    }
-    let _ = write_frame(b"\x1b[?25l\x1b[2J\x1b[H");
 
     let mut frames_rendered: u32 = 0;
     loop {
+        if preview.as_ref().is_some_and(|p| p.wait_ms(sys::clock_ns()) == 0) {
+            return true;
+        }
         let size = frame_size(opts.size_override);
         if size != (cols, rows) {
             (cols, rows) = size;
@@ -157,18 +194,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
 
         if interactive {
-            let mut pfds = [PollFd {
-                fd: 0,
-                events: POLLIN,
-                revents: 0,
-            }];
-            let rc = posix::poll_timeout(&mut pfds, frame_ms as i32);
-            if rc < 0 || pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL) != 0 {
-                break;
+            let delay = preview.as_ref().map_or(frame_ms as i32, |p| p.wait_ms(sys::clock_ns()));
+            if delay == 0 {
+                return true;
             }
-            if rc > 0 && pfds[0].revents & POLLIN != 0 {
-                // Consume the waking keypress (or EOF) so it is not echoed to the shell prompt.
-                let _ = posix::read(0, &mut key_buf);
+            if wait_for_input(delay, opts.idle) {
                 break;
             }
         } else {
@@ -176,13 +206,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    if opts.no_clear {
-        let _ = write_frame(b"\x1b[0m\x1b[?25h\n");
-    } else {
-        let _ = write_frame(b"\x1b[0m\x1b[?25h\x1b[2J\x1b[H");
+    false
+}
+
+fn wait_for_input(timeout_ms: i32, idle: bool) -> bool {
+    // An automatic saver yields to a console lock without consuming any input,
+    // even when the notification and a key become ready together.
+    let lock = if idle { POLLPRI } else { 0 };
+    let mut pfds = [PollFd {
+        fd: 0,
+        events: POLLIN | lock,
+        revents: 0,
+    }];
+    let rc = posix::poll_timeout(&mut pfds, timeout_ms);
+    if rc < 0 || pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL | lock) != 0 {
+        return true;
     }
-    if interactive && is_tty {
-        let _ = posix::set_tty_mode(0, true, true);
+    if rc > 0 && pfds[0].revents & POLLIN != 0 {
+        // Consume the waking keypress (or EOF) so it is not echoed to the shell prompt.
+        let _ = posix::read(0, &mut [0u8; 32]);
+        return true;
     }
-    posix::exit(0);
+    false
 }

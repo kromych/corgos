@@ -18,6 +18,7 @@ struct Entry {
 #[derive(Clone, Copy)]
 pub enum Origin {
     Console(u32),
+    Unlock(u8),
     Su(u32),
     Sudo(u32),
     Ssh {
@@ -85,6 +86,9 @@ impl LoginLog {
                 Origin::Console(pid) => {
                     let _ = writeln!(out, "source=console pid={pid}");
                 }
+                Origin::Unlock(tty) => {
+                    let _ = writeln!(out, "source=unlock tty={tty}");
+                }
                 Origin::Su(uid) => {
                     let _ = writeln!(out, "source=su uid={uid}");
                 }
@@ -107,6 +111,17 @@ impl LoginLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlock_outcomes_identify_the_login_and_terminal() {
+        let mut log = LoginLog::default();
+        log.record(1, Origin::Unlock(2), "alice", false);
+        log.record(2, Origin::Unlock(2), "alice", true);
+        let text = log.snapshot();
+        assert!(text.contains("success=1 failure=1"));
+        assert!(text.contains("result=failure user=alice source=unlock tty=2"));
+        assert!(text.contains("result=success user=alice source=unlock tty=2"));
+    }
 
     #[test]
     fn failed_login_flood_keeps_successes_and_total_counts() {

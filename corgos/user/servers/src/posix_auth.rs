@@ -1202,6 +1202,20 @@ impl PosixState {
         }
     }
 
+    /// Re-check the original login against the current account files. Unlock
+    /// neither grants credentials nor takes the password-free root/sudo paths.
+    pub(crate) fn verify_unlock(&mut self, uid: u32, name: &str, password: Option<&str>) -> bool {
+        let key = (2u64 << 32) | u64::from(uid);
+        if self.check_auth_rate_limit(key).is_err() {
+            return false;
+        }
+        let ok = password.is_some_and(|pw| {
+            !pw.is_empty() && self.verify_user_password(name, pw).is_ok_and(|(id, _, _)| id == uid)
+        });
+        self.record_auth_outcome(key, ok);
+        ok
+    }
+
     fn check_auth_rate_limit(&self, key: u64) -> Result<(), i32> {
         const WINDOW_NS: u64 = 10_000_000_000; // 10 seconds
         const MAX_FAILS_PER_WINDOW: u32 = 10;
@@ -1445,6 +1459,7 @@ impl PosixState {
                 let username = fields[0];
                 let password = fields[1];
                 let caller_root = !console && self.is_host_root(pid);
+                let mut passwordless_live = false;
                 let (uid, gid, home) = if caller_root {
                     if !validate_username(username) {
                         return Err(-EINVAL);
@@ -1458,6 +1473,7 @@ impl PosixState {
                     let res = if console && username == live::NAME && password.is_empty()
                         && self.live_console_user(pid, false)
                     {
+                        passwordless_live = true;
                         Ok((live::UID, live::GID, String::from(live::HOME)))
                     } else {
                         self.verify_user_password(username, password)
@@ -1467,6 +1483,9 @@ impl PosixState {
                 };
                 if let Some(aspace) = self.procs.get(&pid).and_then(|p| p.aspace_cap) {
                     self.sync_client_caps(aspace, false)?;
+                }
+                if console {
+                    self.register_console_lock(pid, uid, username, passwordless_live)?;
                 }
                 self.close_private_fds(pid);
                 if let Some(p) = self.procs.get_mut(&pid) {

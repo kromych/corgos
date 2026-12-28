@@ -552,7 +552,7 @@ fn execute_line(
 fn run_idle_screensaver() {
     let pid = posix::fork();
     if pid == 0 {
-        posix::execve("/bin/screensaver", &["screensaver"]);
+        posix::execve("/bin/screensaver", &["screensaver", "--idle"]);
         posix::exit(0);
     } else if pid > 0 {
         let _ = posix::waitpid(pid, 0);

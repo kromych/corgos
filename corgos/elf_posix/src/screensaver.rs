@@ -24,6 +24,28 @@ pub const SPRITE_CELL_H: usize = SPRITE_H / 2; // 8 terminal rows in half-block 
 const FP: i32 = 16; // Fixed-point 1/16 cell units
 const GRAVITY_FP: i32 = 3;
 
+/// The automatic console saver previews at most five frames per second.
+/// A known battery-only supply skips the preview before allocating canvases.
+pub struct IdlePreview {
+    deadline_ns: u64,
+}
+
+impl IdlePreview {
+    pub fn start(now_ns: u64, battery: &str) -> Option<Self> {
+        if battery.lines().any(|line| line == "present: 1")
+            && battery.lines().any(|line| line == "ac_online: 0")
+        {
+            return None;
+        }
+        Some(Self { deadline_ns: now_ns.saturating_add(5_000_000_000) })
+    }
+
+    /// Zero ends the preview. Include rendering time in the five-second limit.
+    pub fn wait_ms(&self, now_ns: u64) -> i32 {
+        self.deadline_ns.saturating_sub(now_ns).div_ceil(1_000_000).min(200) as i32
+    }
+}
+
 const MATRIX_BG: Rgb = (0x00, 0x00, 0x00);
 const MATRIX_HEAD_RGB: Rgb = (0xD7, 0xFF, 0xE1);
 const MATRIX_BRIGHT_RGB: Rgb = (0x28, 0xFF, 0x5A);
@@ -653,6 +675,19 @@ pub fn diff_canvas_into_ansi(prev: Option<&SaverCanvas>, curr: &SaverCanvas, out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_preview_obeys_power_source_and_wall_clock() {
+        let start = 7_000_000_000;
+        assert!(IdlePreview::start(start, "present: 1\nac_online: 0\npercent: 47\n").is_none());
+        for sample in ["", "present: 0\n", "present: 1\n", "present: 1\nac_online: 1\n"] {
+            let preview = IdlePreview::start(start, sample).unwrap();
+            assert_eq!(preview.wait_ms(start), 200);
+            assert_eq!(preview.wait_ms(start + 4_901_500_000), 99);
+            assert_eq!(preview.wait_ms(start + 5_000_000_000), 0);
+            assert_eq!(preview.wait_ms(start + 6_000_000_000), 0);
+        }
+    }
 
     #[test]
     fn narrow_terminal_stays_in_bounds_and_reuses_the_background() {

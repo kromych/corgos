@@ -602,6 +602,8 @@ pub enum PosixOp {
     SerialSetMode = 102,
     /// Primary multiplexer returns a one-based active VT and a switch counter.
     SerialActiveVt = 103,
+    /// Private posixd to primary seriald console lock protocol.
+    SerialLock = 104,
     NetCapOpen = 105,
     NetCapClose = 106,
     JailCreate = 110,

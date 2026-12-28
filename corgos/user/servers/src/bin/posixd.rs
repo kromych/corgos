@@ -37,7 +37,7 @@ use corgos_servers::posix_state::{
 };
 use corgos_servers::{
     read_boot_config, serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_NET_EP,
-    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
+    SLOT_SVC_EP, SLOT_WAKE_NOTIF, WAKE_LOCK_BIT, WAKE_SIGINT_SEC_BIT, WAKE_SIGINT_VT_BASE_BIT,
     WAKE_SIGTSTP_SEC_BIT, WAKE_SIGTSTP_VT_BASE_BIT, WAKE_VT_BASE_BIT,
 };
 use libcorgo::{sys, uprintln};
@@ -1613,6 +1613,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut state = PosixState::new(info.cpu_count, linux_ep);
     state.init_hostname();
     state.init_security_layout();
+    state.sync_console_lock();
     uprintln!(
         "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs, host={})",
         cfg.target_cpu,
@@ -1636,6 +1637,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         let _ = sys::event_wait(&mut wait_items, timeout_ns);
         let after = sys::clock_ns();
+        state.service_console_lock(after, wait_items[0].triggered_badge & (1u64 << WAKE_LOCK_BIT) != 0);
         state.expire_camera(after);
         if state.has_timed_futexes() {
             state.expire_timed_futexes(after);

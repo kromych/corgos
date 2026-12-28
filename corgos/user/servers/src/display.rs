@@ -40,6 +40,7 @@ impl PosixState {
         match ipc_call_resilient(SLOT_SERIAL_EP, &req) {
             Ok(r) if (1..=NUM_VTS as u64).contains(&r.words[0]) => {
                 self.active_vt = (r.words[0] - 1) as u8;
+                self.seat_locked = r.words[2] != 0;
                 self.check_camera_vt(r.words[1]);
                 self.check_display_owner();
                 Ok(())
@@ -67,7 +68,7 @@ impl PosixState {
             return Err(-EPERM);
         }
         self.refresh_active_vt()?;
-        if !self.foreground_console(pid) {
+        if self.seat_locked || !self.foreground_console(pid) {
             return Err(-EPERM);
         }
         if let Some(owner) = self.display_pid {
