@@ -449,6 +449,50 @@ fn stat_virt_or_host(
     }
 }
 
+pub(super) fn handle_linux_readv(
+    st: &mut PosixState,
+    pid: u32,
+    aspace: CapId,
+    args: [u64; 6],
+    reply_cap: CapId,
+) -> Option<i64> {
+    let [fd, addr, count, _, _, _] = args;
+    let fd = fd as usize;
+    let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(Option::as_ref);
+    let pipe = match kind {
+        None | Some(FdKind::PipeWrite(_)) => return Some(-EBADF as i64),
+        Some(FdKind::PipeRead(id)) => Some(*id),
+        _ => None,
+    };
+    let tty = matches!(kind, Some(FdKind::SerialTty(_)));
+    let spans = match super::read_iovecs(aspace, addr, count) {
+        Ok(spans) => spans,
+        Err(e) => return Some(e as i64),
+    };
+    let mut total = 0;
+    for (va, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        // Only the first nonempty vector may block. A deferred pipe read
+        // completes as a short read into that vector when its writer wakes it.
+        if total > 0
+            && (tty || pipe.is_some_and(|id| st.pipes.get(&id).is_none_or(|p| p.buf.is_empty())))
+        {
+            break;
+        }
+        let n = handle_linux_read(st, pid, aspace, fd, va, len, reply_cap)?;
+        if n <= 0 {
+            return Some(if total > 0 { total } else { n });
+        }
+        total += n;
+        if (n as usize) < len {
+            break;
+        }
+    }
+    Some(total)
+}
+
 pub fn handle_linux_io_and_fds(
     st: &mut PosixState,
     pid: u32,
@@ -490,44 +534,6 @@ pub fn handle_linux_io_and_fds(
                     }
                     total += w;
                     off += w as usize;
-                }
-            }
-            Some(total)
-        }
-        LinuxSyscall::Readv => {
-            let iovcnt = (a2 as usize).min(64);
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let mut iov = [0u8; 16];
-                if sys::vm_read(aspace, a1 + (i * 16) as u64, &mut iov).is_err() {
-                    break;
-                }
-                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize)
-                    .min(IPC_SHM_MAX);
-                if len == 0 {
-                    continue;
-                }
-                let kind = st
-                    .procs
-                    .get(&pid)
-                    .and_then(|p| p.fds.get(a0 as usize))
-                    .and_then(|s| s.clone());
-                match kind {
-                    Some(FdKind::VfsFile(fid)) => match st.vfs_file_read(fid, None, len) {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            if sys::vm_write(aspace, base, &bytes).is_err() {
-                                return Some(-EFAULT as i64);
-                            }
-                            let n = bytes.len();
-                            total += n as i64;
-                            if n < len {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    },
-                    _ => break,
                 }
             }
             Some(total)

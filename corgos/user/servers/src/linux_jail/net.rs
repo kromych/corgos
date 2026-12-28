@@ -63,18 +63,8 @@ impl Buffers {
             name_len,
         };
         if matches!(sc, Readv | Writev | SendMsg | RecvMsg) {
-            if count > 64 {
-                return Err(-EINVAL);
-            }
-            for i in 0..count {
-                let mut iov = [0u8; 16];
-                let ptr = addr.checked_add(16 * i).ok_or(-EFAULT)?;
-                sys::vm_read(aspace, ptr, &mut iov).map_err(|_| -EFAULT)?;
-                let va = u64::from_le_bytes(iov[..8].try_into().unwrap());
-                let n = u64::from_le_bytes(iov[8..].try_into().unwrap()) as usize;
-                result.spans.push((va, n));
-                result.len = result.len.checked_add(n).ok_or(-EINVAL)?;
-            }
+            result.spans = super::read_iovecs(aspace, addr, count)?;
+            result.len = result.spans.iter().map(|&(_, n)| n).sum();
         } else {
             result.spans.push((addr, count as usize));
             result.len = count as usize;
