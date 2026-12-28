@@ -11,6 +11,7 @@ use std::time::Instant;
 enum Scenario {
     Normal,
     Unencrypted,
+    Renumber,
     Revoke,
     Stall,
     Benchmark,
@@ -55,6 +56,7 @@ impl MjpegStream {
             out[..data.len()].copy_from_slice(data);
             cam.sent += 1;
             d.revoked = !d.viewer && cam.scenario == Scenario::Revoke;
+            d.subnet_changed = !d.viewer && cam.scenario == Scenario::Renumber;
             MOCK.with_borrow_mut(|c| {
                 assert!(c.output.iter().any(|s| s.contains("Camera sharing ON")));
                 c.captures.push(c.ms);
@@ -112,7 +114,7 @@ fn endpoint(socket: UnixStream, answering: bool, pin: String, width: u16, scenar
         (Mode::Call, "192.168.1.2:4433")
     };
     let started = Instant::now();
-    let plain = scenario == Scenario::Unencrypted;
+    let plain = matches!(scenario, Scenario::Unencrypted | Scenario::Renumber);
     let result = if plain {
         lan::unencrypted(
             CAMERA,
@@ -122,8 +124,14 @@ fn endpoint(socket: UnixStream, answering: bool, pin: String, width: u16, scenar
     } else {
         lan::run(CAMERA, mode, addr, "snout.key", &pin)
     };
-    let fault = matches!(scenario, Scenario::Stall | Scenario::Revoke);
+    let fault = matches!(
+        scenario,
+        Scenario::Stall | Scenario::Revoke | Scenario::Renumber
+    );
     assert_eq!(result.is_err(), fault, "{result:?}");
+    if scenario == Scenario::Renumber && !answering {
+        assert_eq!(result, Err("peer or local subnet changed"));
+    }
     if scenario == Scenario::Stall {
         assert_eq!(result, Err("camera stopped delivering video"));
     }
@@ -142,7 +150,7 @@ fn endpoint(socket: UnixStream, answering: bool, pin: String, width: u16, scenar
         let output = c.output.concat();
         if fault {
             assert!(!output.contains('▀'));
-            assert_eq!(c.captures.len(), usize::from(scenario == Scenario::Revoke));
+            assert_eq!(c.captures.len(), usize::from(scenario != Scenario::Stall));
             return;
         }
         assert_eq!(c.captures.len(), limit);
@@ -183,6 +191,11 @@ fn both_consoles_capture_display_and_release_one_stream() {
 #[test]
 fn explicit_plain_mode_warns_before_consent_and_while_sharing() {
     pair(320, Scenario::Unencrypted);
+}
+
+#[test]
+fn subnet_change_after_capture_discards_the_frame() {
+    pair(320, Scenario::Renumber);
 }
 
 #[test]

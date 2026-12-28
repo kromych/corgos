@@ -23,6 +23,7 @@ struct Device {
     viewer: bool,
     revoked: bool,
     revoke_on_capture: bool,
+    subnet_changed: bool,
     opened: usize,
     closed: Vec<i32>,
     video: Option<video::Camera>,
@@ -147,7 +148,12 @@ pub mod posix {
 
     pub fn socket_ipv4(fd: i32) -> Result<(u32, u8, u32), i32> {
         let (a, b) = (0xc0a80101, 0xc0a80102);
-        Ok(if fd == 4 { (b, 25, a) } else { (a, 25, b) })
+        let prefix = LOCAL.with_borrow(|d| if d.subnet_changed { 24 } else { 25 });
+        Ok(if fd == 4 {
+            (b, prefix, a)
+        } else {
+            (a, prefix, b)
+        })
     }
 
     pub fn close(fd: i32) {
@@ -182,6 +188,20 @@ fn off_subnet_never_dials_or_arms_a_camera() {
         assert!(msg.contains("same IPv4 subnet"), "{msg}");
     }
     LOCAL.with_borrow(|d| assert_eq!(d.opened, 0));
+}
+
+#[test]
+fn wrong_source_on_the_correct_subnet_is_refused_before_sending() {
+    let (mut other, stream) = UnixStream::pair().unwrap();
+    LOCAL.with_borrow_mut(|d| {
+        d.viewer = true;
+        d.stream = Some(stream);
+    });
+    MOCK.with_borrow_mut(|c| c.key = Some((10, b'y')));
+    let msg = lan::unencrypted(CAMERA, true, "192.168.1.3:4433").unwrap_err();
+    assert!(msg.contains("same IPv4 subnet"), "{msg}");
+    assert_eq!(other.read(&mut [0]).unwrap(), 0);
+    LOCAL.with_borrow(|d| assert_eq!(d.closed, [3, 4]));
 }
 
 fn endpoint(stream: UnixStream, viewer: bool, peer: String, revoke: bool) {
