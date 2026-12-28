@@ -18,11 +18,7 @@ pub(super) fn stat_wire(
     arch: LinuxArch,
     stat: &PosixStat,
 ) -> alloc::vec::Vec<u8> {
-    if st
-        .procs
-        .get(&pid)
-        .is_some_and(|p| p.abi == ImageAbi::FreeBsd)
-    {
+    if active(st, pid) {
         freebsd_abi::stat(stat)
     } else {
         serialize_linux_stat(arch, stat)

@@ -153,7 +153,21 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         475 => Pread64,
         476 => Pwrite64,
         477 => {
-            a[3] = (a[3] & 0x13) | if a[3] & 0x1000 != 0 { 0x20 } else { 0 };
+            // MAP_ALIGNED_SUPER (1) is a hint. jemalloc uses an explicit
+            // log2 alignment for ordinary anonymous allocations.
+            let align = (a[3] as u32) >> 24;
+            if a[3] & (0x4000 | 0x80000) != 0 || !matches!(align, 0 | 1 | 12..=30)
+                || (align > 1 && a[3] & 0x10 != 0) {
+                return Err(EOPNOTSUPP);
+            }
+            if a[3] & 0x2000 != 0 {
+                if a[3] & !0x01002000 != 0 || a[2] != 0 || a[4] as i32 != -1 || a[5] != 0 {
+                    return Err(EINVAL);
+                }
+                // MAP_GUARD is a reservation with no accessible pages.
+                return Ok(Mmap);
+            }
+            a[3] = (a[3] & 0xff00_0013) | if a[3] & 0x1000 != 0 { 0x20 } else { 0 };
             Mmap
         }
         478 => Lseek,
@@ -175,6 +189,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             };
             UnlinkAt
         }
+        545 if a[3] == 0 => PPoll,
         551 => Fstat,
         552 => {
             a[3] = match a[3] {

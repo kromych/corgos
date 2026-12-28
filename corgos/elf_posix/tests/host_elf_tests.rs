@@ -236,15 +236,27 @@ fn freebsd_elf_uses_its_interpreter_and_auxiliary_vector() {
         let plan = plan_elf64_load(&main, Some(&loader), machine).unwrap();
         assert_eq!(plan.abi, ImageAbi::FreeBsd);
         assert!(plan.abi.confined());
-        let (stack, sp) =
-            build_initial_stack_page(USER_STACK_TOP, &["/bin/cat".into()], &[], &plan, [0x5a; 16]);
+        let (stack, sp) = build_initial_stack_pages_with_creds(
+            USER_STACK_TOP,
+            1,
+            &["alias".into()],
+            &[],
+            &plan,
+            [0x5a; 16],
+            ExecIdentity {
+                creds: corgos_abi::perm::Credentials::root(),
+                path: Some("/bin/cat"),
+            },
+        );
         let base = USER_STACK_TOP - stack.len() as u64;
         let word = |off: usize| u64::from_le_bytes(stack[off..off + 8].try_into().unwrap());
         let ptr = (sp - base) as usize;
         let entries: std::collections::BTreeMap<_, _> = (0..17)
             .map(|i| (word(ptr + 32 + 16 * i), word(ptr + 40 + 16 * i)))
             .collect();
-        assert_eq!(entries[&15], word(ptr + 8));
+        let path = (entries[&15] - base) as usize;
+        assert_eq!(&stack[path..path + 9], b"/bin/cat\0");
+        assert_ne!(entries[&15], word(ptr + 8));
         let seed = (entries[&16] - base) as usize;
         assert_eq!(entries[&17], 16);
         assert_eq!(&stack[seed..seed + 16], &[0x5a; 16]);
@@ -316,5 +328,27 @@ fn directory_records_resume_at_the_first_unread_entry() {
             assert_eq!(&out[20..22], &4u16.to_le_bytes());
         }
         assert_eq!(directory_records(&[entry], size - 1, 43, abi).1, 0);
+    }
+}
+
+#[test]
+fn freebsd_mapping_constraints_are_explicit() {
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut guard = [0, 8192, 0, 0x2000, u64::MAX, 0];
+        assert_eq!(decode(arch, 477, &mut guard), Ok(LinuxSyscall::Mmap));
+        assert_eq!(guard[3], 0x2000);
+        guard[2] = 3;
+        assert!(decode(arch, 477, &mut guard).is_err());
+        let mut alloc = [0, 8192, 3, (21 << 24) | 0x1002, u64::MAX, 0];
+        assert_eq!(decode(arch, 477, &mut alloc), Ok(LinuxSyscall::Mmap));
+        assert_eq!(alloc[3], (21 << 24) | 0x22);
+        for flags in [0x4010, 0x80000, 31 << 24] {
+            alloc[3] = flags;
+            assert!(decode(arch, 477, &mut alloc).is_err());
+        }
+        let mut udp = [0, 0, 0, 0x82, 0, 0];
+        assert_eq!(decode(arch, 29, &mut udp), Ok(LinuxSyscall::RecvFrom));
+        assert_eq!(udp[3], 0x42);
     }
 }

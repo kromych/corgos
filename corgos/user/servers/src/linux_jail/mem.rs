@@ -123,6 +123,8 @@ pub fn handle_linux_mmap(
     if pages == 0 || pages > MAX_MMAP_PAGES {
         return -ENOMEM as i64;
     }
+    let freebsd = super::freebsd::active(st, pid);
+    let guard = freebsd && flags & 0x2000 != 0;
     let perms = prot_to_vm_perms(prot);
 
     let is_anon = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
@@ -147,12 +149,28 @@ pub fn handle_linux_mmap(
         if (flags & MAP_FIXED) != 0 && addr != 0 {
             addr & !(PAGE_SIZE as u64 - 1)
         } else {
-            let b = proc.mmap_next;
-            proc.mmap_next = proc.mmap_next.saturating_add(pages * PAGE_SIZE as u64);
-            b
+            let alignment = if freebsd {
+                (1u64 << ((flags as u32) >> 24)).max(PAGE_SIZE as u64)
+            } else {
+                PAGE_SIZE as u64
+            };
+            let base = align_up(proc.mmap_next, alignment);
+            let Some(end) = base.checked_add(len) else {
+                return -ENOMEM as i64;
+            };
+            if end > corgos_abi::vm::USER_MMAP_LIMIT {
+                return -ENOMEM as i64;
+            }
+            proc.mmap_next = end;
+            base
         }
     };
 
+    // A FreeBSD loader guard reserves an address range for subsequent
+    // fixed PT_LOAD mappings. Leave any gaps inaccessible.
+    if guard {
+        return base as i64;
+    }
     if let Some(fid) = file_fid {
         // Map RW demand-zero first, copy file data in 64 KiB chunks via `vm_write`, then apply final W^X perms.
         if map_anon_chunked(aspace, base, pages, VmPerms::READ | VmPerms::WRITE).is_err() {

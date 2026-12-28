@@ -518,8 +518,13 @@ pub fn build_initial_stack_pages(
         envs,
         plan,
         random_seed,
-        Credentials::root(),
+        ExecIdentity { creds: Credentials::root(), path: None },
     )
+}
+
+pub struct ExecIdentity<'a> {
+    pub creds: Credentials,
+    pub path: Option<&'a str>,
 }
 
 pub fn build_initial_stack_pages_with_creds(
@@ -529,8 +534,9 @@ pub fn build_initial_stack_pages_with_creds(
     envs: &[String],
     plan: &LoadedElfPlan,
     random_seed: [u8; 16],
-    creds: Credentials,
+    identity: ExecIdentity<'_>,
 ) -> (Vec<u8>, u64) {
+    let creds = identity.creds;
     let total_size = num_pages.max(1) * PAGE_SIZE;
     let mut buf = vec![0u8; total_size];
     let base_va = stack_top_va.saturating_sub(total_size as u64);
@@ -548,6 +554,18 @@ pub fn build_initial_stack_pages_with_creds(
     let max_args = args.len().min(4096);
     let max_envs = envs.len().min(512);
     let mut reserve = BASE_TABLE_RESERVE;
+
+    // FreeBSD AT_EXECPATH names the resolved path in this jail. argv[0]
+    // may be an alias or absent, and the host path must stay private.
+    let guest_path = if plan.abi == ImageAbi::FreeBsd {
+        identity.path.and_then(|path| {
+            let need = path.len().checked_add(1)?;
+            if need > cursor.saturating_sub(reserve) { return None; }
+            cursor -= need;
+            buf[cursor..cursor + path.len()].copy_from_slice(path.as_bytes());
+            Some(base_va + cursor as u64)
+        })
+    } else { None };
 
     // 2. Place NUL-terminated envp strings.
     let mut env_ptrs = Vec::new();
@@ -578,7 +596,7 @@ pub fn build_initial_stack_pages_with_creds(
         buf[cursor + b.len()] = 0;
         arg_ptrs.push(base_va + cursor as u64);
     }
-    let execfn_va = arg_ptrs.first().copied().unwrap_or(at_random_va);
+    let execfn_va = guest_path.or_else(|| arg_ptrs.first().copied()).unwrap_or(0);
 
     let hwcap: u64 = if cfg!(target_arch = "aarch64") {
         0x3 // HWCAP_FP | HWCAP_ASIMD (baseline ARMv8.4-A)

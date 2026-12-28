@@ -1674,6 +1674,7 @@ impl PosixState {
             sys::random_bytes(&mut seed);
             let str_bytes: usize = cur_args.iter().map(|s| s.len() + 1).sum::<usize>()
                 + envs.iter().map(|s| s.len() + 1).sum::<usize>()
+                + cur_virt.len() + 1
                 + (cur_args.len() + envs.len() + 48) * 8;
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
             let proc_creds = self.proc_creds(pid);
@@ -1684,7 +1685,10 @@ impl PosixState {
                 envs,
                 &meta,
                 seed,
-                proc_creds,
+                corgos_elf_posix::elf_loader::ExecIdentity {
+                    creds: proc_creds,
+                    path: Some(&cur_virt),
+                },
             );
             let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
