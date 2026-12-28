@@ -30,6 +30,7 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
   - [Terminal Sessions](#terminal-sessions)
   - [Desktop, Audio, and Games](#desktop-audio-and-games)
   - [System Administration, Time, and Networking](#system-administration-time-and-networking)
+  - [Web Browser](#web-browser)
   - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
   - [Included Commands](#included-commands)
   - [Users, Limits, PKI, and Jails](#users-limits-pki-and-jails)
@@ -261,6 +262,19 @@ As root, use `dmesg | more` or `dmesg | less` on the console, over interactive S
 
 Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
 
+### Web Browser
+
+Open Sniff from the desktop Start menu or run `desktop --browser`. On the console and over SSH, run `sniff` for the start page or give it an HTTPS address.
+
+```sh
+sniff https://example.org/
+sniff --dump saved.html | more
+```
+
+Press `g` to enter an address. Use `Tab` or `p` to select the next or previous link and `Enter` to follow it. On the desktop you can also click links and scroll with the wheel. Press `Space` for the next page, `b` to go back, `Esc` to cancel a transfer and `q` to close. The last four pages stay in memory.
+
+Sniff verifies HTTPS certificates and follows redirects within the same origin. It reads up to 512 KiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data. A page that needs JavaScript may show little text. See `man sniff` for more controls.
+
 ### Feeds, Chat, and Mail
 
 Use `feeds` for headlines, `irc` for a live chat session and `matrix` to read or send messages in a room. The clients verify the server certificate and hostname. Check the clock with `date` before connecting. Outbound TCP handshakes time out after 15 seconds. DNS resolution and subsequent transfers have separate waits. After the last descriptor closes, TCP allows up to 30 seconds for the peer to acknowledge remaining data before freeing the buffers. Open connections have no such idle timeout.
@@ -301,7 +315,7 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
-| Feeds, chat, and mail | `feeds`, `irc`, `matrix`, `mail` |
+| Web, feeds, chat, and mail | `sniff`, `feeds`, `irc`, `matrix`, `mail` |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
 | Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |

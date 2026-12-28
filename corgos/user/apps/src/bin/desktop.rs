@@ -1602,11 +1602,15 @@ struct SmokeOpts {
     bark_demo: bool,
     view: Option<String>,
     calendar: bool,
+    browser: bool,
 }
 
 fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
     if let Some(path) = &opts.view {
         open_picture(shell, path);
+    }
+    if opts.browser {
+        shell.focus_or_open(WindowKind::Browser);
     }
     if opts.calendar {
         shell.focus_or_open(WindowKind::Calendar);
@@ -1744,7 +1748,7 @@ fn run_smoke_test(
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
@@ -1833,6 +1837,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         bark_demo: false,
         view: None,
         calendar: false,
+        browser: false,
     };
     let mut options = args.iter().skip(1);
     while let Some(option) = options.next() {
@@ -1842,7 +1847,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         });
         match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Screen capture and --scale require root. Captures create new files only.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
@@ -1865,6 +1870,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             "--view" => {
                 smoke_opts.view = Some(value().clone());
             }
+            "--browser" => smoke_opts.browser = true,
             "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
                 smoke = true;
@@ -1998,6 +2004,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     while wl.poll_event().is_some() {}
     wl.register_wake();
 
+    let mut browser_loader = corgos_apps::sniff::Loader::default();
     let mut last_tick_ns = sys::clock_ns();
     loop {
         let mut wi = [EventWaitItem {
@@ -2006,7 +2013,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 1,
             triggered_badge: 0,
         }];
-        let wait_ns = if shell.bark.playing {
+        let wait_ns = if shell.bark.playing || shell.browser.pending().is_some() {
             35_000_000
         } else {
             250_000_000
@@ -2038,6 +2045,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let now_ms = now_ns / 1_000_000;
 
         bark.pump(now_ns, &mut shell);
+        if browser_loader.poll(&mut shell.browser) {
+            shell.mark_window_dirty(WindowKind::Browser);
+        }
 
         // Sync Wayland clipboard if changed externally.
         let (cm, cs, cd) = wl.get_clipboard();
@@ -2130,6 +2140,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
+    drop(browser_loader);
     if let Some(s) = surf.take() {
         wl.destroy_surface(s);
     }

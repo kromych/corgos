@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod blit;
+pub mod browser;
 pub mod desktop;
 pub mod edid;
 pub mod intel_ext;

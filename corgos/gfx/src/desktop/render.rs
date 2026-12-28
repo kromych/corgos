@@ -18,7 +18,7 @@ use super::theme::{ThemeId, ThemePalette};
 use super::{
     format_size_short, textpad_scrollbar_geom, window_shadow_rect, DesktopShell, StartItemKind,
     WindowFrame, WindowKind, AUDIO_PILL_W, AUDIO_PILL_X, EXPLORER_ROW_H, EXPLORER_SIDEBAR_W,
-    EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, SCROLLBAR_W, START_BTN_W, START_ITEM_H,
+    EXPLORER_STATUS_H, EXPLORER_TOOLBAR_H, SCROLLBAR_W, START_BTN_W,
     START_MENU_ITEMS, TASKBAR_PILLS, THEME_PILL_W, THEME_PILL_X, TITLE_BAR_H,
     TELEMETRY_LEFT, TOP_BAR_H,
 };
@@ -422,9 +422,11 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
     canvas.fill_rounded_rect(mr, 5, pal.menu_bg);
     canvas.stroke_rect(mr, pal.accent);
 
+    let height = shell.start_item_height();
     for (i, item) in START_MENU_ITEMS.iter().enumerate() {
-        let iy = mr.y + 6 + (i as i32) * START_ITEM_H;
-        let row = Rect::new(mr.x + 5, iy, mr.w - 10, START_ITEM_H - 2);
+        let iy = mr.y + 6 + (i as i32) * height;
+        let row = Rect::new(mr.x + 5, iy, mr.w - 10, height - 2);
+        let text_y = row.y + (height - 16) / 2;
         let enabled = shell.start_item_enabled(item.kind);
         let hovered = enabled && i == shell.start_hover;
         if hovered {
@@ -437,6 +439,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenTerminal
             | StartItemKind::OpenSysMon
             | StartItemKind::OpenBark
+            | StartItemKind::OpenBrowser
             | StartItemKind::OpenCalendar
             | StartItemKind::OpenDevices => pal.cyan,
             StartItemKind::CycleTheme | StartItemKind::SwitchDisplay => pal.accent,
@@ -444,8 +447,8 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             StartItemKind::ExitToConsole => pal.amber,
             StartItemKind::Reboot | StartItemKind::Poweroff => pal.red,
         };
-        canvas.fill_rounded_rect(Rect::new(row.x + 6, row.y + 5, 34, 20), 3, pal.win_input);
-        canvas.draw_text(row.x + 11, row.y + 7, item.badge, if enabled { badge_col } else { pal.muted });
+        canvas.fill_rounded_rect(Rect::new(row.x + 6, text_y - 2, 34, 20), 3, pal.win_input);
+        canvas.draw_text(row.x + 11, text_y, item.badge, if enabled { badge_col } else { pal.muted });
         let dyn_label;
         let lbl = if !enabled {
             dyn_label = format!("{} (root)", item.label);
@@ -458,7 +461,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
         };
         canvas.draw_text(
             row.x + 48,
-            row.y + 7,
+            text_y,
             lbl,
             if !enabled { pal.muted } else if hovered { pal.accent_text } else { pal.text },
         );
@@ -519,6 +522,7 @@ fn render_window(
             WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
             WindowKind::Devices => render_devices(shell, pal, r, canvas),
+            WindowKind::Browser => super::browser::draw(&shell.browser, pal, r, canvas),
             WindowKind::Picture => render_picture(shell, pal, r, canvas),
             WindowKind::Calendar => render_calendar(shell, pal, r, canvas),
         }

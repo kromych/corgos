@@ -158,6 +158,7 @@ APPS = [
     "feeds",
     "irc",
     "matrix",
+    "sniff",
     "snout",
     "view",
     "more",
@@ -735,12 +736,8 @@ def assemble_images(
         )
 
     set_rootfs_modes(rootfs)
-    # Allow room for the native symbol maps and temporary files during guest tests.
-    default_mib = 32
-    if bootstrap_dir is not None and bootstrap_dir.exists():
-        default_mib = max(default_mib, 128)
-    if doom_wad is not None and doom_wad.exists():
-        default_mib = max(default_mib, 64)
+    # Leave headroom for the packaged applications, symbol maps and temporary files.
+    default_mib = 128 if bootstrap_dir is not None and bootstrap_dir.exists() else 64
     eff_disk_mib = disk_mib if disk_mib is not None else default_mib
     if not (reuse_disk and disk_img.exists()):
         mkext2.build_ext2_image(rootfs, disk_img, size_mib=eff_disk_mib)

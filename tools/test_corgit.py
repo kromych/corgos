@@ -188,7 +188,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     for item in (repo / ".git/objects/pack").iterdir():
         if item.suffix in (".idx", ".pack"):
             (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
-    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=32)
+    run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=64)
     return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
 
 

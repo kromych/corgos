@@ -374,6 +374,10 @@ name = "irc"
 path = "src/bin/irc.rs"
 
 [[bin]]
+name = "sniff"
+path = "src/bin/sniff.rs"
+
+[[bin]]
 name = "snout"
 path = "src/bin/snout.rs"
 
