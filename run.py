@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
 import mkext2  # noqa: E402
 from check_user_elf import check_user_elf  # noqa: E402
+from symbolize_crash import MAX_MAP_BYTES, MAX_MAP_ROWS  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -469,6 +470,31 @@ def _symbol_header(elf_path: Path, name: str, rev: str) -> str:
     return f"# corgos {rev} {machine} {name} {(end + 4095) & ~4095}"
 
 
+def _symbol_label(raw: str) -> str:
+    """Keep the method name visible when nm expands long Rust generics."""
+    name = raw.split(" (.llvm.", 1)[0].strip()
+    if len(name) > 64:
+        # Skip generic arguments, retaining the outer <Type as Trait>::method.
+        label = []
+        depth = 0
+        for i, ch in enumerate(name):
+            if ch == "<" and i:
+                if not depth and name[i-2:i] == "::":
+                    del label[-2:]
+                depth += 1
+            elif ch == ">" and depth and name[i-1] != "-":
+                depth -= 1
+            elif not depth:
+                label.append(ch)
+        if not depth and label:
+            name = "".join(label)
+    if len(name) > 64:
+        name = name[:20] + "..." + name[-41:]
+    if not (name.isascii() and name.isprintable()):
+        name = "".join(c if " " <= c <= "~" else "?" for c in name)
+    return name
+
+
 def _extract_maps(files: dict[Path, Path], rev: str) -> None:
     """Run nm once per image. Both LLVM and GNU nm prefix each file with a path heading."""
     try:
@@ -487,11 +513,9 @@ def _extract_maps(files: dict[Path, Path], rev: str) -> None:
         parts = line.split(None, 2)
         if lines is None or len(parts) != 3 or parts[1] not in ("t", "T"):
             continue
-        name = parts[2].split(" (.llvm.", 1)[0][:64]
+        name = _symbol_label(parts[2])
         if name and not name.startswith(("$x", "$d", ".L")):
-            if not (name.isascii() and name.isprintable()):
-                name = "".join(c if " " <= c <= "~" else "?" for c in name)
-            lines.append(f"{parts[0]} {name}")
+            lines.append(f"{int(parts[0], 16):x} {name}")
     for src, dst in files.items():
         symbols = maps[str(src)]
         if not symbols:
@@ -501,8 +525,15 @@ def _extract_maps(files: dict[Path, Path], rev: str) -> None:
             symbols = _kernel_symbols(src, rev, symbols)
         else:
             symbols.insert(0, _symbol_header(src, src.name, rev))
+        data = ("\n".join(symbols) + "\n").encode("ascii")
+        rows = len(symbols) - 1
+        if not 1 <= rows <= MAX_MAP_ROWS or len(data) > MAX_MAP_BYTES:
+            raise ValueError(f"{src}: symbol map exceeds stack reader bounds "
+                             f"({rows}/{MAX_MAP_ROWS} rows, {len(data)}/{MAX_MAP_BYTES} bytes)")
+        if any(len(row.split(" ", 1)[0]) > 8 for row in symbols[1:]):
+            raise ValueError(f"{src}: symbol map RVA exceeds 32 bits")
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text("\n".join([*symbols, ""]), encoding="ascii")
+        dst.write_bytes(data)
         dst.chmod(0o600)
 
 

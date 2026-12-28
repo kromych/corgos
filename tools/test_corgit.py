@@ -173,6 +173,7 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     (repo / "file").write_bytes(bytes(range(256)) * 8192 + b"corgit")
     git("commit", "-qam", "large binary")
     git("tag", "payload-id", "HEAD:file")
+    (root / "usr/share/stack-requests").write_bytes(git("rev-parse", "HEAD:file") * 96)
     git("checkout", "-q", "main")
     git("repack", "-ad")
     git("pack-refs", "--all")
@@ -262,6 +263,28 @@ def linux_pair(command, url, disk, samples):
         index = command(f"{git} hash-object .git/index")
         assert b"2b76469e85ec3b8d61707cff2c5be936776cb0cf" in index, index
     print("Verified both Linux tips, indexes and sample files")
+
+
+def check_stack_map(command):
+    # Keep one ordinary Corgit process busy inflating and checking a 2 MiB
+    # blob. A fresh snapshot may arrive while it is sleeping in an IPC call.
+    frame = re.compile(rb"#\d+ 0x[0-9a-f]{16} rva=0x[0-9a-f]+ corgit!.+\+0x[0-9a-f]+")
+    for _ in range(2):
+        command("corgit -C /usr/share/fixture.git cat-file --batch-check "
+                "< /usr/share/stack-requests > lookups &")
+        for _ in range(20):
+            snapshot = command("sudo cat /proc/stacks")
+            found = next((line for line in snapshot if frame.fullmatch(line.strip())), None)
+            if found or not any(b"Running" in line for line in command("jobs -l")):
+                break
+            time.sleep(0.11)
+        command("wait")
+        results = command("cat lookups")
+        assert sum(line.endswith(b" blob 2097158") for line in results) == 96, results[-5:]
+        if found:
+            print("Corgit stack frame resolved", found.decode())
+            return
+    raise AssertionError(("no resolved Corgit frame", snapshot[-24:]))
 
 
 def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
@@ -363,6 +386,7 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
         assert b"later" in command("cat repo/" + path)
         print("CorgOS self-clone branch, stage, commit and reflog passed as corgi")
         return
+    check_stack_map(command)
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
     assert head in command("corgit -C checkout rev-parse sample")

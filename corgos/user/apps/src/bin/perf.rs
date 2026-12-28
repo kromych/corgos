@@ -29,7 +29,7 @@ use corgos_abi::perf::{
     PERF_MAX_STACK_DEPTH, PERF_PC_INTERP, PERF_PC_KERNEL, PERF_PC_OTHER, PERF_RING_CAP,
 };
 use corgos_abi::posix::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
-use corgos_elf_posix::stack_symbols::{parse_kernel_map, private_map_size};
+use corgos_elf_posix::stack_symbols::{parse_kernel_map, parse_profile_map, private_map_size, SymbolMaps};
 use corgos_elf_posix::symtab::SymbolTable;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
@@ -56,7 +56,7 @@ fn read_map(path: &str) -> Option<Vec<u8>> {
 struct SymbolCache {
     kernel_id: KernelId,
     kernel: SymbolTable,
-    user: BTreeMap<String, SymbolTable>,
+    user: SymbolMaps,
 }
 
 impl SymbolCache {
@@ -68,22 +68,20 @@ impl SymbolCache {
         Self {
             kernel_id,
             kernel,
-            user: BTreeMap::new(),
+            user: SymbolMaps::default(),
         }
     }
 
-    fn load_user_elf(&mut self, comm: &str) {
-        if self.user.contains_key(comm) || comm.is_empty() || comm == "idle" || comm == "kernel" {
-            return;
+    fn load_user_elf(comm: &str) -> SymbolTable {
+        if matches!(comm, "" | "idle" | "kernel")
+            || !comm.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return SymbolTable::default();
         }
         // 1. Fast path: compact pre-extracted text symbol map for initrd servers (`/etc/syms/<comm>.syms`).
         let sym_path = format!("/etc/syms/{comm}.syms");
         if let Some(map) = read_map(&sym_path) {
-            let tbl = SymbolTable::from_nm_text(core::str::from_utf8(&map).unwrap_or_default());
-            if !tbl.is_empty() {
-                self.user.insert(String::from(comm), tbl);
-                return;
-            }
+            return parse_profile_map(&map, comm).unwrap_or_default();
         }
         // 2. Fallback: parse `.symtab` / `.dynsym` directly from the ELF64 binary on disk.
         let candidates = [
@@ -109,11 +107,10 @@ impl SymbolCache {
             posix::close(fd);
             let tbl = SymbolTable::from_elf64(&raw);
             if !tbl.is_empty() {
-                self.user.insert(String::from(comm), tbl);
-                return;
+                return tbl;
             }
         }
-        self.user.insert(String::from(comm), SymbolTable::new());
+        SymbolTable::default()
     }
 
     fn resolve(&mut self, comm: &str, addr: u64, caller: bool) -> String {
@@ -137,9 +134,10 @@ impl SymbolCache {
         } else if addr & PERF_PC_OTHER != 0 {
             format!("{comm}![other] {:#x}", addr & !PERF_PC_OTHER)
         } else {
-            self.load_user_elf(comm);
-            if let Some(tbl) = self.user.get(comm) {
-                if let Some((sym, off)) = tbl.lookup(addr) {
+            if let Some(tbl) = self.user.get_or_load(comm, 0, || Some(Self::load_user_elf(comm))) {
+                let back = u64::from(caller && addr != 0);
+                if let Some((sym, offset)) = tbl.lookup(addr - back) {
+                    let off = offset + back;
                     return if off == 0 {
                         format!("{comm}!{sym}")
                     } else {

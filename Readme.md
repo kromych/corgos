@@ -345,7 +345,9 @@ Use these commands as host root on a running system.
 
 `/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
 
-User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private symbol map adds `module!function+offset`.
+User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private map in `/etc/syms/` adds `module!function+offset`. Keep each program and its map from the same build. If a map is missing or fails validation, `/proc/stacks` still shows the numeric frames.
+
+The image builder checks generated maps against the reader limits of 4,096 symbols and 256 KiB per map. Both `/proc/stacks` and `perf stacks` use bounded caches and account for return addresses at function boundaries.
 
 Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
 
