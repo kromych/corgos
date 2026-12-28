@@ -979,6 +979,37 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
     text
 }
 
+/// Switch to the foreground console for network setup and local camera consent.
+/// A foreground fork releases our display grant. Never delegate it to the child.
+fn run_snout_call(answer: bool, peer: &str) -> &'static str {
+    use corgos_abi::posix::{wifstopped, WUNTRACED};
+
+    if posix::console_idle_timeout().is_none() {
+        return "Call requires the active local console";
+    }
+    let pid = posix::fork_job(true);
+    if pid < 0 {
+        return "Cannot start Snout";
+    }
+    if pid == 0 {
+        let mode = if answer { "--lan-answer" } else { "--lan-call" };
+        let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
+        posix::exit(127);
+    }
+    let result = match posix::waitpid(pid, WUNTRACED) {
+        Ok((_, 0)) => "Call finished",
+        Ok((_, status)) if wifstopped(status) => {
+            // A suspended call must never resume after we reclaim the console.
+            let _ = posix::kill(pid as u32, SIGKILL);
+            let _ = posix::waitpid(pid, 0);
+            "Call stopped"
+        }
+        _ => "Call failed. Check peer, subnet and camera.",
+    };
+    let _ = posix::set_fg_pid(0);
+    result
+}
+
 fn run_simple_bin(path: &str) {
     let pid = posix::fork();
     if pid == 0 {
@@ -1473,6 +1504,21 @@ fn execute_action(
             let out = run_command_capture(&cmd, wl);
             shell.terminal.set_output(&cmd, &out);
             shell.mark_window_dirty(WindowKind::Terminal);
+        }
+        DesktopAction::SnoutLan { answer, peer } => {
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            shell.snout.stop(run_snout_call(answer, &peer));
+            posix::require_console_display("desktop");
+            let Some(info) = WlClient::get_display_info() else { return true };
+            let Ok(new_s) = wl.create_surface(info.logical_w, info.logical_h) else { return true };
+            *surf = Some(new_s);
+            if shell.width != info.logical_w as i32 || shell.height != info.logical_h as i32 {
+                shell.resize(info.logical_w as i32, info.logical_h as i32);
+            }
+            wl.register_wake();
+            shell.mark_full_dirty();
         }
         DesktopAction::LaunchConsoleApp(path) => {
             if let Some(s) = surf.take() {

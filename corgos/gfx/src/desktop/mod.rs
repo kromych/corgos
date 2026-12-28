@@ -212,7 +212,7 @@ impl WindowKind {
             Self::Devices => (300, 200),
             Self::Calendar => (300, 278),
             Self::Browser => (320, 200),
-            Self::Snout => (384, 240),
+            Self::Snout => (456, 260),
             Self::Picture => (200, 160),
         }
     }
@@ -411,6 +411,7 @@ pub enum DesktopAction {
     OpenFile(String),
     OpenPicture(String),
     SaveSnout,
+    SnoutLan { answer: bool, peer: String },
     SaveFile { path: String, data: Vec<u8> },
     CopyFile { src: String, dst_dir: String, is_cut: bool },
     MakeDir(String),

@@ -19,6 +19,8 @@ Open **Start > Snout Camera** or run `desktop --snout` on the local console. The
 - Press **Esc** to stop without saving. Press **Esc** again to close the window.
 - Switching windows or opening Start stops the preview. It also stops after 60 seconds or if no frame arrives for five seconds. Returning to Snout leaves the camera off.
 
+Select **LAN** or press **L** for an **unencrypted** video call on the same subnet. Only use it on a trusted network. Others could watch or change the video. On each machine enter the other device's IPv4 address and the agreed port, for example `192.168.1.42:4433`. Choose **Answer** on one and **Call** on the other. Snout switches to the console for confirmation. Both users must press **Y**. Press **Q** to hang up and return to the desktop. For authenticated TLS calls, use the console options below.
+
 For a YUY2 camera or a choice of several cameras, use `snout --camera BUS:SLOT --preview` on the console.
 
 ## Matrix room calls

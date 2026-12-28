@@ -316,7 +316,7 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("--scale 1..4", "Set initial desktop UI scaling factor (1x..4x, root only)"),
       ("--view FILE", "Open a JPEG or PNG picture. You can also open one in File Explorer"),
       ("--browser", "Open Sniff, the text web browser. Click the address bar or press g to type an HTTPS address."),
-      ("--snout", "Open Snout Camera with the camera off. Press P for a local MJPEG preview, S to save the displayed JPEG in Home with mode 0600 or Esc to stop. Saving, switching windows or reaching 60 seconds stops preview."),
+      ("--snout", "Open Snout Camera with the camera off. Press P for a local MJPEG preview, S to save the displayed JPEG in Home with mode 0600 or Esc to stop. Saving, switching windows or reaching 60 seconds stops preview. L opens UNENCRYPTED LAN calling for a trusted peer on the same subnet. Enter the peer IPv4 and port and choose Call or Answer. Both consoles require confirmation."),
       ("--calendar", "Show the calendar. Use Left, Right and Home to browse months or return to today"),
       ("--bark-demo", "Open Bark Music Player in playback demo layout during --smoke"),
       ("--smoke", "Run non-interactive compositor smoke verification"),

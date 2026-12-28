@@ -53,7 +53,7 @@ fn render(shell: &DesktopShell) -> Vec<u32> {
 #[test]
 fn only_the_last_live_frame_can_be_saved() {
     let (mut shell, r) = launch();
-    let (toggle, save) = buttons(r);
+    let (toggle, save, _) = buttons(r);
     let off = render(&shell);
     assert!(click(&mut shell, save).is_empty());
     assert!(click(&mut shell, toggle).is_empty());
@@ -120,4 +120,49 @@ fn missing_or_stalled_camera_and_key_repeat_cannot_extend_preview() {
     }
     assert_eq!(shell.snout.expired(10 + LIMIT_MS - 1), None);
     assert!(shell.snout.expired(10 + LIMIT_MS).is_some());
+}
+
+#[test]
+fn lan_form_stops_preview_and_requires_an_explicit_operation_and_peer() {
+    let (mut shell, r) = launch();
+    let (call, answer, lan) = buttons(r);
+    let key = |c: u8| InputEvent::key(c as u16, c, 0, true);
+    shell.handle_input(key(b'p'), 0);
+    present(&mut shell, 0, 50);
+    assert!(click(&mut shell, lan).is_empty());
+    assert!(!shell.snout.active());
+    assert!(shell.snout.jpeg().is_none());
+    assert!(click(&mut shell, call).is_empty());
+    assert!(shell.handle_input(key(b'p'), 51).is_empty());
+    assert!(!shell.snout.active());
+    for &c in b"192.168.1.30:443" {
+        assert!(shell.handle_input(key(c), 52).is_empty());
+    }
+    assert!(click(&mut shell, answer).is_empty());
+    shell.handle_input(key(b'3'), 53);
+    assert!(shell.handle_input(key(b'\n'), 54).is_empty());
+    assert_eq!(
+        shell.handle_input(key(b'c'), 55),
+        [DesktopAction::SnoutLan {
+            answer: false,
+            peer: "192.168.1.30:4433".into()
+        }]
+    );
+    assert!(!shell.snout.active());
+    shell.handle_input(key(b'l'), 60);
+    for &c in b"10.0.0.2:65009" {
+        shell.handle_input(key(c), 61);
+    }
+    shell.handle_input(InputEvent::key(KEY_BS, 0, 0, true), 62);
+    assert_eq!(
+        click(&mut shell, answer),
+        [DesktopAction::SnoutLan {
+            answer: true,
+            peer: "10.0.0.2:6500".into()
+        }]
+    );
+    shell.handle_input(key(b'l'), 63);
+    shell.handle_input(InputEvent::key(KEY_ESC, 0, 0, true), 64);
+    assert!(shell.snout.lan_peer.is_none());
+    assert_eq!(shell.focused_window(), Some(WindowKind::Snout));
 }

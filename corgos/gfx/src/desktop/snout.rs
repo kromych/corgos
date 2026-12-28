@@ -7,7 +7,7 @@ use crate::{
     picture::{buffer, Picture},
 };
 use alloc::{format, string::String, vec::Vec};
-use corgos_abi::input::{InputEvent, KEY_ESC};
+use corgos_abi::input::{InputEvent, KEY_BS, KEY_ESC};
 
 const LIMIT_MS: u64 = 60_000;
 const STALL_MS: u64 = 5_000;
@@ -15,6 +15,7 @@ const STALL_MS: u64 = 5_000;
 #[derive(Default)]
 pub struct Snout {
     preview: Option<Preview>,
+    lan_peer: Option<String>,
     message: String,
 }
 
@@ -55,7 +56,47 @@ impl Snout {
 
     pub fn stop(&mut self, message: impl Into<String>) {
         self.preview = None;
+        self.lan_peer = None;
         self.message = message.into();
+    }
+
+    fn enter_lan(&mut self) {
+        self.stop("");
+        self.lan_peer = Some(String::new());
+    }
+
+    fn call(&mut self, answer: bool, actions: &mut Vec<DesktopAction>) {
+        let Some(peer) = &self.lan_peer else { return };
+        // The console client checks the route and subnet just before setup.
+        if peer
+            .parse::<core::net::SocketAddrV4>()
+            .is_ok_and(|addr| addr.port() >= 1024)
+        {
+            actions.push(DesktopAction::SnoutLan {
+                answer,
+                peer: peer.clone(),
+            });
+            self.stop("");
+        } else {
+            self.message = String::from("Enter the peer IPv4 and a port from 1024 to 65535");
+        }
+    }
+
+    fn edit_peer(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        let Some(peer) = &mut self.lan_peer else {
+            return;
+        };
+        self.message.clear();
+        if ev.code == KEY_BS {
+            peer.pop();
+            return;
+        }
+        match ev.ascii().to_ascii_lowercase() {
+            b'c' => self.call(false, actions),
+            b'a' => self.call(true, actions),
+            c @ (b'0'..=b'9' | b'.' | b':') if peer.len() < 21 => peer.push(char::from(c)),
+            _ => {}
+        }
     }
 
     pub fn expired(&self, now_ms: u64) -> Option<&'static str> {
@@ -116,12 +157,13 @@ pub(super) fn window_rect(w: i32, h: i32, pad: i32) -> Rect {
     )
 }
 
-fn buttons(r: Rect) -> (Rect, Rect) {
+fn buttons(r: Rect) -> (Rect, Rect, Rect) {
     // Keep the indicator below the desktop hotplug notification banner.
     let y = r.y2() - 56;
     (
-        Rect::new(r.x + 10, y, 134, 26),
-        Rect::new(r.x + 152, y, 126, 26),
+        Rect::new(r.x + 10, y, 112, 26),
+        Rect::new(r.x + 130, y, 128, 26),
+        Rect::new(r.x + 266, y, 90, 26),
     )
 }
 
@@ -143,8 +185,18 @@ impl DesktopShell {
         now_ms: u64,
         actions: &mut Vec<DesktopAction>,
     ) {
-        let (toggle, save) = buttons(rect);
-        if toggle.contains(x, y) {
+        let (toggle, save, lan) = buttons(rect);
+        if self.snout.lan_peer.is_some() {
+            if toggle.contains(x, y) {
+                self.snout.call(false, actions);
+            } else if save.contains(x, y) {
+                self.snout.call(true, actions);
+            } else if lan.contains(x, y) {
+                self.snout.stop("");
+            }
+        } else if lan.contains(x, y) {
+            self.snout.enter_lan();
+        } else if toggle.contains(x, y) {
             if self.snout.active() {
                 self.snout.stop("");
             } else {
@@ -162,13 +214,18 @@ impl DesktopShell {
         actions: &mut Vec<DesktopAction>,
     ) {
         if ev.code == KEY_ESC {
-            if self.snout.active() {
+            if self.snout.active() || self.snout.lan_peer.is_some() {
                 self.snout.stop("");
             } else {
                 self.close_window(WindowKind::Snout);
             }
-        } else if !ev.ctrl() && !ev.alt() {
+        } else if ev.ctrl() || ev.alt() {
+            return;
+        } else if self.snout.lan_peer.is_some() {
+            self.snout.edit_peer(ev, actions);
+        } else {
             match ev.ascii().to_ascii_lowercase() {
+                b'l' => self.snout.enter_lan(),
                 b'p' => self.snout.start(now_ms),
                 b's' if self.snout.jpeg().is_some() => actions.push(DesktopAction::SaveSnout),
                 _ => return,
@@ -220,25 +277,67 @@ fn viewfinder(canvas: &mut Canvas<'_>, r: Rect, pal: &ThemePalette, starting: bo
     centered(canvas, Rect::new(r.x, y + 32, r.w, 16), text, fg);
 }
 
+fn lan_form(canvas: &mut Canvas<'_>, area: Rect, pal: &ThemePalette, peer: &str) {
+    canvas.fill_rect(area, pal.win_alt);
+    let y = area.y + (area.h - 140) / 2;
+    let line = |i| Rect::new(area.x, y + i * 22, area.w, 18);
+    centered(canvas, line(0), "UNENCRYPTED LAN VIDEO", pal.red);
+    centered(
+        canvas,
+        line(1),
+        "Others could see or alter the video.",
+        pal.text,
+    );
+    centered(
+        canvas,
+        line(2),
+        "Use a trusted peer on the same subnet.",
+        pal.text,
+    );
+    centered(
+        canvas,
+        line(4),
+        "Other device's IPv4 address and call port",
+        pal.text,
+    );
+    let field = Rect::new(area.x + (area.w - 246) / 2, y + 112, 246, 28);
+    canvas.fill_rounded_rect(field, 4, pal.win_input);
+    canvas.stroke_rect(field, pal.accent);
+    if peer.is_empty() {
+        centered(canvas, field, "e.g. 192.168.1.42:4433", pal.muted);
+    } else {
+        centered(canvas, field, &format!("{peer}_"), pal.text);
+    }
+}
+
 pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
-    let (toggle, save) = buttons(r);
+    let (toggle, save, lan) = buttons(r);
     let live = state.active();
     let ready = state.jpeg().is_some();
-    let primary = if live { "Stop [Esc]" } else { "Preview [P]" };
-    canvas.fill_rounded_rect(toggle, 5, if live { pal.btn_bg } else { pal.accent_dark });
-    centered(
-        canvas,
-        toggle,
-        primary,
-        if live { pal.text } else { pal.accent_text },
-    );
-    canvas.fill_rounded_rect(save, 5, if ready { pal.accent_dark } else { pal.win_alt });
-    centered(
-        canvas,
-        save,
-        "Save photo [S]",
-        if ready { pal.accent_text } else { pal.muted },
-    );
+    let labels = if state.lan_peer.is_some() {
+        ["Call [C]", "Answer [A]", "Back [Esc]"]
+    } else {
+        [
+            if live { "Stop [Esc]" } else { "Preview [P]" },
+            "Save photo [S]",
+            "LAN [L]",
+        ]
+    };
+    for (button, text, primary, enabled) in [
+        (toggle, labels[0], !live, true),
+        (save, labels[1], ready, ready || state.lan_peer.is_some()),
+        (lan, labels[2], false, true),
+    ] {
+        let (bg, fg) = if primary {
+            (pal.accent_dark, pal.accent_text)
+        } else if enabled {
+            (pal.btn_bg, pal.text)
+        } else {
+            (pal.win_alt, pal.muted)
+        };
+        canvas.fill_rounded_rect(button, 5, bg);
+        centered(canvas, button, text, fg);
+    }
     let dot = Rect::new(r.x2() - 92, toggle.y + 8, 10, 10);
     canvas.fill_rounded_rect(dot, 5, if live { pal.red } else { pal.muted });
     let label = if let Some(p) = &state.preview {
@@ -257,7 +356,14 @@ pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canv
     let top = r.y + TITLE_BAR_H + 8;
     let area = Rect::new(r.x + 10, top, r.w - 20, toggle.y - top - 8);
     let status;
-    let message = if let Some(pic) = state.preview.as_ref().and_then(|p| p.picture.as_ref()) {
+    let message = if let Some(peer) = &state.lan_peer {
+        lan_form(canvas, area, pal, peer);
+        if state.message.is_empty() {
+            "Continue on the console. Both people must confirm."
+        } else {
+            state.message.as_str()
+        }
+    } else if let Some(pic) = state.preview.as_ref().and_then(|p| p.picture.as_ref()) {
         canvas.fill_rect(area, rgb(9, 14, 21));
         render::paint_picture(pic, area, canvas);
         status = format!(
