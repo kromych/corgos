@@ -155,8 +155,14 @@ impl<F: Fs> Repository<'_, F> {
     /// can leave an incomplete directory but never retries into that directory.
     /// Publish HEAD last, after checking the graph, checkout and index.
     pub fn clone_local(&self, dest: &str, bare: bool) -> Result<()> {
+        self.local_checkout(dest, bare).map(drop)
+    }
+
+    pub(crate) fn local_checkout(&self, dest: &str, bare: bool) -> Result<crate::clone::Outcome> {
+        let mut result = crate::clone::Outcome::default();
         let head = self.head()?;
         let refs = self.refs()?;
+        let ref_count = refs.len();
         let mut pending: Vec<_> = refs
             .iter()
             .map(|(key, &id)| (id, key.starts_with("refs/heads/").then_some(Kind::Commit)))
@@ -180,7 +186,7 @@ impl<F: Fs> Repository<'_, F> {
         self.transfer(&dst, pending)?;
         if !bare {
             if let Some(id) = current {
-                dst.checkout(dest, id)?;
+                result = dst.checkout(dest, id)?;
             }
         }
         for (name, id) in refs {
@@ -189,7 +195,8 @@ impl<F: Fs> Repository<'_, F> {
         if !bare {
             dst.remember_source(self, &head)?;
         }
-        dst.publish("HEAD", head_line.as_bytes())
+        dst.publish("HEAD", head_line.as_bytes())?;
+        Ok(dst.io.finish(result, ref_count))
     }
 }
 

@@ -15,6 +15,8 @@ mod conflict;
 mod history_view;
 #[path = "interop/recovery.rs"]
 mod recovery;
+#[path = "interop/recurse.rs"]
+mod recurse;
 #[path = "interop/staging.rs"]
 mod staging;
 

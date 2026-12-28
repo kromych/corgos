@@ -289,6 +289,26 @@ fn streamed_clone_reports_phases_separately_from_command_output() {
             .1;
     }
     assert!(!updates.contains(HTTPS) && !updates.contains(&path));
+    let root = peer.path.join("copy");
+    let pack = fs::read_dir(root.join(".git/objects/pack"))
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|p| p.extension().unwrap() == "pack")
+        .unwrap();
+    let kib = |n: u64| format!("{}.{} KiB", n / 1024, n % 1024 * 10 / 1024);
+    let network = kib(fs::metadata(pack).unwrap().len());
+    let checkout = kib(fs::metadata(root.join("large")).unwrap().len()
+        + fs::metadata(root.join("file")).unwrap().len());
+    let line = updates.lines().last().unwrap();
+    assert_eq!(updates.matches("Clone stats: ").count(), 1);
+    assert!(
+        line.contains(&format!("{network} network (packs)")),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("written ({checkout} checked out), 2 files")),
+        "{line}"
+    );
 }
 
 #[test]

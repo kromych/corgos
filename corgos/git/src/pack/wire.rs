@@ -204,6 +204,7 @@ pub(crate) fn import(
         // A fresh destination has no older packs to invalidate. Publish the
         // index last and reuse the received bytes for validation and checkout.
         let stem = format!("objects/pack/pack-{hash}");
+        repo.io.received(pack.bytes.len() as u64);
         repo.publish(&format!("{stem}.pack"), &pack.bytes)?;
         repo.publish(&format!("{stem}.idx"), &index(&pack, hash))?;
         repo.packs

@@ -2,6 +2,8 @@
 //! These tests require no network, no credentials and no global Git setup.
 #[path = "../src/host.rs"]
 mod host;
+#[path = "remote/recurse.rs"]
+mod recurse;
 #[path = "remote/stream.rs"]
 mod stream;
 #[path = "remote/upload.rs"]

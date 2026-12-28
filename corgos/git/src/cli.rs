@@ -7,9 +7,9 @@ use alloc::format;
 pub const USAGE: &str = "\
 usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-color] COMMAND [ARGS]
        corgit [-C DIR] init [--bare] [DIR]
-       corgit [-C DIR] clone [--bare] SOURCE DEST
-       corgit [-C DIR] clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST
-       corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
+       corgit [-C DIR] clone [--bare | --recurse] SOURCE DEST
+       corgit [-C DIR] clone [--bare | --recurse] [--depth N] [--filter=blob:none] HTTPS_URL DEST
+       corgit [-C DIR] clone --packed [--bare | --recurse] TRUSTED_LOCAL_SOURCE DEST
        corgit [-C DIR] fetch [--deepen N | --unshallow] [SOURCE [REF]]
        corgit [-C DIR] remote [-v | --verbose | add NAME URL | get-url NAME]
        corgit [-C DIR] config user.name|user.email [VALUE]
@@ -47,6 +47,7 @@ usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-colo
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
        corgit [-C DIR] tag -a NAME [--author 'Name <email>'] -m MESSAGE [REV]
 
+Use --recurse or --recurse-submodules to check out pinned submodules.
 Use --auth-file FILE before -C for HTTPS. See docs/corgit.md for HTTPS and SSH.
 ";
 
@@ -85,18 +86,9 @@ pub(crate) fn local<F: Fs>(
             Repository::init(fs, &path, bare)?;
             output(format!("Initialized Git repository in {path}\n").as_bytes())
         }
-        ["clone", "--packed", src, dest] | ["clone", "--packed", "--bare", src, dest] => {
-            crate::progress::announce(fs.clone_progress(), src);
-            let source = Repository::open(fs, &join(root, src))?;
-            source.clone_packed(&join(root, dest), args.len() == 5, output)?;
-            output(format!("Cloned {src} into {dest}\n").as_bytes())
-        }
-        ["clone", src, dest] | ["clone", "--bare", src, dest] => {
-            crate::progress::announce(fs.clone_progress(), src);
-            let source = Repository::open(fs, &join(root, src))?;
-            source.clone_local(&join(root, dest), args.len() == 4)?;
-            output(format!("Cloned {src} into {dest}\n").as_bytes())
-        }
+        ["clone", ..] => crate::clone::run(fs, root, args, output, &mut |_, _, _, _| {
+            Err(Error::Unsupported("network transport unavailable"))
+        }),
         ["status" | "add" | "rm" | "mv" | "restore" | "diff" | "ls-files" | "write-tree"
         | "read-tree" | "commit-tree" | "update-index", ..] => {
             open()?.stage_command(root, args, colors, output)

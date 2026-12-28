@@ -8,8 +8,7 @@ pub mod static_pack;
 mod v2;
 
 use crate::{
-    advertise, join, require, Entry, Error, Fs, PackReader, PackWriter, PushPolicy, Repository,
-    Result,
+    advertise, require, Entry, Error, Fs, PackReader, PackWriter, PushPolicy, Repository, Result,
 };
 use alloc::{format, string::String, vec::Vec};
 
@@ -312,6 +311,7 @@ pub(crate) fn network_url(url: &str) -> bool {
 
 #[derive(Default)]
 struct CloneOptions {
+    pin: Option<crate::Oid>,
     bare: bool,
     depth: Option<u32>,
     blobs_omitted: bool,
@@ -351,6 +351,72 @@ impl CloneOptions {
         }
         Ok(options)
     }
+}
+
+fn with_refs<T: Transport, R>(
+    peer: &mut T,
+    url: &str,
+    command: &str,
+    mut options: CloneOptions,
+    progress: Option<&dyn crate::Progress>,
+    use_refs: impl FnOnce(&mut T, CloneOptions, advertise::Advertisement<'_>) -> Result<R>,
+) -> Result<R> {
+    let reduced = options.depth.is_some() || options.blobs_omitted;
+    let prefer_v2 = url.starts_with("https://") && matches!(command, "clone" | "ls-remote");
+    if reduced && !prefer_v2 {
+        return Err(Error::Unsupported(
+            "shallow or filtered clone requires HTTPS",
+        ));
+    }
+    let terminal = if command == "clone" { progress } else { None };
+    peer.protocol_v2(prefer_v2);
+    let bytes = discover(peer, url, UPLOAD, terminal);
+    peer.protocol_v2(false);
+    let bytes = bytes?;
+    if prefer_v2 {
+        options.v2 = v2::capabilities(&bytes)?;
+    }
+    let listed;
+    let ad = if let Some(features) = options.v2 {
+        features.check(&options)?;
+        let _progress = crate::progress::Meter::waiting(terminal, "Listing remote refs");
+        listed = v2::list(peer, url, command == "clone", options.depth.is_some())?;
+        listed.advertisement()
+    } else {
+        if reduced {
+            return Err(Error::Unsupported(
+                "shallow or filtered clone requires Git protocol v2",
+            ));
+        }
+        parse(&bytes, url, UPLOAD)?
+    };
+
+    use_refs(peer, options, ad)
+}
+
+pub(crate) fn clone_command(
+    fs: &impl Fs,
+    root: &str,
+    args: &[&str],
+    peer: &mut impl Transport,
+    output: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    require(fs, root, Entry::Directory)?;
+    crate::clone::run(fs, root, args, output, &mut |url, path, flags, pin| {
+        if pin.is_some() && url.starts_with("https://") && !peer.anonymous_https() {
+            return Err(Error::Unsupported("authenticated HTTPS submodule"));
+        }
+        let mut options = CloneOptions::parse(flags)?;
+        options.pin = pin;
+        with_refs(
+            peer,
+            url,
+            "clone",
+            options,
+            fs.clone_progress(),
+            |peer, options, ad| fetch::clone(fs, path, options, ad, url, peer),
+        )
+    })
 }
 
 /// Return None for commands handled by the local repository client.
@@ -405,6 +471,7 @@ pub(crate) fn run_tracking(
         require(fs, root, Entry::Directory)?;
         let open = || Repository::open(fs, root);
         match args {
+            ["clone", ..] => clone_command(fs, root, args, peer, output),
             ["push", rest @ ..] => {
                 let (policy, _, name) = PushPolicy::parse(rest)?;
                 let repo = open()?;
@@ -413,57 +480,18 @@ pub(crate) fn run_tracking(
                 })?;
                 output(format!("{id} -> {key}\n").as_bytes())
             }
-            _ => {
-                let mut options = match args {
-                    ["clone", flags @ .., _, _] => CloneOptions::parse(flags)?,
-                    _ => CloneOptions::default(),
-                };
-                let reduced = options.depth.is_some() || options.blobs_omitted;
-                let prefer_v2 =
-                    url.starts_with("https://") && matches!(args[0], "clone" | "ls-remote");
-                if reduced && !prefer_v2 {
-                    return Err(Error::Unsupported(
-                        "shallow or filtered clone requires HTTPS",
-                    ));
-                }
-                let terminal = if args[0] == "clone" {
-                    fs.clone_progress()
-                } else {
-                    None
-                };
-                peer.protocol_v2(prefer_v2);
-                let bytes = discover(peer, url, UPLOAD, terminal);
-                peer.protocol_v2(false);
-                let bytes = bytes?;
-                if prefer_v2 {
-                    options.v2 = v2::capabilities(&bytes)?;
-                }
-                let listed;
-                let ad = if let Some(features) = options.v2 {
-                    features.check(&options)?;
-                    let _progress =
-                        crate::progress::Meter::waiting(terminal, "Listing remote refs");
-                    listed = v2::list(peer, url, args[0] == "clone", options.depth.is_some())?;
-                    listed.advertisement()
-                } else {
-                    if reduced {
-                        return Err(Error::Unsupported(
-                            "shallow or filtered clone requires Git protocol v2",
-                        ));
-                    }
-                    parse(&bytes, url, UPLOAD)?
-                };
-                match args {
+            _ => with_refs(
+                peer,
+                url,
+                args[0],
+                CloneOptions::default(),
+                None,
+                |peer, _, ad| match args {
                     ["ls-remote", _] => {
                         for (name, id) in ad.refs {
                             output(format!("{id}\t{name}\n").as_bytes())?;
                         }
                         Ok(())
-                    }
-                    ["clone", .., dest] => {
-                        let path = join(root, dest);
-                        fetch::clone(fs, &path, options, ad, url, peer)?;
-                        output(format!("Cloned into {path}\n").as_bytes())
                     }
                     _ => {
                         let mut repo = open()?;
@@ -482,8 +510,8 @@ pub(crate) fn run_tracking(
                             output(format!("{id} -> FETCH_HEAD\n").as_bytes())
                         }
                     }
-                }
-            }
+                },
+            ),
         }
     })())
 }

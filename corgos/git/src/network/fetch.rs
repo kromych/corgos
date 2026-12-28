@@ -353,7 +353,8 @@ pub(super) fn clone(
     ad: Advertisement<'_>,
     url: &str,
     peer: &mut impl Transport,
-) -> Result<()> {
+) -> Result<crate::clone::Outcome> {
+    let mut result = crate::clone::Outcome::default();
     let mut wanted = BTreeMap::new();
     for (name, id) in ad.refs {
         if let Some(short) = name
@@ -406,7 +407,14 @@ pub(super) fn clone(
             if key.strip_prefix("refs/heads/") == Some(name.as_str()))
         });
     }
-    fs.mkdir(path)?;
+    // A submodule destination is the empty directory just made by
+    // the parent checkout. Never check out the advertised tip first.
+    let (tip, head) = if let Some(pin) = options.pin {
+        (Some(pin), Head::Detached(pin))
+    } else {
+        fs.mkdir(path)?;
+        (tip, head)
+    };
     let mut dst = Repository::prepare(fs, path, bare)?;
     let selection = Selection {
         depth: options.depth,
@@ -438,7 +446,7 @@ pub(super) fn clone(
     if !bare {
         if let Some(id) = tip {
             if selection.blobs_omitted {
-                dst.checkout_received(
+                result = dst.checkout_received(
                     path,
                     id,
                     Ready::default(),
@@ -446,7 +454,7 @@ pub(super) fn clone(
                 )?;
             } else {
                 let ready = selection.checkout.as_ref().unwrap().take();
-                dst.checkout_received(path, id, ready, None)?;
+                result = dst.checkout_received(path, id, ready, None)?;
             }
         }
     }
@@ -465,7 +473,8 @@ pub(super) fn clone(
         Head::Branch(name) => format!("ref: refs/heads/{name}\n"),
         Head::Detached(id) => format!("{id}\n"),
     };
-    dst.publish("HEAD", value.as_bytes())
+    dst.publish("HEAD", value.as_bytes())?;
+    Ok(dst.io.finish(result, total))
 }
 
 pub(super) fn fetch(

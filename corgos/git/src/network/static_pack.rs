@@ -185,8 +185,7 @@ pub fn download(
             Err(Error::Io)
                 if transfer.tag.is_some()
                     && transfer.written > start
-                    && transfer.written < transfer.size =>
-            {}
+                    && transfer.written < transfer.size => {}
             result => return result.map_err(|e| e.during("downloading the static pack")),
         }
     }

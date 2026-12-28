@@ -189,7 +189,12 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
             name = f"block-{i}"
             (repo / name).write_bytes(os.urandom(8 * 1024 * 1024))
             git("add", name)
-        git("commit", "-qm", "Nine incompressible blobs")
+        # Exercise the exact decoded-object limit used by the firmware
+        # submodule without another 64 MiB of network traffic.
+        with (repo / "block-pflash").open("wb") as flash:
+            flash.truncate(64 << 20)
+        git("add", "block-pflash")
+        git("commit", "-qm", "Nine incompressible blobs and one 64 MiB pflash image")
         git("repack", "-ad")
         assert next((repo / ".git/objects/pack").glob("*.pack")).stat().st_size > 64 * 1024 ** 2
         run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=1024)
@@ -241,6 +246,17 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
     for item in (repo / ".git/objects/pack").iterdir():
         if item.suffix in (".idx", ".pack"):
             (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
+    # The source is a sibling of fixture.git. Pin the first commit while
+    # the referenced repository advertises the second as its default.
+    parent = root / "usr/share/parent"
+    parent.mkdir()
+    git("-C", parent, "init", "-q", "--template=", "-b", "main")
+    (parent / ".gitmodules").write_text(
+        '[submodule "fixture"]\npath = libs/dep\nurl = ../fixture.git\n')
+    git("-C", parent, "add", ".gitmodules")
+    git("-C", parent, "update-index", "--add", "--cacheinfo",
+        "160000", git("rev-parse", "HEAD^").decode().strip(), "libs/dep")
+    git("-C", parent, "commit", "-qm", "pin first")
     run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=64)
     return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
 
@@ -446,6 +462,7 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
         print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
         if large:
             assert b"8388608" in command("corgit -C repo cat-file -s HEAD:block-8")
+            assert b"67108864" in command("corgit -C repo cat-file -s HEAD:block-pflash")
             command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
             lines = command(f"corgit --auth-file token -C repo push {url}/sink.git main", timeout=600)
             assert head + b" -> refs/heads/main" in lines, lines
@@ -485,6 +502,9 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
     check_stack_map(command)
     lines = command(f"corgit clone --depth 1 --filter=blob:none {url}/v2.git thin && cat thin/file")
     assert b"second" in lines, lines
+    stats = [line for line in lines if b"Clone stats: " in line]
+    assert len(stats) == 1 and b" network (packs)" in stats[0] and b" 0 B network" not in stats[0], lines
+    assert b" written (7 B checked out)" in stats[0], lines
     assert head in command("cat thin/.git/shallow")
     lines = command("corgit -C thin rev-list HEAD")
     assert [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)] == [head], lines
@@ -494,6 +514,13 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
     lines = command(f"corgit clone {url}/static.git resumed && corgit -C resumed hash-object file")
     assert static_blob in lines, lines
     print("CorgOS Git v2 static pack checkout matches the original after an interrupted GET")
+
+    lines = command("corgit clone --recurse /usr/share/parent nested && cat nested/libs/dep/file")
+    assert b"first" in lines, lines
+    stats = [line for line in lines if b"Clone stats: " in line]
+    assert len(stats) == 1 and b" 0 B network" in stats[0] and b" 2 files" in stats[0], lines
+    assert b" 1 submodule" in stats[0], lines
+    print("Verified pinned submodule and aggregate HTTPS and local clone statistics as corgi")
 
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines

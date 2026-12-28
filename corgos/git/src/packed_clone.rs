@@ -91,6 +91,7 @@ impl<F: Fs> Repository<'_, F> {
             report(format!("Copying {id} ({count} objects, {} bytes)\n", data.len()).as_bytes())?;
             dst.copy_checked(&pack, &mut *data, &mut buf, report)?;
             dst.copy_checked(&index, &mut *idx, &mut buf, report)?;
+            dst.io.wrote(data.len() + idx.len());
         }
         Ok(())
     }
@@ -131,8 +132,19 @@ impl<F: Fs> Repository<'_, F> {
     /// Preserve local heads, tags and HEAD. No external object directory,
     /// hard links, configuration, hooks or reflogs are installed.
     pub fn clone_packed(&self, dest: &str, bare: bool, report: &mut Report<'_>) -> Result<()> {
+        self.packed_checkout(dest, bare, report).map(drop)
+    }
+
+    pub(crate) fn packed_checkout(
+        &self,
+        dest: &str,
+        bare: bool,
+        report: &mut Report<'_>,
+    ) -> Result<crate::clone::Outcome> {
+        let mut result = crate::clone::Outcome::default();
         let head = self.head()?;
         let refs = self.refs()?;
+        let ref_count = refs.len();
         // Both loose and packed source refs go into one packed-refs file.
         if refs.len() > super::refs::MAX_REFS {
             return Err(Error::TooLarge);
@@ -175,7 +187,7 @@ impl<F: Fs> Repository<'_, F> {
         dst.current_tree(current)?;
         if !bare {
             report(b"Checking out files\n")?;
-            dst.checkout(dest, current)?;
+            result = dst.checkout(dest, current)?;
         }
         if self.head()? != head || self.refs()? != refs || self.source_packs()? != packs {
             return Err(Error::Invalid("source changed during packed clone"));
@@ -184,6 +196,7 @@ impl<F: Fs> Repository<'_, F> {
         if !bare {
             dst.remember_source(self, &head)?;
         }
-        dst.publish("HEAD", head_line.as_bytes())
+        dst.publish("HEAD", head_line.as_bytes())?;
+        Ok(dst.io.finish(result, ref_count))
     }
 }

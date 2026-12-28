@@ -15,6 +15,7 @@ pub mod advertise;
 mod batch;
 mod checkout;
 mod cli;
+mod clone;
 mod color;
 mod commit;
 mod config;
@@ -38,6 +39,7 @@ mod refs;
 mod repository;
 mod revision;
 mod staging;
+mod submodule;
 mod transfer;
 mod tree;
 mod worktree;
@@ -235,6 +237,11 @@ pub trait Fs {
     /// Present only for an interactive clone. Never mix progress into stdout.
     fn clone_progress(&self) -> Option<&dyn Progress> {
         None
+    }
+
+    /// A single plain line on stderr, even if live terminal updates are off.
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        self.clone_progress()
     }
 
     /// Optional ordered reader for buffered batches on large file-backed packs.

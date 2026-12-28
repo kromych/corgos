@@ -444,7 +444,10 @@ pub(crate) fn install(
         if own_index {
             repo.fs.remove_file(&lock)?;
         }
-        publish.map(|()| ready)
+        publish?;
+        repo.io.received(size);
+        repo.io.wrote(size + written);
+        Ok(ready)
     })();
     if own_temp {
         repo.fs.remove_file(temp)?;

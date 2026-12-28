@@ -38,6 +38,18 @@ pub fn execute_with_color(
         ["-C", dir, rest @ ..] => (*dir, rest),
         _ => (".", args),
     };
+    if let ["clone", flags @ .., src, _] = cmd {
+        if auth
+            && flags
+                .iter()
+                .any(|f| matches!(*f, "--recurse" | "--recurse-submodules"))
+        {
+            return Err(Error::Unsupported("--auth-file with recursive clone"));
+        }
+        if !auth && !network::network_url(src) {
+            return network::clone_command(fs, root, cmd, peer, output);
+        }
+    }
     if let ["cat-file", flag @ ("--batch" | "--batch-check")]
     | ["cat-file", flag @ ("--batch" | "--batch-check"), "--buffer"] = cmd
     {

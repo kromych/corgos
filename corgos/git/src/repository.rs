@@ -2,6 +2,7 @@ use super::{join, require, text, Entry, Error, Fs, Kind, Oid, Result};
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 
 pub struct Repository<'a, F> {
+    pub(crate) io: crate::clone::Io,
     pub(crate) fs: &'a F,
     pub(crate) dir: String,
     pub(crate) shallow: core::cell::OnceCell<BTreeSet<Oid>>,
@@ -34,6 +35,7 @@ impl<'a, F: Fs> Repository<'a, F> {
             dir,
             packs: core::cell::OnceCell::new(),
             shallow: core::cell::OnceCell::new(),
+            io: Default::default(),
         };
         for sub in ["objects", "objects/pack", "refs", "refs/heads", "refs/tags"] {
             fs.mkdir(&join(&repo.dir, sub))?;
@@ -57,6 +59,7 @@ impl<'a, F: Fs> Repository<'a, F> {
             dir,
             packs: core::cell::OnceCell::new(),
             shallow: core::cell::OnceCell::new(),
+            io: Default::default(),
         };
         for sub in ["refs", "objects"] {
             require(fs, &join(&repo.dir, sub), Entry::Directory)?;
@@ -224,6 +227,8 @@ impl<'a, F: Fs> Repository<'a, F> {
         let result = check(&path).and_then(|_| install(&lock, &path));
         if result.is_err() {
             self.fs.remove_file(&lock)?;
+        } else {
+            self.io.wrote(data.len() as u64);
         }
         result
     }

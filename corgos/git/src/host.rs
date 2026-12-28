@@ -117,6 +117,10 @@ pub fn err(e: io::Error) -> Error {
 }
 
 impl Fs for Host {
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        Some(self)
+    }
+
     fn clone_progress(&self) -> Option<&dyn Progress> {
         (io::stdout().is_terminal() && io::stderr().is_terminal()).then_some(self)
     }

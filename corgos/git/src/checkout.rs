@@ -246,7 +246,7 @@ impl<'a> CheckoutFile<'a> {
 type Fetch<'a, R> = dyn FnMut(&mut R, &[Oid], &dyn Fn() -> bool) -> Result<Ready> + 'a;
 
 impl<F: Fs> Repository<'_, F> {
-    pub(crate) fn checkout(&mut self, dest: &str, id: Oid) -> Result<()> {
+    pub(crate) fn checkout(&mut self, dest: &str, id: Oid) -> Result<crate::clone::Outcome> {
         self.checkout_received(dest, id, Ready::default(), None)
     }
 
@@ -258,7 +258,9 @@ impl<F: Fs> Repository<'_, F> {
         id: Oid,
         mut ready: Ready,
         mut fetch: Option<&mut Fetch<'_, Self>>,
-    ) -> Result<()> {
+    ) -> Result<crate::clone::Outcome> {
+        let mut links = Vec::new();
+        let mut link_count = 0;
         let mut progress = Meter::new(self.fs.clone_progress(), "Reading checkout tree");
         let files = self.files_at(id)?;
         let mut source = BTreeMap::new();
@@ -342,6 +344,12 @@ impl<F: Fs> Repository<'_, F> {
                         previous = rel;
                         let path = join(dest, rel);
                         if mode == 0o160000 {
+                            // Retain one excess entry to reject an oversized
+                            // recursive clone without storing unbounded work.
+                            if link_count <= crate::submodule::MAX_MODULES {
+                                links.push((rel.into(), files[rel].1));
+                            }
+                            link_count += 1;
                             return self.fs.mkdir(&path);
                         }
                         let data =
@@ -385,7 +393,14 @@ impl<F: Fs> Repository<'_, F> {
                 }
                 Ok(index::encode_cached(&files, &stats))
             })?;
-        self.publish("index", &encoded)
+        self.publish("index", &encoded)?;
+        Ok(crate::clone::Outcome {
+            files: files.len() - link_count,
+            bytes: (MAX_CHECKOUT_BYTES - bytes) as u64,
+            modules: files.get(".gitmodules").copied(),
+            links,
+            ..Default::default()
+        })
     }
 
     /// Decode misses on the existing worker pool. A cached ID can appear
@@ -439,6 +454,7 @@ impl<F: Fs> Repository<'_, F> {
                             dir: self.dir.clone(),
                             packs: Packs::tip(self, hash, &ready.offsets)?.into(),
                             shallow: Default::default(),
+                            io: Default::default(),
                         });
                     }
                 }

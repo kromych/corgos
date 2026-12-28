@@ -212,6 +212,10 @@ impl Progress for Local {
 }
 
 impl Fs for Local {
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        Some(self)
+    }
+
     fn clone_progress(&self) -> Option<&dyn Progress> {
         (posix::isatty(1) && posix::isatty(2)).then_some(self)
     }

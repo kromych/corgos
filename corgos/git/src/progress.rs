@@ -45,7 +45,7 @@ pub(crate) fn announce(terminal: Option<&dyn Progress>, path: &str) {
     terminal.write_status(format!("Cloning {label}...\n").as_bytes());
 }
 
-fn size(n: u64) -> String {
+pub(crate) fn size(n: u64) -> String {
     let (unit, suffix) = match n {
         0..1024 => return format!("{n} B"),
         1024..1_048_576 => (1024, "KiB"),

@@ -23,6 +23,7 @@ impl<F: Fs> Repository<'_, F> {
             dir: self.dir.clone(),
             packs: self.packs.get()?.fork()?.into(),
             shallow: Default::default(),
+            io: Default::default(),
         };
         Some(move |id| worker.object(id))
     }
