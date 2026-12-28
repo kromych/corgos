@@ -209,7 +209,7 @@ fn read_regular(
     let mut cursor = file.offset;
     // Use positional reads so a failed guest copy never advances the shared
     // description past data the caller actually received.
-    let n = super::file_read::transfer(&mut cursor, explicit, dst, len, IPC_SHM_MAX, |off, va, want| {
+    let n = super::file_io::read(&mut cursor, explicit, dst, len, IPC_SHM_MAX, |off, va, want| {
         let bytes = st.vfs_file_read(fid, Some(off), want)?;
         match sys::vm_write(aspace, va, &bytes) {
             Ok(n) if n == bytes.len() => Ok(n),
@@ -499,7 +499,7 @@ pub(super) fn handle_linux_readv(
         {
             break;
         }
-        let remaining = super::file_read::MAX_BYTES - total as usize;
+        let remaining = super::file_io::MAX_BYTES - total as usize;
         if remaining == 0 {
             break;
         }
@@ -524,14 +524,32 @@ pub fn handle_linux_io_and_fds(
 ) -> Option<i64> {
     let [a0, a1, a2, a3, _, _] = args;
     match sc {
-        LinuxSyscall::Write => {
-            let len = (a2 as usize).min(IPC_SHM_MAX);
-            let mut buf = vec![0u8; len];
-            if aspace != 0 && sys::vm_read(aspace, a1, &mut buf).is_ok() {
-                Some(st.write_fd_bytes(pid, a0 as usize, &buf))
-            } else {
-                Some(-EFAULT as i64)
+        LinuxSyscall::Write | LinuxSyscall::Pwrite64 => {
+            let fd = a0 as usize;
+            let len = a2 as usize;
+            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(Option::as_ref);
+            let offset = (sc == LinuxSyscall::Pwrite64).then_some(a3 as usize);
+            let Some(kind) = kind else { return Some(-EBADF as i64) };
+            if offset.is_some() && !matches!(kind, FdKind::VfsFile(_)) {
+                return Some(-EBADF as i64);
             }
+            if aspace == 0 {
+                return Some(-EFAULT as i64);
+            }
+            let mut buf = vec![0u8; len.min(IPC_SHM_MAX)];
+            if let FdKind::VfsFile(fid) = kind {
+                let fid = *fid;
+                return Some(super::file_io::write(
+                    offset, a1, len, &mut buf,
+                    |va, bytes| sys::vm_read(aspace, va, bytes).ok(),
+                    |off, bytes| st.vfs_file_write(fid, off, bytes),
+                ));
+            }
+            // Preserve short writes and backpressure on pipes and devices.
+            if sys::vm_read(aspace, a1, &mut buf).ok() != Some(buf.len()) {
+                return Some(-EFAULT as i64);
+            }
+            Some(st.write_fd_bytes(pid, fd, &buf))
         }
         LinuxSyscall::Writev => {
             let iovcnt = (a2 as usize).min(64);
@@ -579,26 +597,6 @@ pub fn handle_linux_io_and_fds(
                     } else {
                         Some(take as i64)
                     }
-                }
-                _ => Some(-EBADF as i64),
-            }
-        }
-        LinuxSyscall::Pwrite64 => {
-            let fd = a0 as usize;
-            let len = (a2 as usize).min(IPC_SHM_MAX);
-            let off = a3;
-            let kind = st
-                .procs
-                .get(&pid)
-                .and_then(|p| p.fds.get(fd))
-                .and_then(|s| s.clone());
-            match kind {
-                Some(FdKind::VfsFile(fid)) => {
-                    let mut buf = vec![0u8; len];
-                    if len > 0 && sys::vm_read(aspace, a1, &mut buf).is_err() {
-                        return Some(-EFAULT as i64);
-                    }
-                    Some(st.vfs_file_write(fid, Some(off as usize), &buf))
                 }
                 _ => Some(-EBADF as i64),
             }

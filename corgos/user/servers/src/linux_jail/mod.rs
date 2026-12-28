@@ -9,7 +9,7 @@
 //! utilities. Unsupported syscalls return `-ENOSYS`. The first 128 distinct
 //! numbers are logged once each for the lifetime of the server.
 
-mod file_read;
+mod file_io;
 mod freebsd;
 mod fs;
 mod mem;
