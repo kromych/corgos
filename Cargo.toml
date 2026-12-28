@@ -4,6 +4,7 @@ exclude = ["vendor/matrix/vodozemac", "vendor/matrix/base64", "vendor/matrix/mat
 members = [
   "corgos/abi",
   "corgos/audio",
+  "corgos/bluetooth",
   "corgos/boot/loader",
   "corgos/boot/logger",
   "corgos/elf_posix",
