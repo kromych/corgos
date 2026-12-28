@@ -1,10 +1,10 @@
-//! Shared userspace ELF loader. Plan and validate PIE segments once, then
+//! Shared userspace ELF loader. Plan and validate segments once, then
 //! apply a fresh layout on every launch, including hits in the exec cache.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::elf64::{Elf64, ElfError, PT_INTERP, PT_LOAD, PT_PHDR};
+use corgos_abi::elf64::{Elf64, ElfError, PT_DYNAMIC, PT_INTERP, PT_LOAD, PT_PHDR};
 use corgos_abi::perm::Credentials;
 use corgos_abi::vm::{
     align_down, align_up, checked_align_up, is_user_mappable_va, VmPerms, PAGE_SIZE,
@@ -32,7 +32,7 @@ impl ImageAbi {
     }
 }
 
-/// Template addresses only. No process runs at these addresses.
+/// Template biases for position-independent objects.
 pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
 pub const INTERP_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
 /// Upper bound on any single `PT_LOAD` segment and cumulative ELF image size (256 MiB)
@@ -90,6 +90,8 @@ impl Layout {
     pub fn slide(self, va: u64) -> u64 {
         if va >= INTERP_LOAD_BIAS {
             self.interp - INTERP_LOAD_BIAS
+        } else if self.image == 0 {
+            0 // A jailed Linux ET_EXEC main already uses linked addresses.
         } else {
             self.image - PIE_LOAD_BIAS
         }
@@ -134,6 +136,7 @@ pub struct MappedSegment {
 #[derive(Debug, Clone)]
 pub struct LoadedElfPlan {
     pub alignment: u64,
+    pub fixed_main: bool,
     pub entry_va: u64,
     pub program_entry_va: u64,
     pub phdr_va: u64,
@@ -146,6 +149,16 @@ pub struct LoadedElfPlan {
 }
 
 impl LoadedElfPlan {
+    /// Preserve independent ASLR draws for the linker, stack, heap gap and
+    /// mmap even when the Linux main executable requires zero load bias.
+    pub fn layout(&self, draw: impl FnMut() -> u64) -> Layout {
+        let mut layout = Layout::random(draw).aligned(self.alignment);
+        if self.fixed_main {
+            layout.image = 0;
+        }
+        layout
+    }
+
     pub fn image_end(&self) -> u64 {
         self.segments
             .iter()
@@ -206,7 +219,7 @@ fn collect_load_segments(
     occupied_ranges: &mut Vec<(u64, u64)>,
     total_allocated: &mut u64,
 ) -> Result<(Vec<MappedSegment>, u64, u64), ElfError> {
-    if elf.header().e_type != ET_DYN || elf.phdr_count() > MAX_ELF_PHDRS {
+    if elf.phdr_count() > MAX_ELF_PHDRS {
         return Err(ElfError::BadProgramHeader);
     }
     let mut segs = Vec::new();
@@ -438,8 +451,62 @@ pub fn plan_elf64_load(
     interp_bytes: Option<&[u8]>,
     expected_machine: u16,
 ) -> Result<LoadedElfPlan, ElfError> {
+    plan_elf64_exec(elf_bytes, interp_bytes, expected_machine, false)
+}
+
+// A supplied loader alone must not turn a static ET_EXEC into a dynamic
+// main. Check its own interpreter and dynamic table before allocating pages.
+fn check_dynamic_main(elf: &Elf64<'_>) -> Result<(), ElfError> {
+    if elf.phdr_count() > MAX_ELF_PHDRS {
+        return Err(ElfError::BadProgramHeader);
+    }
+    let (mut interp, mut dynamic) = (false, false);
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i)?;
+        match ph.p_type {
+            PT_INTERP => {
+                let path = elf.segment_bytes(&ph)?;
+                if interp || path.len() < 2 || path[0] == 0 || path.last() != Some(&0) {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                interp = true;
+            }
+            PT_DYNAMIC => {
+                let table = elf.segment_bytes(&ph)?;
+                if dynamic || table.is_empty() || table.len() % 16 != 0 {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                dynamic = true;
+            }
+            _ => {}
+        }
+    }
+    if !interp || !dynamic {
+        return Err(ElfError::BadProgramHeader);
+    }
+    Ok(())
+}
+
+/// Only a main executable resolved inside a registered jail can use a
+/// fixed Linux link address. The interpreter always has its own PIE bias.
+pub fn plan_elf64_exec(
+    elf_bytes: &[u8],
+    interp_bytes: Option<&[u8]>,
+    expected_machine: u16,
+    in_named_jail: bool,
+) -> Result<LoadedElfPlan, ElfError> {
     let elf = Elf64::parse(elf_bytes, expected_machine)?;
-    let main_bias = PIE_LOAD_BIAS;
+    let main_bias = match elf.header().e_type {
+        ET_DYN => PIE_LOAD_BIAS,
+        ET_EXEC if in_named_jail
+            && matches!(elf_bytes[7], ELFOSABI_SYSV | ELFOSABI_LINUX)
+            && interp_bytes.is_some() =>
+        {
+            check_dynamic_main(&elf)?;
+            0
+        }
+        _ => return Err(ElfError::BadProgramHeader),
+    };
     let mut occupied: Vec<(u64, u64)> = Vec::new();
     let mut total_allocated = 0u64;
     let (mut segments, phdr_va, max_end) =
@@ -456,7 +523,10 @@ pub fn plan_elf64_load(
 
     if let Some(ibytes) = interp_bytes {
         let interp = Elf64::parse(ibytes, expected_machine)?;
-        if (ibytes[7] == ELFOSABI_FREEBSD) != (elf_bytes[7] == ELFOSABI_FREEBSD) {
+        if interp.header().e_type != ET_DYN
+            || (main_bias == 0 && !matches!(ibytes[7], ELFOSABI_SYSV | ELFOSABI_LINUX))
+            || (ibytes[7] == ELFOSABI_FREEBSD) != (elf_bytes[7] == ELFOSABI_FREEBSD)
+        {
             return Err(ElfError::BadProgramHeader);
         }
         let ibias = INTERP_LOAD_BIAS;
@@ -474,6 +544,7 @@ pub fn plan_elf64_load(
     }
 
     Ok(LoadedElfPlan {
+        fixed_main: main_bias == 0,
         alignment: segments
             .iter()
             .map(|s| s.alignment)
