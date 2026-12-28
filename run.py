@@ -64,6 +64,7 @@ SERVERS = [
     "iwlwifid",
     "ath10kd",
     "xhcid",
+    "bluetoothd",
     "netd",
     "vfsd",
     "posixd",

@@ -1,0 +1,358 @@
+//! Single-client control snapshots and bounded transport scheduling.
+//! The owner serializes calls and sleeps for wait_ms() between wakeups.
+use crate::{Address, Error, Event, GattEvent, Host, State, Subscription, Tx};
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write;
+use corgos_abi::{bt_control as ctl, ipc::IpcMsg, posix::*};
+
+pub enum Rx {
+    Event(Vec<u8>),
+    Acl(Vec<u8>),
+}
+
+pub trait Transport {
+    fn attach(&mut self, vid: u16, pid: u16) -> Result<(), i32>;
+    fn detach(&mut self) -> Result<(), i32>;
+    fn send(&mut self, packet: &Tx) -> Result<(), i32>;
+    fn recv(&mut self) -> Result<Option<Rx>, i32>;
+}
+
+struct Adapter {
+    generation: u64,
+    vid: u16,
+    pid: u16,
+}
+
+pub struct Control<T> {
+    usb: T,
+    adapter: Option<Adapter>,
+    host: Host,
+    pending: Option<Tx>,
+    last: String,
+    result: String,
+    snapshot: String,
+    serial: u64,
+}
+
+fn errno(e: Error) -> i32 {
+    -match e {
+        Error::Busy => EBUSY,
+        Error::Detached | Error::Stale => ENODEV,
+        Error::Invalid => EINVAL,
+        Error::Overflow => ENOSPC,
+        Error::PairingRequired | Error::Denied => EACCES,
+        Error::Unsupported => EOPNOTSUPP,
+        Error::Timeout => ETIMEDOUT,
+        _ => EIO,
+    }
+}
+
+fn address(out: &mut String, peer: Address) {
+    let [f, e, d, c, b, a] = peer.bytes;
+    let kind = if peer.random { "random" } else { "public" };
+    let _ = write!(
+        out,
+        "{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X} {kind}"
+    );
+}
+
+fn describe(event: GattEvent) -> String {
+    let mut out = String::new();
+    match event {
+        GattEvent::Attributes { entries, next } => {
+            for entry in entries {
+                let _ = writeln!(out, "{entry:?}");
+            }
+            if let Some(start) = next {
+                let _ = write!(out, "continue from {start}");
+            } else {
+                out.push_str("end of range");
+            }
+        }
+        GattEvent::Read { handle, value } | GattEvent::Notification { handle, value, .. } => {
+            let _ = write!(out, "handle {handle}");
+            for byte in value {
+                let _ = write!(out, " {byte:02x}");
+            }
+        }
+        event => {
+            let _ = write!(out, "{event:?}");
+        }
+    }
+    out
+}
+
+impl<T: Transport> Control<T> {
+    pub fn new(usb: T) -> Self {
+        Self {
+            usb,
+            adapter: None,
+            host: Host::new(),
+            pending: None,
+            last: String::new(),
+            result: String::new(),
+            snapshot: String::new(),
+            serial: 0,
+        }
+    }
+
+    /// Detached daemons sleep indefinitely. An idle attachment checks for
+    /// unplug once per second, comfortably below the USB lease deadline.
+    pub fn wait_ms(&self, now: u64) -> u64 {
+        let interval = match self.host.state() {
+            State::Detached => return 0,
+            State::Ready => 1_000,
+            State::Connected | State::Scanning => 10,
+            _ => 5,
+        };
+        self.host
+            .deadline_ms()
+            .map_or(interval, |d| d.saturating_sub(now).clamp(1, interval))
+    }
+
+    fn attach(&mut self, now: u64, vid: u16, pid: u16) -> Result<(), i32> {
+        if self.adapter.is_some() {
+            return Err(-EBUSY);
+        }
+        self.usb.attach(vid, pid)?;
+        let generation = match self.host.attach(now) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = self.usb.detach();
+                return Err(errno(e));
+            }
+        };
+        self.adapter = Some(Adapter {
+            generation,
+            vid,
+            pid,
+        });
+        self.last.clear();
+        self.result.clear();
+        Ok(())
+    }
+
+    fn forget_transport(&mut self) {
+        if let Some(adapter) = self.adapter.take() {
+            let _ = self.host.detach(adapter.generation);
+        }
+        self.pending = None;
+        self.result.clear();
+        self.snapshot.clear();
+    }
+
+    fn detach(&mut self) -> Result<(), i32> {
+        if self.adapter.is_none() {
+            return Err(-ENODEV);
+        }
+        if self.host.state() != State::Ready {
+            return Err(-EBUSY);
+        }
+        self.usb.detach()?;
+        self.forget_transport();
+        self.last.clear();
+        Ok(())
+    }
+
+    fn drain(&mut self) {
+        while let Some(event) = self.host.pop_event() {
+            match event {
+                Event::Gatt(gatt) => self.result = describe(gatt),
+                Event::Disconnected(reason) => {
+                    self.result.clear();
+                    self.last = format!("disconnect reason 0x{reason:02x}");
+                }
+                Event::Error(e) => {
+                    self.last = format!("{e:?}");
+                    self.result = self.last.clone();
+                }
+                event => self.last = format!("{event:?}"),
+            }
+        }
+    }
+
+    fn step(&mut self, id: u64, now: u64) -> Result<bool, i32> {
+        self.host.tick(now);
+        self.drain();
+        if self.host.state() == State::Fault {
+            return Err(-EIO);
+        }
+        if self.host.state() != State::Connected && matches!(self.pending, Some(Tx::Acl(_))) {
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            self.pending = self.host.take_tx(now);
+        }
+        let mut sent = false;
+        if let Some(tx) = self.pending.as_ref() {
+            match self.usb.send(tx) {
+                Ok(()) => {
+                    self.pending = None;
+                    sent = true;
+                }
+                Err(e) if e == -EBUSY || e == -EAGAIN => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let result = match self.usb.recv()? {
+            None => return Ok(sent),
+            Some(Rx::Event(frame)) => self.host.feed_event(id, now, &frame),
+            Some(Rx::Acl(frame)) => self.host.feed_acl(id, now, &frame),
+        };
+        self.drain();
+        result.map_err(errno)?;
+        Ok(true)
+    }
+
+    /// Limit each turn so a controller producing continuous events leaves
+    /// time for client cancellation and other USB endpoints.
+    pub fn pump(&mut self, now: u64) {
+        let Some(id) = self.adapter.as_ref().map(|a| a.generation) else {
+            return;
+        };
+        for _ in 0..4 {
+            match self.step(id, now) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(code) => {
+                    if self.host.state() != State::Fault {
+                        self.last = format!("USB error {code}");
+                    }
+                    let _ = self.usb.detach();
+                    self.forget_transport();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn status(&self) -> String {
+        let mut out = format!("{:?}", self.host.state());
+        if let Some(a) = &self.adapter {
+            let _ = write!(out, " {:04x}:{:04x}", a.vid, a.pid);
+            let c = self.host.controller();
+            if c.hci_version != 0 {
+                let _ = write!(
+                    out,
+                    " HCI {} revision 0x{:04x} manufacturer 0x{:04x} subversion 0x{:04x}",
+                    c.hci_version, c.revision, c.manufacturer, c.subversion
+                );
+            }
+            if let Some(peer) = self.host.peer() {
+                out.push('\n');
+                address(&mut out, peer);
+                let _ = write!(out, " ATT MTU {}", self.host.mtu());
+            }
+        }
+        if !self.last.is_empty() {
+            let _ = write!(out, "\nlast event {}", self.last);
+        }
+        out
+    }
+
+    fn devices(&self) -> String {
+        let mut out = String::new();
+        for d in self.host.devices() {
+            address(&mut out, d.address);
+            if let Some(power) = d.rssi {
+                let _ = write!(out, " {power} dBm");
+            }
+            if d.connectable {
+                out.push_str(" connectable");
+            }
+            if let Some(name) = d.name() {
+                out.push(' ');
+                for c in name.chars() {
+                    out.push(if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        '?'
+                    });
+                }
+            }
+            out.push('\n');
+        }
+        if out.is_empty() {
+            out.push_str("no devices");
+        }
+        out
+    }
+
+    fn execute(&mut self, msg: &IpcMsg, now: u64) -> Result<String, i32> {
+        let [op, a, b, c, _, _] = msg.words;
+        match op {
+            ctl::SELFTEST => {
+                crate::self_test().map_err(errno)?;
+                return Ok("bluetoothd selftest passed (software controller)".into());
+            }
+            ctl::STATUS => return Ok(self.status()),
+            ctl::ATTACH => self.attach(now, a as u16, b as u16)?,
+            ctl::DETACH => self.detach()?,
+            _ if self.adapter.is_none() => return Err(-ENODEV),
+            ctl::DEVICES => return Ok(self.devices()),
+            ctl::SCAN => self.host.scan(now, a as u32 * 1000).map_err(errno)?,
+            ctl::CANCEL => self.host.cancel(now).map_err(errno)?,
+            ctl::CONNECT => {
+                let mut bytes = [0; 6];
+                bytes.copy_from_slice(&a.to_le_bytes()[..6]);
+                self.host
+                    .connect(
+                        now,
+                        Address {
+                            bytes,
+                            random: b != 0,
+                        },
+                    )
+                    .map_err(errno)?;
+            }
+            ctl::DISCONNECT => self.host.disconnect(now).map_err(errno)?,
+            ctl::RESULT if !self.result.is_empty() => return Ok(self.result.clone()),
+            ctl::RESULT => return Err(-ENODATA),
+            _ if self.host.state() != State::Connected => return Err(-ENOTCONN),
+            _ => {
+                let start = a as u16;
+                let end = b as u16;
+                match op {
+                    ctl::SERVICES => self.host.discover_services(now, start, end),
+                    ctl::CHARACTERISTICS => self.host.discover_characteristics(now, start, end),
+                    ctl::DESCRIPTORS => self.host.discover_descriptors(now, start, end),
+                    ctl::READ => self.host.read(now, start),
+                    ctl::SUBSCRIBE => self.host.subscribe(
+                        now,
+                        start,
+                        end,
+                        match c {
+                            1 => Subscription::Notify,
+                            2 => Subscription::Indicate,
+                            _ => Subscription::Off,
+                        },
+                    ),
+                    _ => return Err(-EINVAL),
+                }
+                .map_err(errno)?;
+                self.result = String::from("pending");
+                return Ok("GATT request queued. Run btctl result to inspect the reply.".into());
+            }
+        }
+        Ok(self.status())
+    }
+
+    pub fn handle(&mut self, msg: &IpcMsg, now: u64) -> Result<IpcMsg, i32> {
+        ctl::validate(msg)?;
+        if msg.words[0] == ctl::MORE {
+            return ctl::page(
+                msg.words[1],
+                self.serial,
+                msg.words[2] as usize,
+                self.snapshot.as_bytes(),
+            );
+        }
+        let text = self.execute(msg, now)?;
+        self.serial = self.serial.checked_add(1).ok_or(-EIO)?.max(now);
+        self.snapshot = text;
+        ctl::page(self.serial, self.serial, 0, self.snapshot.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests;

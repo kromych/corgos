@@ -18,6 +18,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod acl;
+pub mod control;
 mod gatt;
 mod hci;
 pub mod hid;

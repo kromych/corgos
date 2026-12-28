@@ -9,7 +9,24 @@ import tempfile
 from test_snout import Guest, ROOT, run
 
 
-def exercise(arch: str):
+def check_daemon(guest: Guest):
+    for command, expected in (
+        ("btctl status", b"host root required"),
+        ("btctl daemon-selftest", b"host root required"),
+        ("sudo btctl status", b"Detached"),
+        ("sudo btctl daemon-selftest", b"bluetoothd selftest passed (software controller)"),
+        ("sudo btctl attach 8087 0a2b", b"no matching adapter or Bluetooth service (-19)"),
+        ("sudo btctl scan 1", b"no matching adapter or Bluetooth service (-19)"),
+        ("sudo btctl status", b"Detached"),
+    ):
+        guest.send(command)
+        output = guest.expect(guest.prompt)
+        if expected not in output or (expected == b"Detached" and b"last event" in output):
+            raise RuntimeError(f"{command} failed, tail {output[-700:]!r}")
+        print(output.decode(errors="replace").strip(), flush=True)
+
+
+def exercise(arch: str, daemon: bool):
     # The shared guest harness uses an isolated socket pair as its only NIC.
     # It has no Bluetooth adapter, USB passthrough or external network.
     left, right = socket.socketpair()
@@ -25,6 +42,8 @@ def exercise(arch: str):
                 if message not in output:
                     raise RuntimeError(f"{arch} Bluetooth replay failed, tail {output[-700:]!r}")
             print(arch, output.decode(errors="replace").strip(), flush=True)
+            if daemon:
+                check_daemon(guest)
         finally:
             guest.stop()
 
@@ -33,6 +52,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=run.ARCH_CONFIG)
     parser.add_argument("--uefi", type=Path, help="Use another local edk2-uefi checkout")
+    parser.add_argument("--daemon", action="store_true", help="Verify host-root controls and absent hardware")
     args = parser.parse_args()
     for target in ([args.arch] if args.arch else run.ARCH_CONFIG):
         if args.uefi:
@@ -40,4 +60,4 @@ if __name__ == "__main__":
             for key in ("ovmf_code", "ovmf_vars"):
                 cfg[key] = args.uefi / cfg[key].relative_to(ROOT / "edk2-uefi")
         run.build_arch(target, True)
-        exercise(target)
+        exercise(target, args.daemon)

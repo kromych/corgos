@@ -408,6 +408,7 @@ version = "0.2.8"
 dependencies = [
  "corgos_abi",
  "corgos_audio",
+ "corgos_bluetooth",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_gfx",

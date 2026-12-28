@@ -1,13 +1,35 @@
 BTCTL(1)                   CorgOS Manual                   BTCTL(1)
 
 NAME
-    btctl - test the Bluetooth Low Energy host
+    btctl - control a Bluetooth Low Energy adapter and test the host
 
 SYNOPSIS
-    btctl selftest
+    btctl selftest | status | attach VID PID | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
 
 DESCRIPTION
-    Replays a software controller without using a radio. Checks scanning, cancellation, connection lifetimes, ACL flow control and GATT reads, writes and notifications. Exits with status 0 on success.
+    Run selftest without a radio. All service requests require host root. Attach one USB adapter by hexadecimal vendor and product IDs. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. Pairing and bonded input are unavailable.
+
+OPTIONS
+    daemon-selftest
+        Run the software controller replay in bluetoothd
+    scan [SECONDS]
+        Scan for 1 to 60 seconds (default 10)
+    cancel
+        Cancel a scan or connection attempt
+    services [START END]
+        Discover primary services within an inclusive handle range
+    characteristics START END
+        List characteristic declarations
+    descriptors START END
+        List attribute handles and types
+    read HANDLE
+        Read an attribute by decimal or 0x-prefixed handle
+    subscribe VALUE CCCD notify|indicate|off
+        Write the configuration descriptor for this value handle
+    result
+        Display the latest GATT response or notification. Continue discovery from the reported next handle.
+    detach
+        Release an idle controller after stopping scans and disconnecting
 
 SEE ALSO
     lsusb(8)
