@@ -84,11 +84,13 @@ pub(crate) fn local(
             output(format!("Initialized Git repository in {path}\n").as_bytes())
         }
         ["clone", "--packed", src, dest] | ["clone", "--packed", "--bare", src, dest] => {
+            crate::progress::announce(fs.clone_progress(), src);
             let source = Repository::open(fs, &join(root, src))?;
             source.clone_packed(&join(root, dest), args.len() == 5, output)?;
             output(format!("Cloned {src} into {dest}\n").as_bytes())
         }
         ["clone", src, dest] | ["clone", "--bare", src, dest] => {
+            crate::progress::announce(fs.clone_progress(), src);
             let source = Repository::open(fs, &join(root, src))?;
             source.clone_local(&join(root, dest), args.len() == 4)?;
             output(format!("Cloned {src} into {dest}\n").as_bytes())

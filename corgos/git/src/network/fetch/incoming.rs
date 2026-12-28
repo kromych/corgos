@@ -84,21 +84,32 @@ pub(super) fn receive(
         written: 0,
     };
     let mut started = false;
-    let mut progress = Meter::new(match storage {
-        Storage::NewClone => repo.fs.clone_progress(),
-        Storage::Fetch => None,
-    });
+    let mut progress = Meter::waiting(
+        match storage {
+            Storage::NewClone => repo.fs.clone_progress(),
+            Storage::Fetch => None,
+        },
+        "Waiting for pack",
+    );
     let result = repo.fs.create_pack(&path, |write| {
         started = true;
         let limit = usize::try_from(pack::MAX_DISK_BYTES).unwrap_or(usize::MAX - header) + header;
         let mut received = 0;
         peer.exchange_stream(url, UPLOAD, request, limit, &mut |data| {
+            // A server can send just the negotiation reply before a long
+            // wait while it prepares the actual pack.
+            if received <= header as u64 && received + data.len() as u64 > header as u64 {
+                progress.stage("Receiving pack");
+            }
             spool.push(data, have, write)?;
             received += data.len() as u64;
-            progress.bytes("Receiving pack", received);
+            if received > header as u64 {
+                progress.bytes(received - header as u64);
+            }
             Ok(())
         })
         .map_err(|e| e.during("receiving the pack"))?;
+        progress.stage("Saving pack");
         if spool.written == 0 {
             spool.base = begin(&mut spool.bytes, have)?;
             Ok(())

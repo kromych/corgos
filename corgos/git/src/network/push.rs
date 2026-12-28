@@ -63,7 +63,7 @@ pub(super) fn send(
     if repo.object(id)?.kind != Kind::Commit && branch {
         return Err(Error::Invalid("branch target"));
     }
-    let bytes = discover(peer, url, RECEIVE)?;
+    let bytes = discover(peer, url, RECEIVE, None)?;
     let ad = parse(&bytes, url, RECEIVE)?;
     let before = ad
         .refs

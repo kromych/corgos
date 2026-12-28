@@ -179,14 +179,24 @@ fn streamed_clone_reports_phases_separately_from_command_output() {
         format!("Cloned into {path}/copy\n")
     );
     let updates = String::from_utf8(fs.progress.into_inner()).unwrap();
+    assert!(updates.starts_with("Cloning repo...\n\rDiscovering remote refs..."));
+    let mut rest = updates.as_str();
     for phase in [
+        "Waiting for pack",
         "Receiving pack",
+        "Saving pack",
         "Indexing objects",
         "Resolving objects",
+        "Verifying object graph",
         "Writing index",
+        "Reading checkout tree",
         "Checking out files",
+        "Writing refs",
     ] {
-        assert!(updates.contains(phase), "missing {phase} in {updates:?}");
+        rest = rest
+            .split_once(phase)
+            .unwrap_or_else(|| panic!("missing {phase} in {rest:?}"))
+            .1;
     }
     assert!(!updates.contains(HTTPS) && !updates.contains(&path));
 }

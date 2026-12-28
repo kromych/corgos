@@ -1,19 +1,46 @@
-//! A clone updates one terminal line at most once a second. Never include
-//! remote data, URLs, or paths in it. The next ordinary message owns the line.
-use alloc::{format, string::String};
+//! Announce each clone stage immediately. Refresh counters at most once a
+//! second, keeping only the timings of long stages in the scrollback.
+use alloc::{boxed::Box, format, string::String};
 
 pub trait Progress {
     /// Monotonic milliseconds. The origin may be arbitrary.
     fn now_ms(&self) -> u64;
     /// Best effort. A failed progress write disables further updates.
     fn write_status(&self, bytes: &[u8]) -> bool;
+    /// Optional ticker for a blocking transport. The returned function
+    /// stops it synchronously before another phase owns the line.
+    fn start_timer(&self, _phase: &'static str) -> Option<Box<dyn FnOnce()>> {
+        None
+    }
 }
 
 pub(crate) struct Meter<'a> {
     terminal: Option<&'a dyn Progress>,
+    phase: &'static str,
+    start_ms: u64,
     last_ms: u64,
     last_bytes: u64,
     width: usize,
+    stop: Option<Box<dyn FnOnce()>>,
+}
+
+/// Only show a short, printable basename supplied by the caller. Never
+/// echo an authority, a complete path or any text returned by the server.
+pub(crate) fn announce(terminal: Option<&dyn Progress>, path: &str) {
+    let Some(terminal) = terminal else { return };
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    let label = if (1..=60).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    {
+        name
+    } else {
+        "repository"
+    };
+    terminal.write_status(format!("Cloning {label}...\n").as_bytes());
 }
 
 fn size(n: u64) -> String {
@@ -26,29 +53,71 @@ fn size(n: u64) -> String {
 }
 
 impl<'a> Meter<'a> {
-    pub fn new(terminal: Option<&'a dyn Progress>) -> Self {
-        Self {
+    pub fn new(terminal: Option<&'a dyn Progress>, phase: &'static str) -> Self {
+        let mut meter = Self {
             terminal,
-            last_ms: terminal.map_or(0, Progress::now_ms),
+            phase,
+            start_ms: 0,
+            last_ms: 0,
             last_bytes: 0,
             width: 0,
+            stop: None,
+        };
+        meter.stage(phase);
+        meter
+    }
+
+    pub fn waiting(terminal: Option<&'a dyn Progress>, phase: &'static str) -> Self {
+        let mut meter = Self::new(terminal, phase);
+        meter.stop = meter.terminal.and_then(|tty| tty.start_timer(phase));
+        meter
+    }
+
+    pub fn stage(&mut self, phase: &'static str) {
+        let Some(now) = self.finish() else {
+            return;
+        };
+        self.phase = phase;
+        self.start_ms = now;
+        self.last_ms = now;
+        self.last_bytes = 0;
+        self.display(&format!("{phase}..."));
+    }
+
+    fn finish(&mut self) -> Option<u64> {
+        if let Some(stop) = self.stop.take() {
+            stop();
         }
+        let now = self.terminal?.now_ms();
+        let elapsed = now.saturating_sub(self.start_ms);
+        if self.width != 0 && elapsed >= 1000 {
+            self.display(&format!(
+                "{}  {}.{}s",
+                self.phase,
+                elapsed / 1000,
+                elapsed / 100 % 10
+            ));
+            self.write(b"\n");
+            self.width = 0;
+        }
+        Some(now)
     }
 
     pub fn enabled(&self) -> bool {
         self.terminal.is_some()
     }
 
-    pub fn bytes(&mut self, phase: &'static str, bytes: u64) {
+    pub fn bytes(&mut self, bytes: u64) {
         let previous = self.last_bytes;
+        let phase = self.phase;
         self.update(bytes, |ms| {
             let per_sec = bytes.saturating_sub(previous).saturating_mul(1000) / ms;
             format!("{phase}  {}  {}/s", size(bytes), size(per_sec))
         });
     }
 
-    pub fn count(&mut self, phase: &'static str, done: usize, total: usize) {
-        self.last_bytes = 0;
+    pub fn count(&mut self, done: usize, total: usize) {
+        let phase = self.phase;
         self.update(0, |_| format!("{phase}  {done}/{total}"));
     }
 
@@ -63,12 +132,18 @@ impl<'a> Meter<'a> {
         }
         self.last_ms = now;
         self.last_bytes = bytes;
-        let line = line(elapsed);
+        self.display(&line(elapsed));
+    }
+
+    fn display(&mut self, line: &str) {
         // Avoid a full-screen clear or a second write to erase the old tail.
         let text = format!("\r{line:width$}", width = self.width);
-        if terminal.write_status(text.as_bytes()) {
-            self.width = line.len();
-        } else {
+        self.write(text.as_bytes());
+        self.width = line.len();
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.terminal.is_some_and(|tty| !tty.write_status(bytes)) {
             self.terminal = None;
         }
     }
@@ -76,8 +151,8 @@ impl<'a> Meter<'a> {
 
 impl Drop for Meter<'_> {
     fn drop(&mut self) {
-        if let Some(terminal) = self.terminal.filter(|_| self.width != 0) {
-            terminal.write_status(format!("\r{:width$}\r", "", width = self.width).as_bytes());
+        if self.finish().is_some() && self.width != 0 {
+            self.write(format!("\r{:width$}\r", "", width = self.width).as_bytes());
         }
     }
 }
@@ -108,44 +183,71 @@ mod tests {
     }
 
     #[test]
-    fn one_line_reports_interval_rate_and_clears_on_exit() {
-        let tty = Terminal::default();
-        let mut meter = Meter::new(Some(&tty));
-        let gib = 1u64 << 30;
-        tty.now.set(999);
-        meter.bytes("Receiving pack", gib);
-        assert!(tty.text.borrow().is_empty());
-        tty.now.set(1000);
-        meter.bytes("Receiving pack", 5 * gib);
-        assert_eq!(
-            *tty.text.borrow(),
-            "\rReceiving pack  5120.0 MiB  5120.0 MiB/s"
-        );
-        tty.now.set(2500);
-        meter.bytes("Receiving pack", 5 * gib + 768);
-        assert!(tty.text.borrow().contains("512 B/s"));
-        tty.now.set(3500);
-        meter.count("Indexing objects", 42, 99);
-        drop(meter);
-        let text = tty.text.borrow();
-        assert!(text.contains("\rIndexing objects  42/99"));
-        assert!(text.ends_with('\r'));
-        assert_eq!(text.matches('\r').count(), 5);
-        assert!(!text.contains(['\n', '\x1b']));
+    fn banner_only_names_the_repository() {
+        for (path, expected) in [
+            ("https://git.example.org/team/linux.git/", "linux"),
+            ("owner/lib-x", "lib-x"),
+            ("../checkout/", "checkout"),
+            ("./bad\x1b[0m", "repository"),
+            ("secret?token=abc", "repository"),
+            (".", "repository"),
+        ] {
+            let tty = Terminal::default();
+            announce(Some(&tty), path);
+            assert_eq!(*tty.text.borrow(), format!("Cloning {expected}...\n"));
+        }
     }
 
     #[test]
-    fn short_clones_stay_quiet_and_closed_terminals_are_not_retried() {
+    fn stages_are_immediate_and_waiting_does_not_dilute_the_rate() {
         let tty = Terminal::default();
-        Meter::new(Some(&tty)).count("Checking out files", 1, 2);
-        assert!(tty.text.borrow().is_empty());
-        tty.failed.set(true);
-        let mut meter = Meter::new(Some(&tty));
-        tty.now.set(1500);
-        meter.count("Checking out files", 1, 2);
-        tty.now.set(3000);
-        meter.count("Checking out files", 2, 2);
+        let mut meter = Meter::waiting(Some(&tty), "Waiting for pack");
+        assert_eq!(*tty.text.borrow(), "\rWaiting for pack...");
+        tty.now.set(60_000);
+        meter.stage("Receiving pack");
+        assert!(tty
+            .text
+            .borrow()
+            .ends_with("Waiting for pack  60.0s\n\rReceiving pack..."));
+        let gib = 1u64 << 30;
+        tty.now.set(60_999);
+        meter.bytes(gib);
+        assert!(!tty.text.borrow().contains("/s"));
+        tty.now.set(61_000);
+        meter.bytes(5 * gib);
+        assert!(tty
+            .text
+            .borrow()
+            .ends_with("\rReceiving pack  5120.0 MiB  5120.0 MiB/s"));
+        tty.now.set(62_500);
+        meter.bytes(5 * gib + 768);
+        assert!(tty.text.borrow().contains("512 B/s"));
+        meter.stage("Indexing objects");
+        assert!(tty.text.borrow().ends_with("\rIndexing objects..."));
+        tty.now.set(63_500);
+        meter.count(42, 99);
         drop(meter);
-        assert_eq!(*tty.text.borrow(), "\rChecking out files  1/2");
+        let text = tty.text.borrow();
+        assert!(text.contains("\rIndexing objects  42/99"));
+        assert!(text.contains("Indexing objects  1.0s"));
+        assert_eq!(text.matches('\n').count(), 3);
+        assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn short_stages_clear_and_closed_terminals_are_not_retried() {
+        let tty = Terminal::default();
+        Meter::new(Some(&tty), "Checking out files").count(1, 2);
+        assert!(tty.text.borrow().ends_with('\r'));
+        assert!(!tty.text.borrow().contains('\n'));
+        tty.text.borrow_mut().clear();
+        tty.failed.set(true);
+        let mut meter = Meter::new(Some(&tty), "Checking out files");
+        tty.now.set(1500);
+        meter.count(1, 2);
+        tty.now.set(3000);
+        meter.count(2, 2);
+        drop(meter);
+        assert_eq!(*tty.text.borrow(), "\rChecking out files...");
     }
 }

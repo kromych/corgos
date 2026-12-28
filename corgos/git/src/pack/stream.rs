@@ -40,7 +40,7 @@ impl Forest {
         for i in 0..input.count {
             // Sample large packs without a clock syscall on every object.
             if i.is_multiple_of(256) {
-                progress.count("Indexing objects", i, input.count);
+                progress.count(i, input.count);
             }
             let record = input.record(offset)?;
             let next = match record.source {
@@ -107,7 +107,7 @@ impl Forest {
         let mut advance = || {
             resolved += 1;
             if resolved.is_multiple_of(256) || resolved == total {
-                progress.count("Resolving objects", resolved, total);
+                progress.count(resolved, total);
             }
         };
         let mut stack = Vec::new();
@@ -173,10 +173,13 @@ fn index(
     progress: &mut Meter<'_>,
     verify: impl FnOnce(BTreeMap<Oid, Kind>) -> Result<()>,
 ) -> Result<(Oid, Table)> {
+    progress.stage("Indexing objects");
     let mut scan = Scan::new(file)?;
     let mut table = Table::new(scan.count, incremental)?;
     let forest = Forest::scan(&mut scan, &mut table, progress)?;
+    progress.stage("Resolving objects");
     forest.resolve(&mut scan, &mut table, progress)?;
+    progress.stage("Verifying object graph");
     verify(table.finish(roots, scan.count)?)?;
     Ok((scan.hash, table))
 }
@@ -254,12 +257,13 @@ pub(crate) fn install(
         let lock = format!("{idx}.lock");
         let count = table.len();
         let mut written = 0;
+        progress.stage("Writing index");
         repo.fs
             .create_pack(&lock, |write| {
                 table.write(hash, &mut |chunk| {
                     write(chunk)?;
                     written += chunk.len() as u64;
-                    progress.bytes("Writing index", written);
+                    progress.bytes(written);
                     Ok(())
                 })
             })

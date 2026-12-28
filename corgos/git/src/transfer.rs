@@ -57,7 +57,7 @@ impl<F: Fs> Repository<'_, F> {
     /// Iterative traversal bounds the pending work even with deep history.
     /// Type-check repeated edges as well as each object's first occurrence.
     pub(crate) fn transfer(&self, dst: &Self, pending: Vec<(Oid, Option<Kind>)>) -> Result<()> {
-        let mut progress = Meter::new(dst.fs.clone_progress());
+        let mut progress = Meter::new(dst.fs.clone_progress(), "Copying objects");
         let mut copied = 0;
         self.walk_changes(
             dst,
@@ -67,7 +67,7 @@ impl<F: Fs> Repository<'_, F> {
             |_, obj| {
                 dst.write_object(obj)?;
                 copied += obj.data.len() as u64;
-                progress.bytes("Copying objects", copied);
+                progress.bytes(copied);
                 Ok(())
             },
         )
@@ -208,13 +208,14 @@ impl<F: Fs> Repository<'_, F> {
         id: Oid,
         create: &mut super::IndexedWriter<'_>,
     ) -> Result<Vec<u8>> {
-        let mut progress = Meter::new(self.fs.clone_progress());
+        let mut progress = Meter::new(self.fs.clone_progress(), "Reading checkout tree");
         let files = self.files_at(id)?;
+        progress.stage("Checking out files");
         let mut stats = index::Stats::new();
         let mut previous = "";
         let mut bytes = MAX_CHECKOUT_BYTES;
         for (done, (rel, &(mode, id))) in files.iter().enumerate() {
-            progress.count("Checking out files", done, files.len());
+            progress.count(done, files.len());
             for parent in tree::new_parents(rel, previous) {
                 self.fs.mkdir(&join(dest, parent))?;
             }

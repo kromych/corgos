@@ -296,6 +296,8 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
     assert b"REFUSED" in lines and b"corgit: remote response exceeds 2097152 bytes" in lines, lines
     lines = command(f"corgit clone {url}/large.git large || echo REFUSED")
     expected_error = f"corgit: remote response exceeds {CLONE_RESPONSE_LIMIT} bytes".encode()
+    assert b"Cloning large..." in lines, lines
+    assert lines.index(b"Discovering remote refs...") < lines.index(b"Waiting for pack..."), lines
     assert b"REFUSED" in lines and expected_error in lines, lines
     print("Corgit reports the response limit for both streamed and declared oversize replies")
     if linux_disk:

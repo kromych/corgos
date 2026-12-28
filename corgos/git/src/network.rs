@@ -239,12 +239,20 @@ pub fn service_url(url: &str, service: &str, discovery: bool) -> Result<String> 
     })
 }
 
-fn discover(peer: &mut impl Transport, url: &str, service: &str) -> Result<Vec<u8>> {
-    if url.starts_with("https://") {
+fn discover(
+    peer: &mut impl Transport,
+    url: &str,
+    service: &str,
+    terminal: Option<&dyn crate::Progress>,
+) -> Result<Vec<u8>> {
+    let path = if url.starts_with("https://") {
         advertise::discovery_url(url)?;
+        url
     } else {
-        ssh_target(url)?;
-    }
+        ssh_target(url)?.path
+    };
+    crate::progress::announce(terminal, path);
+    let _progress = crate::progress::Meter::waiting(terminal, "Discovering remote refs");
     peer.advertise(url, service)
 }
 
@@ -322,7 +330,12 @@ pub(crate) fn run_tracking(
                 output(format!("{id} -> {key}\n").as_bytes())
             }
             _ => {
-                let bytes = discover(peer, url, UPLOAD)?;
+                let terminal = if args[0] == "clone" {
+                    fs.clone_progress()
+                } else {
+                    None
+                };
+                let bytes = discover(peer, url, UPLOAD, terminal)?;
                 let ad = parse(&bytes, url, UPLOAD)?;
                 match args {
                     ["ls-remote", _] => {

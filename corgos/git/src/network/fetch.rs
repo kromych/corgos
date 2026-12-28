@@ -116,6 +116,14 @@ fn receive(
     else {
         return Ok(());
     };
+    let _progress = crate::progress::Meter::new(
+        if storage == Storage::NewClone {
+            repo.fs.clone_progress()
+        } else {
+            None
+        },
+        "Indexing objects",
+    );
     let mut objects = pack::wire::import(repo, reply, storage)?;
     let mut seen = BTreeMap::new();
     let mut missing = BTreeMap::new();
@@ -226,8 +234,11 @@ pub(super) fn clone(
         }
     }
     wanted.remove("HEAD");
-    for (key, id) in wanted {
+    let mut progress = crate::progress::Meter::new(fs.clone_progress(), "Writing refs");
+    let total = wanted.len();
+    for (i, (key, id)) in wanted.into_iter().enumerate() {
         dst.publish(key, format!("{id}\n").as_bytes())?;
+        progress.count(i + 1, total);
     }
     if !bare {
         dst.set_origin(url, &head)?;

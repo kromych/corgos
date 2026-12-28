@@ -4,9 +4,12 @@ use corgos_git::{
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
-    sync::{mpsc::sync_channel, Arc, OnceLock},
+    sync::{
+        mpsc::{sync_channel, RecvTimeoutError},
+        Arc, OnceLock,
+    },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[path = "host_batch.rs"]
@@ -22,6 +25,29 @@ impl Progress for Host {
 
     fn write_status(&self, bytes: &[u8]) -> bool {
         io::stderr().lock().write_all(bytes).is_ok()
+    }
+
+    // curl and ssh can block in a pipe read before there is a single
+    // packet to count. Keep terminal I/O off the helper's timeout thread.
+    fn start_timer(&self, phase: &'static str) -> Option<Box<dyn FnOnce()>> {
+        let (stop, cancel) = sync_channel::<()>(0);
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                let start = Instant::now();
+                while let Err(RecvTimeoutError::Timeout) =
+                    cancel.recv_timeout(Duration::from_secs(1))
+                {
+                    let elapsed = start.elapsed().as_secs();
+                    if write!(io::stderr().lock(), "\r{phase}  {elapsed}s").is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Box::new(move || {
+            drop(stop);
+            let _ = worker.join();
+        }))
     }
 }
 
