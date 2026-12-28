@@ -1277,6 +1277,22 @@ pub fn accept(fd: i32) -> i32 {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
 }
 
+/// Local interface address, CIDR prefix and peer for this socket, in the
+/// same byte order as connect(). No fallback to a default interface.
+pub fn socket_ipv4(fd: i32) -> Result<(u32, u8, u32), i32> {
+    let mut req = posix_msg(PosixOp::SocketIpv4);
+    req.words[0] = fd as u64;
+    let r = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    if r.words[0] != 0 {
+        return Err(r.words[0] as i32);
+    }
+    let [_, local, prefix, peer, ..] = r.words;
+    if !(1..=32).contains(&prefix) || local == 0 || peer == 0 {
+        return Err(-EIO);
+    }
+    Ok((local as u32, prefix as u8, peer as u32))
+}
+
 pub fn connect(fd: i32, ip_be: u32, port: u16) -> i32 {
     let mut req = posix_msg(PosixOp::Connect);
     req.words[0] = fd as u64;

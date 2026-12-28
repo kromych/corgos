@@ -58,7 +58,7 @@ fn color(pic: &Picture, x: usize, y: usize, w: usize, h: usize) -> u8 {
 pub(crate) enum View {
     Preview,
     Receive,
-    Duplex(u32),
+    Duplex { fps: u32, encrypted: bool },
 }
 
 #[derive(Default)]
@@ -109,20 +109,22 @@ impl Screen {
         let size = (cols, rows, pic.width, pic.height);
         if size != self.size {
             self.size = size;
-            self.raster = fit(pic, cols, rows, matches!(view, View::Duplex(_)), info);
+            self.raster = fit(pic, cols, rows, matches!(view, View::Duplex { .. }), info);
             self.rate = None;
             let (w, h) = self.raster;
             self.cells.fill([0; 2]);
             self.cells.resize(w * h.div_ceil(2), [0; 2]);
-            let _ = write!(
-                self,
-                "\x1b[?25l\x1b[0m\x1b[H\x1b[2J\x1b[1;36m{title}   {}x{}\x1b[0m",
-                pic.width, pic.height
-            );
+            let _ = self.write_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+            if let View::Duplex { encrypted, .. } = view {
+                let status = if encrypted { "\x1b[1;36mTLS 1.3" } else { "\x1b[1;31mUNENCRYPTED" };
+                let _ = write!(self, "{status}\x1b[0m  {title}");
+            } else {
+                let _ = write!(self, "\x1b[1;36m{title}   {}x{}\x1b[0m", pic.width, pic.height);
+            }
             if cols >= 48 && matches!(view, View::Preview) {
                 let _ = write!(self, "   60 s preview");
             }
-            if !matches!(view, View::Duplex(_)) {
+            if !matches!(view, View::Duplex { .. }) {
                 let controls = if matches!(view, View::Receive) {
                     "Receiving    [Q] Hang up"
                 } else {
@@ -132,7 +134,7 @@ impl Screen {
                 let _ = write!(self, "\x1b[{rows};{x}H{controls}");
             }
         }
-        if let View::Duplex(fps) = view {
+        if let View::Duplex { fps, .. } = view {
             if self.rate != Some(fps) {
                 self.rate = Some(fps);
                 let x = (cols - 29) / 2 + 1;

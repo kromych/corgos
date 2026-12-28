@@ -119,6 +119,8 @@ fn usage() {
     pprintln!("       snout --identity KEYFILE");
     pprintln!("       snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN");
+    pprintln!("       snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT");
+    pprintln!("LAN flags are UNENCRYPTED and unauthenticated. Same subnet only.");
     pprintln!("       snout --receive PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
     pprintln!("       snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID");
@@ -168,6 +170,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         [opt, addr, path, pin] if opt == "--send" => {
             lan::run(camera, lan::Mode::Send, addr, path, pin)
+        }
+        [opt, addr] if matches!(opt.as_str(), "--lan-call" | "--lan-answer") => {
+            lan::unencrypted(camera, opt == "--lan-answer", addr)
         }
         [opt, addr, path, pin] if opt == "--call" => {
             lan::run(camera, lan::Mode::Call, addr, path, pin)

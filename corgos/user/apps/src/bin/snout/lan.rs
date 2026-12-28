@@ -1,9 +1,11 @@
 //! A single, explicitly authorized point-to-point video call.
+mod plain;
 mod video;
 use super::peer::{self, hex, key, Socket, END, MS};
 
 use super::{photo::PrivateBytes, posix, preview, sys, write_frame, Format, Photo};
-use alloc::{format, vec};
+use alloc::{boxed::Box, format, vec};
+use core::net::Ipv4Addr;
 use corgos_gfx::picture::Picture;
 use corgos_net::snout::{Call, Frame, LIMIT_MS, MAX_FRAMES, MAX_JPEG};
 
@@ -122,21 +124,51 @@ pub(super) fn run(
     let viewer = matches!(mode, Mode::Receive | Mode::Answer);
     let duplex = matches!(mode, Mode::Call | Mode::Answer);
     let (ip, port, id, peer) = peer::setup(viewer, address, path, pin, KEY_TAG)?;
+    let action = match (ip, duplex) {
+        (Some(ip), true) => format!("Share your camera and receive video from {ip}:{port}"),
+        (None, true) => {
+            format!("Share your camera and receive video on port {port} (all interfaces)")
+        }
+        (Some(ip), false) => format!("Share your camera with {ip}:{port}"),
+        (None, false) => format!("Receive video only on port {port} (all interfaces)"),
+    };
+    let prompt = format!("{action} for up to 60 seconds?\nTLS 1.3   Peer SHA-256\n{pin}");
+    confirmed(ip, port, &prompt, |socket| {
+        display("Verifying peer...   [Q] Cancel\n")?;
+        if duplex {
+            let call = Call::open_duplex(socket, viewer, id, peer)?;
+            video::run(video::Link::Encrypted(Box::new(call)), camera)
+        } else {
+            stream(Call::open(socket, viewer, id, peer)?, camera, viewer)
+        }
+    })
+}
+
+pub(super) fn unencrypted(camera: (u8, u8), answering: bool, address: &str) -> Result<()> {
+    console()?;
+    let (peer, port) = plain::destination(address)?;
+    let action = if answering { "Answer" } else { "Call" };
+    let prompt = format!(
+        "\x1b[1;31mUNENCRYPTED LAN VIDEO\x1b[0m   No identity verification. Others may see or alter video.\n\
+        {action} {peer} on port {port} and share your camera for up to 60 seconds?"
+    );
+    confirmed((!answering).then_some(peer), port, &prompt, |socket| {
+        let call = plain::Plain::open(socket, answering, peer)?;
+        video::run(video::Link::Unencrypted(call), camera)
+    })
+}
+
+fn confirmed(
+    ip: Option<Ipv4Addr>,
+    port: u16,
+    prompt: &str,
+    start: impl FnOnce(Socket) -> Result<()>,
+) -> Result<()> {
     let result = preview::with_console(|| {
         if preview::key(0)?.is_some() {
             return Err("pending console input, start the call again");
         }
-        let action = match (ip, duplex) {
-            (Some(ip), true) => format!("Share your camera and receive video from {ip}:{port}"),
-            (None, true) => {
-                format!("Share your camera and receive video on port {port} (all interfaces)")
-            }
-            (Some(ip), false) => format!("Share your camera with {ip}:{port}"),
-            (None, false) => format!("Receive video only on port {port} (all interfaces)"),
-        };
-        display(&format!(
-            "{action} for up to 60 seconds?\nPeer SHA-256\n{pin}\n[Y] Confirm   [Q] Cancel\n"
-        ))?;
+        display(&format!("{prompt}\n[Y] Confirm   [Q] Cancel\n"))?;
         let until = sys::clock_ns() + 30_000 * MS;
         loop {
             console()?;
@@ -158,13 +190,8 @@ pub(super) fn run(
             })
         })?;
         check()?;
-        display("Verifying peer...   [Q] Cancel\n")?;
         socket.deadline = sys::clock_ns() + 10_000 * MS;
-        if duplex {
-            video::run(Call::open_duplex(socket, viewer, id, peer)?, camera)
-        } else {
-            stream(Call::open(socket, viewer, id, peer)?, camera, viewer)
-        }
+        start(socket)
     });
     if matches!(result, Ok(()) | Err(END)) {
         display("snout: call ended\n")

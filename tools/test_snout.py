@@ -126,6 +126,34 @@ def exercise(arch: str, program: Path, count: int):
             client = Guest(arch, Path(work) / "call", program, right, 2)
             stack.callback(client.stop)
         answer_pin, caller_pin = server.identity(), client.identity()
+        # A /25 boundary inside the same /24 must be enforced before dialing.
+        client.send("ip addr add eth0 192.168.100.2/25")
+        client.expect(client.prompt)
+        client.send("snout --lan-call 192.168.100.200:4401")
+        client.expect(b"same IPv4 subnet")
+        client.expect(client.prompt)
+        for mismatch in (True, False):
+            if not mismatch:
+                server.send("ip addr add eth0 192.168.100.1/25")
+                server.expect(server.prompt)
+            port = 4401 if mismatch else 4402
+            for guest, role, peer in ((server, "answer", 2), (client, "call", 1)):
+                guest.send(f"snout --lan-{role} 192.168.100.{peer}:{port}")
+                guest.expect(b"UNENCRYPTED LAN VIDEO")
+                guest.expect(b"[Q] Cancel")
+                guest.proc.stdin.write(b"y")
+                guest.proc.stdin.flush()
+                if role == "answer":
+                    guest.expect(b"Listening for one sender")
+            for guest in (server, client):
+                output = guest.expect(guest.prompt)
+                if mismatch:
+                    assert b"same subnet" in output and b"Camera sharing" not in output, output
+                else:
+                    # No camera is present. Only a successful protocol agreement
+                    # should advance to the camera request on both consoles.
+                    assert b"Camera sharing ON" in output and b"UNENCRYPTED" in output, output
+        print("Verified opt-in LAN calls and mismatched CIDR rejection on both consoles", flush=True)
         for width in (320, 640):
             port = 4400 + width
             server.send(f"snoutbench --answer {port} /tmp/test.key {caller_pin} {width} {count}")

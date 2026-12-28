@@ -139,6 +139,17 @@ pub mod posix {
         4
     }
 
+    pub fn net_stat(mode: u64) -> Result<String, i32> {
+        assert_eq!(mode, 1);
+        let addr = LOCAL.with_borrow(|d| if d.viewer { 2 } else { 1 });
+        Ok(format!("IFACE eth0 UP mac 192.168.1.{addr}/25 dns"))
+    }
+
+    pub fn socket_ipv4(fd: i32) -> Result<(u32, u8, u32), i32> {
+        let (a, b) = (0xc0a80101, 0xc0a80102);
+        Ok(if fd == 4 { (b, 25, a) } else { (a, 25, b) })
+    }
+
     pub fn close(fd: i32) {
         LOCAL.with_borrow_mut(|d| {
             d.closed.push(fd);
@@ -162,6 +173,15 @@ fn identity(viewer: bool) -> String {
     LOCAL.with_borrow_mut(|d| d.viewer = viewer);
     lan::identity("snout.key").unwrap();
     MOCK.with_borrow_mut(|c| c.output.pop().unwrap().lines().last().unwrap().to_owned())
+}
+
+#[test]
+fn off_subnet_never_dials_or_arms_a_camera() {
+    for peer in ["192.168.1.128:4433", "192.168.1.200:4433", "10.0.0.2:4433"] {
+        let msg = lan::unencrypted(CAMERA, false, peer).unwrap_err();
+        assert!(msg.contains("same IPv4 subnet"), "{msg}");
+    }
+    LOCAL.with_borrow(|d| assert_eq!(d.opened, 0));
 }
 
 fn endpoint(stream: UnixStream, viewer: bool, peer: String, revoke: bool) {

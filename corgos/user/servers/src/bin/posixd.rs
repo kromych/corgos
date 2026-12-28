@@ -1114,6 +1114,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 || v == PosixOp::Listen as u64
                 || v == PosixOp::Accept as u64
                 || v == PosixOp::Connect as u64
+                || v == PosixOp::SocketIpv4 as u64
                 || v == PosixOp::SendTo as u64
                 || v == PosixOp::RecvFrom as u64
         ) =>

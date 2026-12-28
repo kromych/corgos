@@ -140,7 +140,7 @@ fn measure(mut call: Call<Socket>, answering: bool, width: u16, frames: u32) -> 
             "Snout   MJPEG",
             (120, 48),
             &SysInfo::default(),
-            View::Duplex(VIDEO_FPS),
+            View::Duplex { fps: VIDEO_FPS, encrypted: true },
             |buf| {
                 rendered += core::hint::black_box(buf).len() as u64;
                 true

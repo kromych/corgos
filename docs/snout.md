@@ -45,7 +45,7 @@ If several cameras are attached, select one using the bus and slot from the list
 
 On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
-Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive` and `--answer` open a network listener.
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive`, `--answer` and `--lan-answer` open a network listener.
 
 ## Preview before saving
 
@@ -117,6 +117,24 @@ Prepare both commands. If several cameras are attached, put `--camera BUS:SLOT` 
 The console shows **CAM ON** and the displayed frames per second. Both cameras stream continuously for up to 60 seconds. Press **Q**, **Esc** or **Ctrl+C** to hang up. An outstanding TCP connect can take up to 15 seconds before the key takes effect. Switching away from the active console cancels the camera session. A peer that hangs up can appear as a disconnect.
 
 Snout targets 30 fps, preferring a mode near 320×240 for fast console rendering. Actual rates depend on both cameras, the LAN and the consoles. The USB driver keeps only the latest complete frame while assembling the next. The caller sends first in each exchange so the two peers cannot both stall writing full frames. Each standalone JPEG including any restored Huffman tables must fit in 256 KiB. A slow peer limits both directions. The first exchange has a three-second budget and later exchanges have one second. The driver independently stops capturing after 1.5 seconds without an authorized poll, with an absolute 65-second limit even if polls continue.
+
+### Unencrypted calls on one subnet
+
+Use this mode only on a network you trust. **UNENCRYPTED** stays on screen during the call. Other people on the network could see or change the video or impersonate a peer. Use the fingerprint commands above for privacy and authentication. A failed TLS connection never switches modes.
+
+For example, on the machine at `192.168.1.2/24`, accept a call from `192.168.1.3`.
+
+```sh
+snout --lan-answer 192.168.1.3:4433
+```
+
+On `192.168.1.3/24`, call the first machine.
+
+```sh
+snout --lan-call 192.168.1.2:4433
+```
+
+Each command names the **other** machine. Confirm with **Y** on the answering console first. Both sides check the peer address against the connected interface and must agree on the IPv4 prefix length. For instance, `192.168.1.2/25` and `192.168.1.200/25` are on separate subnets. The call stops if the interface address or prefix changes. Press **Q** to end it early. The same one-minute limit and foreground console requirements apply.
 
 ## One-way video on a LAN
 

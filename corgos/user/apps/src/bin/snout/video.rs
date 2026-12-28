@@ -3,7 +3,7 @@
 
 use super::{check, console, display, Result, Socket, END, MS};
 use crate::{capture_error, photo::PrivateBytes, posix, preview, sys, Photo};
-use alloc::vec;
+use alloc::{boxed::Box, vec};
 use corgos_abi::posix::EAGAIN;
 use corgos_gfx::picture::Picture;
 use corgos_net::snout::{Call, Frame, LIMIT_MS, MAX_JPEG, VIDEO_FPS, VIDEO_FRAMES};
@@ -44,17 +44,44 @@ fn capture(camera: &mut posix::MjpegStream, end: u64) -> Result<Photo> {
     }
 }
 
-pub(super) fn run(mut call: Call<Socket>, selector: (u8, u8)) -> Result<()> {
+pub(super) enum Link {
+    Encrypted(Box<Call<Socket>>),
+    Unencrypted(super::plain::Plain),
+}
+
+impl Link {
+    fn wire(&mut self) -> &mut Socket {
+        match self {
+            Self::Encrypted(call) => &mut call.wire,
+            Self::Unencrypted(call) => &mut call.wire,
+        }
+    }
+
+    fn exchange(&mut self, frame: Frame, jpeg: &[u8], buf: &mut [u8]) -> Result<Frame> {
+        match self {
+            Self::Encrypted(call) => call.exchange(frame, jpeg, buf),
+            Self::Unencrypted(call) => call.exchange(frame, jpeg, buf),
+        }
+    }
+}
+
+pub(super) fn run(mut call: Link, selector: (u8, u8)) -> Result<()> {
     let mut screen = preview::Screen::default();
+    let encrypted = matches!(call, Link::Encrypted(_));
+    check()?;
+    display(if encrypted {
+        "\x1b[1;31mCamera sharing ON\x1b[0m   TLS 1.3   [Q] Hang up\n"
+    } else {
+        "\x1b[1;31mCamera sharing ON   UNENCRYPTED\x1b[0m   [Q] Hang up\n"
+    })?;
     let mut camera = posix::MjpegStream::new(selector.0, selector.1).map_err(capture_error)?;
     let start = sys::clock_ns();
     let end = start + u64::from(LIMIT_MS) * MS;
-    call.wire.expires = end;
+    call.wire().expires = end;
     let mut next = start;
     let mut sample = start;
     let mut shown = 0u32;
     let mut fps = 0u32;
-    display("\x1b[1;31mCamera sharing ON\x1b[0m   Two-way video   [Q] Hang up\n")?;
     for seq in 0..VIDEO_FRAMES {
         wait_until(next.min(end))?;
         let local = capture(&mut camera, end)?;
@@ -67,7 +94,7 @@ pub(super) fn run(mut call: Call<Socket>, selector: (u8, u8)) -> Result<()> {
         // accumulating timer rounding and decode time every frame. A late
         // turn skips missed slots, with at most 1/4 period of correction.
         next = (next + PERIOD).max(now + 3 * PERIOD / 4);
-        call.wire.deadline = end.min(now + if seq == 0 { 3 * SECOND } else { SECOND });
+        call.wire().deadline = end.min(now + if seq == 0 { 3 * SECOND } else { SECOND });
         let bytes = local.jpeg().ok_or("expected MJPEG")?;
         if bytes.len() > MAX_JPEG {
             return Err("standalone JPEG exceeds the 256 KiB call limit");
@@ -97,7 +124,7 @@ pub(super) fn run(mut call: Call<Socket>, selector: (u8, u8)) -> Result<()> {
             shown = 0;
             sample = now;
         }
-        screen.draw(&photo, preview::View::Duplex(fps))?;
+        screen.draw(&photo, preview::View::Duplex { fps, encrypted })?;
         shown += 1;
     }
     Ok(())

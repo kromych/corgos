@@ -840,6 +840,21 @@ impl NetServer {
                     reply.words[0] = (-EMFILE as i64) as u64;
                 }
             }
+            x if x == PosixOp::SocketIpv4 as u64 => {
+                // Consult the actual connected socket, including the NIC that
+                // accepted a wildcard listener. Routes may have changed since.
+                reply.words[0] = (-ENODEV as i64) as u64;
+                if let Some(GlobalSock::Single { nic_idx, inner_sid }) = self.get_sock(msg.words[0] as u32) {
+                    let nic = &self.nics[*nic_idx];
+                    let (peer, _) = nic.stack.socket_peer(*inner_sid);
+                    if nic.has_hw_link() && nic.stack.has_ipv4() && peer != 0 {
+                        reply.words[0] = 0;
+                        reply.words[1] = u32::from_be_bytes(nic.stack.local_ip()) as u64;
+                        reply.words[2] = nic.stack.prefix_len() as u64;
+                        reply.words[3] = peer as u64;
+                    }
+                }
+            }
             x if x == PosixOp::Bind as u64 => {
                 reply.words[0] = match self.bind_socket(
                     msg.words[0] as u32,
