@@ -616,9 +616,10 @@ pub struct PosixState {
     pub hostname: String,
     /// Non-security runtime policy registry (`sysctl`).
     pub sysctl: SysctlStore,
-    /// Host-root-only authentication history, separate from public terminal output.
+    /// Host-root-only histories, separate from public terminal output.
     pub exec_log: corgos_elf_posix::exec_log::ExecLog,
     pub login_log: corgos_elf_posix::login_log::LoginLog,
+    pub limit_log: core::cell::RefCell<corgos_elf_posix::limit_log::LimitLog>,
     /// Failed auth by PID or, for short-lived sudo commands, (1 << 32) | UID.
     pub auth_fails: BTreeMap<u64, (u64, u32)>,
     /// Per-UID resource limits loaded from `/etc/limits.conf` and updated via `PosixOp::UserLimits`.
@@ -702,6 +703,7 @@ impl PosixState {
             auth_fails: BTreeMap::new(),
             exec_log: Default::default(),
             login_log: Default::default(),
+            limit_log: Default::default(),
             user_limits: BTreeMap::new(),
             default_user_limits: corgos_abi::perm::UserResourceLimits::default_non_root(),
             pending_shutdown: None,
@@ -2227,7 +2229,7 @@ impl PosixState {
 
     pub fn open_controlling_tty(&mut self, pid: u32, flags: u32) -> Result<i32, i32> {
         let proc = self.procs.get(&pid).ok_or(-ESRCH)?;
-        self.check_user_fd_limit(proc.uid, 1)?;
+        self.check_user_fd_limit(pid, 1)?;
         let kind = match proc.controlling_tty.ok_or(-ENODEV)? {
             ControllingTty::Serial(tty) => FdKind::SerialTty(tty),
             ControllingTty::Pty { input, output } => match flags & 3 {

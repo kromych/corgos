@@ -162,7 +162,7 @@ impl PosixState {
 
     fn mux_listen(&mut self, pid: u32, name: &str) -> Result<(i32, i32), i32> {
         let p = self.procs.get(&pid).ok_or(-ESRCH)?;
-        self.check_user_fd_limit(p.uid, 4)?;
+        self.check_user_fd_limit(pid, 4)?;
         if self.pipes.len() + 2 > MAX_PIPES || p.fds.iter().filter(|s| s.is_none()).count() < 4 {
             return Err(-EMFILE);
         }

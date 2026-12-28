@@ -11,8 +11,9 @@ mod ssh;
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use corgos_abi::posix::{
-    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS, EOPNOTSUPP, EPIPE,
-    EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_SET, SIGPIPE, S_IFDIR, S_IFMT, S_IFREG,
+    DIRENTS_LONG_MAX, EDQUOT, EEXIST, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS, EOPNOTSUPP,
+    EPIPE, EXDEV, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, SEEK_CUR, SEEK_SET, SIGPIPE, S_IFDIR,
+    S_IFMT, S_IFREG,
 };
 use corgos_git::{CheckoutWriter, Entry, Error, Fs, PackReader, PackWriter, Result, WorkingEntry};
 use libposix::{self as posix, pprintln};
@@ -23,6 +24,7 @@ fn error(code: i32) -> Error {
         EEXIST => Error::Exists,
         ENAMETOOLONG => Error::TooLarge,
         EDQUOT => Error::Quota,
+        ENOMEM => Error::OutOfMemory,
         ENOSPC => Error::NoSpace,
         EXDEV | EOPNOTSUPP => Error::Unsupported("atomic rename on this filesystem"),
         _ => Error::Io,
@@ -42,6 +44,15 @@ fn write(fd: i32, mut data: &[u8]) -> Result<()> {
         let n = posix::write(fd, data);
         if fd == 1 && n == -EPIPE as isize {
             return Err(Error::OutputClosed);
+        }
+        if n == -EDQUOT as isize && fd != 1 {
+            // Our exclusive files are sequential, unlike redirected stdout.
+            // libposix reports any partial progress before the failed chunk.
+            if let Ok(limits) = posix::get_user_limits(posix::geteuid()) {
+                let offset = posix::lseek(fd, 0, SEEK_CUR);
+                let chunk = data.len().min(posix::SHM_BYTES);
+                return Err(Error::write_quota(offset, chunk, limits.max_file_bytes));
+            }
         }
         if n <= 0 {
             return Err(error(n as i32));
@@ -413,6 +424,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     match result {
         Ok(()) => posix::exit(0),
         Err(Error::OutputClosed) => posix::exit(128 + SIGPIPE),
+        Err(e @ Error::FileSizeLimit(_)) => {
+            pprintln!("corgit: {e} (see ulimit -a)");
+            posix::exit(1);
+        }
         Err(e) => {
             pprintln!("corgit: {e}");
             posix::exit(1);

@@ -33,7 +33,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.serve_git(False)
 
     def serve_git(self, discovery):
-        match = re.fullmatch(r"/(src|cut|sink|large|stream|short)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
+        match = re.fullmatch(r"/(src|cut|sink|large|stream|short|quota)\.git/(info/refs\?service=)?git-(upload|receive)-pack", self.path)
         if not match or bool(match[2]) != discovery:
             return self.send_error(404)
         if match[1] == "sink":
@@ -68,6 +68,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                             cwd=self.server.work / repo, input=body, timeout=20)
         if match[1] == "cut":
             response = response[:-1]
+        elif match[1] == "quota" and not discovery:
+            # Finish the HTTP body exactly one pack byte over the default cap.
+            # The final write must fail before pack verification.
+            assert response.startswith(b"0008NAK\nPACK")
+            response = memoryview(response)[:8 + 64 * 1024 ** 2 + 1]
         self.send_response(200)
         self.send_header("Content-Type", f"application/x-git-{service}-{kind}")
         if match[1] == "large" and not discovery:
@@ -112,8 +117,6 @@ def fixture(work, arch, server, self_clone, linux, large=False):
     server.env = env
     root = work / "target" / f"rootfs-{arch}"
     if large:
-        # Grant only this disposable test user enough space for a >64 MiB file.
-        (root / "etc/limits.conf").write_text("1000 128 256 256 128 0\n")
         git("init", "-q", "-b", "main")
         git("init", "--bare", "-q", "-b", "main", "../sink")
         samples = {}
@@ -285,6 +288,16 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False):
     print("Corgit reports the response limit for both streamed and declared oversize replies")
     if linux_disk:
         return linux_pair(command, url, linux_disk, samples)
+    if large:
+        lines = command(f"corgit clone {url}/quota.git capped || echo REFUSED", timeout=1200)
+        diagnostic = b"corgit: write would exceed the 64 MiB file size limit (see ulimit -a)"
+        assert b"REFUSED" in lines and diagnostic in lines, lines
+        lines = command("sudo dmesg --limits")
+        assert any(b"uid=1000 resource=file_bytes limit=67108864 " in line
+                   and b"last_comm=corgit" in line.split() for line in lines), lines
+        lines = command("sudo ulimit -U corgi -f 128 && echo RAISED")
+        assert b"RAISED" in lines, lines
+        print("Corgit reports the default file size limit and dmesg identifies the refused write")
     if samples:
         print("Cloning", "72 MiB fixture" if large else "CorgOS", "at", head.decode(), "as corgi over loopback HTTPS", flush=True)
         start = time.monotonic()
@@ -505,7 +518,7 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--large", action="store_true",
-                        help="Clone, check and push a 72 MiB packed fixture over HTTPS")
+                        help="Check the 64 MiB file limit, then clone, check and push a 72 MiB HTTPS fixture")
     source.add_argument("--self-clone", action="store_true",
                         help="Clone the full committed CorgOS HEAD instead of the small test fixture")
     source.add_argument("--linux-pair", type=Path, metavar="REPO",

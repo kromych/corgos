@@ -56,6 +56,7 @@ pub const AUTH_OP_LOGIN_LOG: u64 = 9;
 pub const AUTH_OP_EXEC_LOG: u64 = 10;
 /// Prompt hint only. AUTH_OP_SUDO must independently authorize every execution.
 pub const AUTH_OP_SUDO_STATUS: u64 = 11;
+pub const AUTH_OP_LIMIT_LOG: u64 = 12;
 /// Maximum total byte length of an Auth IPC payload including separators.
 pub const AUTH_PAYLOAD_MAX: usize = 64 * 1024;
 

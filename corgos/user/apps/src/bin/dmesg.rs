@@ -3,7 +3,7 @@
 //! Reads the in-memory kernel log ring (`SYS_CONSOLE_LOG` via `CAP_PERF_READER`).
 //! Supports `-n <lines>` (show trailing lines), `-c` (read and clear ring),
 //! and `-C` (clear ring without printing). Separate host-root histories
-//! from posixd are available via `--logins` and `--exec`.
+//! from posixd are available via `--logins`, `--exec` and `--limits`.
 
 #![no_std]
 #![no_main]
@@ -46,15 +46,15 @@ fn write_all_stdout(bytes: &[u8]) {
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
-    if let Some(flag) = args.iter().skip(1).find(|arg| matches!(arg.as_str(), "--logins" | "--exec")) {
+    if let Some(flag) = args.iter().skip(1).find(|arg| matches!(arg.as_str(), "--logins" | "--exec" | "--limits")) {
         if args.len() != 2 {
             pprintln!("Usage: dmesg {flag}");
             posix::exit(1);
         }
-        let (name, history) = if flag == "--exec" {
-            ("root execution", posix::exec_log())
-        } else {
-            ("login", posix::login_log())
+        let (name, history) = match flag.as_str() {
+            "--exec" => ("root execution", posix::exec_log()),
+            "--limits" => ("user limit", posix::limit_log()),
+            _ => ("login", posix::login_log()),
         };
         match history {
             Ok(log) => write_all_stdout(log.as_bytes()),
@@ -79,9 +79,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
             }
             "-h" | "--help" => {
-                pprintln!("Usage: dmesg [-n LINES] [-c] [-C] | dmesg --logins | dmesg --exec");
+                pprintln!("Usage: dmesg [-n LINES] [-c] [-C] | dmesg --logins | dmesg --exec | dmesg --limits");
                 pprintln!("  --logins  show private per-boot login history and totals");
                 pprintln!("  --exec    show root execution history without arguments");
+                pprintln!("  --limits  show per-user limit denials grouped over 60 seconds");
                 pprintln!("  -n LINES  print only the last LINES lines");
                 pprintln!("  -c        print the ring buffer and clear it");
                 pprintln!("  -C        clear the ring buffer without printing");

@@ -70,6 +70,7 @@ pub fn err(e: io::Error) -> Error {
         io::ErrorKind::AlreadyExists => Error::Exists,
         io::ErrorKind::StorageFull => Error::NoSpace,
         io::ErrorKind::QuotaExceeded => Error::Quota,
+        io::ErrorKind::OutOfMemory => Error::OutOfMemory,
         _ => Error::Io,
     }
 }

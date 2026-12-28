@@ -153,7 +153,8 @@ impl<'a> Scan<'a> {
         let mut at = offset + n as u64;
         self.charge(size)?;
         let mut out = core::mem::take(&mut self.cache);
-        out.try_reserve_exact(size + 1).map_err(|_| Error::Quota)?;
+        out.try_reserve_exact(size + 1)
+            .map_err(|_| Error::OutOfMemory)?;
         out.resize(size + 1, 0);
         self.decoder.reset(true);
         loop {

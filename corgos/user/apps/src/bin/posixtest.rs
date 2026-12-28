@@ -1382,6 +1382,7 @@ fn test_git_toposort_orchestrator() {
 fn assert_unprivileged_diagnostics() {
     assert!(matches!(posix::login_log(), Err(e) if e == -EPERM));
     assert!(matches!(posix::exec_log(), Err(e) if e == -EPERM));
+    assert!(matches!(posix::limit_log(), Err(e) if e == -EPERM));
     assert!(posix::ssh_auth_audit(0, "password", "root", true).is_err());
     use corgos_abi::syscall::SysError;
 
@@ -1659,13 +1660,22 @@ fn test_users_permissions_and_sysctl() {
         let fd = posix::open("/home/sec_alice/lim.bin", O_WRONLY | O_CREAT | O_TRUNC, 0o600);
         assert!(fd >= 0);
         assert_eq!(posix::write(fd, b"12345678"), 8);
-        assert_eq!(posix::write(fd, b"0123456789ABCDEF"), -EDQUOT as isize);
+        assert!(matches!(posix::limit_log(), Err(e) if e == -EPERM));
+        for _ in 0..32 {
+            assert_eq!(posix::write(fd, b"0123456789ABCDEF"), -EDQUOT as isize);
+        }
         posix::close(fd);
         let _ = posix::unlink("/home/sec_alice/lim.bin");
         posix::exit(0);
     }
     let (_, lst) = posix::waitpid(lim_child, 0).expect("waitpid lim_child");
     assert_eq!(lst, 0, "per-user limit enforcement child failed (status={lst})");
+    let log = posix::limit_log().expect("read private user limit history");
+    let key = alloc::format!("uid={alice_uid} resource=file_bytes limit=16 ");
+    let mut entries = log.lines().filter(|line| line.contains(&key));
+    let entry = entries.next().expect("missing file limit denial");
+    assert!(entry.contains("requested=24 count=32 "), "{entry}");
+    assert!(entries.next().is_none());
     posix::set_user_limits(alice_uid, &corgos_abi::perm::UserResourceLimits::default_non_root())
         .expect("restore default user limits");
 

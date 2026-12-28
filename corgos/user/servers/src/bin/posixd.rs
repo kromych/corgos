@@ -27,7 +27,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::jail::{
     JailFilterPolicy, JailInfo, JailRlimits, FILTER_PROTO_ICMP, FILTER_PROTO_TCP, FILTER_PROTO_UDP,
 };
-use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed, AUTH_OP_EXEC_LOG, AUTH_OP_LOGIN_LOG};
+use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed, AUTH_OP_EXEC_LOG, AUTH_OP_LIMIT_LOG, AUTH_OP_LOGIN_LOG};
 use corgos_abi::posix::*;
 use corgos_servers::posix_auth::pack_owner;
 use corgos_servers::posix_state::{
@@ -83,14 +83,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::Auth as u64 => {
             let subop = msg.words[0];
             let len = msg.words[1] as usize;
-            if matches!(subop, AUTH_OP_LOGIN_LOG | AUTH_OP_EXEC_LOG) {
+            if matches!(subop, AUTH_OP_LOGIN_LOG | AUTH_OP_EXEC_LOG | AUTH_OP_LIMIT_LOG) {
                 reply.words[0] = if pid == 0 || !st.is_host_root(pid) {
                     (-EPERM as i64) as u64
                 } else {
-                    let log = if subop == AUTH_OP_EXEC_LOG {
-                        st.exec_log.snapshot()
-                    } else {
-                        st.login_log.snapshot()
+                    let log = match subop {
+                        AUTH_OP_EXEC_LOG => st.exec_log.snapshot(),
+                        AUTH_OP_LIMIT_LOG => st.limit_log.borrow().snapshot(),
+                        _ => st.login_log.snapshot(),
                     };
                     if st.write_client_bytes(shm0, log.as_bytes()) == log.len() {
                         log.len() as u64
@@ -150,7 +150,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 reply.words[0] = (-ESRCH as i64) as u64;
                 return Some((reply, false, false));
             };
-            if let Err(e) = st.check_user_proc_limit(parent.uid) {
+            if let Err(e) = st.check_user_proc_limit(pid) {
                 reply.words[0] = (e as i64) as u64;
                 return Some((reply, false, false));
             }
@@ -497,8 +497,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 reply.words[0] = st.open_controlling_tty(pid, flags).unwrap_or_else(|e| e) as u64;
                 return Some((reply, false, false));
             }
-            let caller_uid = st.proc_creds(pid).uid;
-            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
+            if let Err(e) = st.check_user_fd_limit(pid, 1) {
                 reply.words[0] = (e as i64) as u64;
                 return Some((reply, false, false));
             }
@@ -574,8 +573,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 .unwrap_or_else(|e| e) as u64;
         }
         x if x == PosixOp::Pipe as u64 => {
-            let caller_uid = st.proc_creds(pid).uid;
-            match st.check_user_fd_limit(caller_uid, 2)
+            match st.check_user_fd_limit(pid, 2)
                 .and_then(|_| st.create_pipe(pid, false, false, |_, _| Ok(()))) {
                 Ok((rfd, wfd)) => {
                     reply.words[1] = rfd as u64;
@@ -1076,8 +1074,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             }
         }
         x if x == PosixOp::Socket as u64 => {
-            let caller_uid = st.proc_creds(pid).uid;
-            if let Err(e) = st.check_user_fd_limit(caller_uid, 1) {
+            if let Err(e) = st.check_user_fd_limit(pid, 1) {
                 reply.words[0] = (e as i64) as u64;
                 return (reply, false, false);
             }

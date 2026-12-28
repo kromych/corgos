@@ -1,6 +1,25 @@
 use super::{fs, Scratch};
 
 #[test]
+fn file_size_diagnostic_requires_a_known_limit_and_a_crossing_write() {
+    use super::host::err;
+    use corgos_git::Error;
+    use std::io::ErrorKind;
+
+    let limit = 64 * 1024 * 1024;
+    let offset = limit as i64 - 1;
+    assert_eq!(Error::write_quota(offset, 1, limit), Error::Quota);
+    assert_eq!(Error::write_quota(offset, 2, 0), Error::Quota);
+    assert_eq!(Error::write_quota(-1, 2, limit), Error::Quota);
+    let crossed = Error::write_quota(offset, 2, limit);
+    assert_eq!(crossed, Error::FileSizeLimit(limit));
+    assert!(crossed.to_string().contains("64 MiB"));
+    assert_eq!(err(ErrorKind::QuotaExceeded.into()), Error::Quota);
+    assert_eq!(err(ErrorKind::StorageFull.into()), Error::NoSpace);
+    assert_eq!(err(ErrorKind::OutOfMemory.into()), Error::OutOfMemory);
+}
+
+#[test]
 fn self_host_identity_index_reflog_and_recovery() {
     let r = Scratch::new();
     r.corgit(&["init"]);

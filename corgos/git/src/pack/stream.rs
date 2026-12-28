@@ -34,7 +34,7 @@ impl Forest {
         let mut nodes: Vec<Node> = Vec::new();
         nodes
             .try_reserve_exact(input.count)
-            .map_err(|_| Error::Quota)?;
+            .map_err(|_| Error::OutOfMemory)?;
         let mut refs = Vec::new();
         let mut offset = 12;
         for i in 0..input.count {
@@ -58,7 +58,7 @@ impl Forest {
                 }
                 Source::Ref(id) => {
                     input.recycle(record.bytes);
-                    refs.try_reserve(1).map_err(|_| Error::Quota)?;
+                    refs.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
                     refs.push((id, i as u32));
                     NONE
                 }

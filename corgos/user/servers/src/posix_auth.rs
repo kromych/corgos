@@ -22,6 +22,7 @@ use corgos_abi::perm::{
     CHOWN_NO_CHANGE, R_OK, S_ISGID, S_ISUID, USER_LIMIT_OP_GET, USER_LIMIT_OP_SET, W_OK, X_OK,
 };
 use corgos_abi::posix::*;
+use corgos_elf_posix::limit_log::{Denial, Resource};
 use corgos_elf_posix::auth::{
     default_group_text, default_limits_conf_text, default_passwd_text, default_shadow_text,
     dummy_verify_work, find_group_by_name, find_user_by_name, find_user_by_uid, format_group,
@@ -444,7 +445,17 @@ impl PosixState {
         }
     }
 
-    pub fn check_user_proc_limit(&self, uid: u32) -> Result<(), i32> {
+    fn record_denial(&self, pid: u32, uid: u32, resource: Resource, limit: u64, requested: u64) {
+        let exe = self.procs.get(&pid).map_or("", |p| p.exe_path.as_str());
+        self.limit_log.borrow_mut().record(
+            sys::clock_ns() / 1_000_000,
+            Denial { uid, resource, limit, requested, pid },
+            exe,
+        );
+    }
+
+    pub fn check_user_proc_limit(&self, pid: u32) -> Result<(), i32> {
+        let uid = self.proc_creds(pid).uid;
         let lim = self.effective_user_limits(uid);
         if lim.max_procs == 0 {
             return Ok(());
@@ -455,13 +466,15 @@ impl PosixState {
             .filter(|p| !p.exited && p.uid == uid)
             .count() as u32;
         if count >= lim.max_procs {
+            self.record_denial(pid, uid, Resource::Processes, lim.max_procs.into(), u64::from(count) + 1);
             Err(-EAGAIN)
         } else {
             Ok(())
         }
     }
 
-    pub fn check_user_fd_limit(&self, uid: u32, add_fds: u32) -> Result<(), i32> {
+    pub fn check_user_fd_limit(&self, pid: u32, add_fds: u32) -> Result<(), i32> {
+        let uid = self.proc_creds(pid).uid;
         let lim = self.effective_user_limits(uid);
         if lim.max_open_files == 0 {
             return Ok(());
@@ -472,7 +485,9 @@ impl PosixState {
             .filter(|p| !p.exited && p.uid == uid)
             .map(|p| p.fds.iter().filter(|s| s.is_some()).count() as u32)
             .sum();
-        if open_count.saturating_add(add_fds) > lim.max_open_files {
+        let requested = open_count.saturating_add(add_fds);
+        if requested > lim.max_open_files {
+            self.record_denial(pid, uid, Resource::OpenFiles, lim.max_open_files.into(), requested.into());
             Err(-EMFILE)
         } else {
             Ok(())
@@ -483,6 +498,7 @@ impl PosixState {
         let uid = self.proc_creds(pid).euid;
         let lim = self.effective_user_limits(uid);
         if lim.max_file_bytes > 0 && new_end > lim.max_file_bytes {
+            self.record_denial(pid, uid, Resource::FileBytes, lim.max_file_bytes, new_end);
             return Err(-EDQUOT);
         }
         Ok(())

@@ -60,11 +60,25 @@ pub enum Error {
     Unsupported(&'static str),
     TooLarge,
     ResponseTooLarge(usize),
+    OutOfMemory,
+    FileSizeLimit(u64),
     Quota,
     NoSpace,
     IndexPending(Oid),
     IoAfterPush,
     Conflict(String),
+}
+
+impl Error {
+    /// A write can hit either a per-file limit or a storage quota. Only
+    /// attribute it to the former when the failed request exceeds that limit.
+    pub fn write_quota(offset: i64, bytes: usize, limit: u64) -> Self {
+        if offset >= 0 && limit != 0 && (offset as u64).saturating_add(bytes as u64) > limit {
+            Self::FileSizeLimit(limit)
+        } else {
+            Self::Quota
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -85,9 +99,20 @@ impl fmt::Display for Error {
                 "HEAD is now {id}, index unchanged. Check .git/index.lock before continuing"
             ),
             Self::TooLarge => f.write_str("repository limit exceeded"),
-            Self::Quota => {
-                f.write_str("user resource limit exceeded, check file size and disk quotas")
+            Self::OutOfMemory => f.write_str("cannot allocate memory"),
+            Self::FileSizeLimit(limit) => {
+                const MIB: u64 = 1024 * 1024;
+                if limit.is_multiple_of(MIB) {
+                    write!(
+                        f,
+                        "write would exceed the {} MiB file size limit",
+                        limit / MIB
+                    )
+                } else {
+                    write!(f, "write would exceed the file size limit of {limit} bytes")
+                }
             }
+            Self::Quota => f.write_str("storage quota exceeded"),
             Self::NoSpace => f.write_str("no space left on device"),
             Self::ResponseTooLarge(limit) => {
                 write!(f, "remote response exceeds {limit} bytes")

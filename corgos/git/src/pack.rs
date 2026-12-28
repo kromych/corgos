@@ -421,7 +421,8 @@ fn delta(base: &[u8], instructions: &[u8]) -> Result<Vec<u8>> {
     let b = c.byte()?;
     let size = c.size(b, 7)?;
     let mut data = Vec::new();
-    data.try_reserve_exact(size).map_err(|_| Error::Quota)?;
+    data.try_reserve_exact(size)
+        .map_err(|_| Error::OutOfMemory)?;
     while !c.0.is_empty() {
         let op = c.byte()?;
         let part = match op {

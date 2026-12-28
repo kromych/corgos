@@ -330,6 +330,7 @@ Use these commands as host root on a running system.
 | `dmesg \| grep previous` | Previous build, reboot reason, uptime and last counters |
 | `dmesg --logins` | Successful and failed logins since boot |
 | `dmesg --exec` | Successful program starts with effective UID 0 |
+| `dmesg --limits` | Per-user file size, open file and process limit denials |
 | `e2fsck` | Review the startup filesystem and permission checks |
 | `free -v` | Memory use by allocation class |
 | `cat /proc/stacks` | Snapshot each processor now |
@@ -346,7 +347,9 @@ Only host root can read kernel logs, core dumps, firmware tables, UEFI variables
 
 Host root can review console logins, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The history lives in `posixd` memory and is separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
 
-`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too. Both histories are private to host root and volatile.
+`dmesg --exec` shows a separate total and the last 256 programs started by `posixd` with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
+
+`dmesg --limits` counts denied writes, descriptor allocations and forks that hit a per-user limit. Repeated attempts by the same UID against the same resource and limit share one entry for 60 seconds from the first denial. Each entry gives the first and last times in milliseconds since boot, the count and the most recent request, PID and program name. For `file_bytes`, the request is the attempted end offset in bytes. The total includes groups older than the 64 retained. These three histories are private to host root and reset when `posixd` restarts.
 
 A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
 

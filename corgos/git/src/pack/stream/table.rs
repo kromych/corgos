@@ -31,10 +31,11 @@ impl Table {
         // Only an acknowledged fetch may name objects outside the pack.
         let limit = count + if incremental { MAX_NODES } else { 0 };
         let mut rows = Vec::new();
-        rows.try_reserve_exact(limit).map_err(|_| Error::Quota)?;
+        rows.try_reserve_exact(limit)
+            .map_err(|_| Error::OutOfMemory)?;
         let mut slots = Vec::new();
         let n = (limit + limit / 2 + 1).next_power_of_two();
-        slots.try_reserve_exact(n).map_err(|_| Error::Quota)?;
+        slots.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
         slots.resize(n, 0);
         Ok(Self { rows, slots, limit })
     }
@@ -193,6 +194,16 @@ mod tests {
     use super::*;
     use crate::pack::{be32, TABLE};
     use alloc::{format, vec};
+
+    #[test]
+    fn failed_index_reservation_reports_memory_not_storage() {
+        // An impossible capacity fails deterministically without allocating.
+        assert!(matches!(
+            Table::new(usize::MAX, false),
+            Err(Error::OutOfMemory)
+        ));
+        assert_eq!(format!("{}", Error::OutOfMemory), "cannot allocate memory");
+    }
 
     #[test]
     fn index_preserves_wide_offsets_even_across_four_gib() {

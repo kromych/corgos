@@ -102,7 +102,7 @@ corgit -C linux switch master
 
 Check the source with `git fsck --connectivity-only` on the host. Use `git count-objects -v` to check for loose objects. A fully packed mirror has `count: 0`. The copy checks both file hashes and the refs before publishing HEAD. It trusts the source for historical connectivity. If the operation stops before HEAD appears, discard the incomplete destination and retry in a new directory.
 
-For two current Linux checkouts, plan for at least 24 GiB of free space and 210,000 free inodes in addition to the source. The filesystem must support case-sensitive names and symbolic links. On CorgOS run `ulimit -a` before starting. The default 64 MiB file limit for ordinary users is too small for a multi-gigabyte pack. An administrator can set a per-user limit in `/etc/limits.conf`. The guest benchmark grants `corgi` 8 GiB per file and 1 GiB of memory on its disposable disk.
+For two current Linux checkouts, plan for at least 24 GiB of free space and 210,000 free inodes in addition to the source. The filesystem must support case-sensitive names and symbolic links. On CorgOS run `ulimit -a` before starting. Both an HTTPS fetch and a local packed clone can write a single multi-gigabyte pack. The ordinary user's default limit is 64 MiB per file. To allow 8 GiB per file for `corgi`, run `sudo ulimit -U corgi -f 8192`. This takes effect immediately and persists in `/etc/limits.conf`. Retry a failed clone as the original user in a new directory. Use `sudo dmesg --limits` to check for refused writes. The guest benchmark grants `corgi` 8 GiB per file and 1 GiB of memory on its disposable disk.
 
 ## Merge and rebase
 
