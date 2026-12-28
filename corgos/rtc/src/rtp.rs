@@ -75,11 +75,14 @@ pub struct Frames {
 }
 
 impl Frames {
-    pub fn lost(&mut self) {
+    pub(crate) fn pause(&mut self) {
         self.valid = false;
         self.current = None;
-        self.dropped = self.dropped.saturating_add(1);
         self.bytes.clear();
+    }
+    pub fn lost(&mut self) {
+        self.pause();
+        self.dropped = self.dropped.saturating_add(1);
     }
     pub fn push(&mut self, data: &[u8], now: u64) -> Option<&[u8]> {
         let pkt = Packet::parse(data)?;

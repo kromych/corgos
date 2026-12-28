@@ -26,9 +26,9 @@ impl Speaker {
         self.stream = None;
         self.status = None;
         self.pending_drain = false;
-        if let Some(buffer) = rx.sound.as_mut() {
+        if let Some(mut buffer) = rx.playout(ms) {
             for _ in 0..8 {
-                if buffer.pop(ms).is_none() {
+                if buffer.pop().is_none() {
                     break;
                 }
             }
@@ -46,7 +46,7 @@ impl Speaker {
     }
 
     fn pump(&mut self, rx: &mut Receiver, now: u64) -> Result<(), i32> {
-        let Some(buffer) = &mut rx.sound else {
+        let Some(mut buffer) = rx.playout(now) else {
             self.stream = None;
             self.status = None;
             self.pending_drain = false;
@@ -69,19 +69,19 @@ impl Speaker {
         // across the driver, pending DMA and this write.
         self.scratch.clear();
         let queued = self.status.map_or(0, |s| s.queued_frames);
-        let before = buffer.stats.dtx;
+        let before = buffer.dtx();
         let mut resumed = false;
         for _ in 0..8 {
-            let Some(block) = buffer.pop_for_sink(now, queued + self.scratch.len() / 2) else {
+            let Some(block) = buffer.pop_for_sink(queued + self.scratch.len() / 2) else {
                 break;
             };
             let first = self.scratch.is_empty();
             self.scratch.extend_from_slice(block);
             if first {
-                resumed = buffer.stats.dtx != before;
+                resumed = buffer.dtx() != before;
             }
         }
-        self.dtx += buffer.stats.dtx - before;
+        self.dtx += buffer.dtx() - before;
         if !self.scratch.is_empty() {
             if self.stream.is_none() {
                 self.stream = Some(posix::AudioStream::open()?);
@@ -124,8 +124,11 @@ impl Speaker {
             self.stream = None;
             self.status = None;
             self.failed = true;
-            posix::pprintln!("snout: audio output unavailable, continuing with video");
+            posix::pprintln!("snout: audio output unavailable");
         }
+    }
+    pub fn failed(&self) -> bool {
+        self.failed
     }
     fn queued_at(&self, now: u64) -> usize {
         let Some(s) = self.status else { return 0 };

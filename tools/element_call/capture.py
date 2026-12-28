@@ -92,7 +92,10 @@ async def controls(page, lab, console):
             if packets >= 5 and samples:
                 break
             await asyncio.sleep(0.5)
+    # M is a stop request even when the camera prompt expects Y or N.
+    await press(b"c", b"Share camera for 60 s?")
     result = await press(b"m", b"Mic muted")
     check(b"[MIC OFF]" in result, "missing microphone revocation")
-    lab.mark("Element received Opus from Snout and the guest muted input")
+    check(b"CAM ON" not in result, "mute approved the camera")
+    lab.mark("Element received Opus and M muted input during camera confirmation")
     return packets, samples

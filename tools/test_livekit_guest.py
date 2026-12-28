@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run Snout as corgi on an isolated QEMU network with a real LiveKit server.
 
-The publisher sends synthetic RGB frames only. A disposable local Matrix
+The publisher sends synthetic RGB frames and optional Opus. A disposable local Matrix
 fixture issues a subscribe-only grant over HTTPS by default. With --chart
 verify both directions and mute/resume with no camera or microphone.
 """
@@ -73,6 +73,25 @@ def login(proc):
     return console
 
 
+def idle_resources(console, cycle):
+    # Only collect totals on the disposable fixture. Do not put arbitrary
+    # process command lines, environment variables or paths in the report.
+    rows = [line.split() for line in console.command("ps", timeout=10)]
+    rows = [row for row in rows if len(row) >= 8 and row[0].isdigit()]
+    assert rows and all(row[-1].split(b"/")[-1] not in (b"matrix", b"snout") for row in rows)
+    fds = sum(int(row[5]) for row in rows)
+    report = b"\n".join(console.command("sudo free -v", timeout=10))
+    free = re.search(rb"FreeTotal:\s+(\d+)", report)
+    objects = re.search(rb"aspaces=(\d+) threads=(\d+)", report)
+    assert free and objects, "missing guest memory counters"
+    assert b"conservation_delta=0 category_delta=0" in report, "inconsistent guest page totals"
+    categories = re.findall(rb"(FrameCaps|DmaCaps|UserAnon|PageTables|Kernel\w+):\s+(\d+)", report)
+    pages = " ".join(f"{kind.decode()}={int(n)}" for kind, n in categories)
+    print(f"Idle after {cycle} calls, procs={len(rows)} fds={fds} aspaces={int(objects[1])} "
+          f"threads={int(objects[2])} free={int(free[1])} {pages}", flush=True)
+    return len(rows), fds
+
+
 def trial(console, server, joined):
     server.syncs = 0
     server.writes = []
@@ -86,14 +105,19 @@ def trial(console, server, joined):
         console.proc.stdin.flush()
 
     key(b"y")
-    before = b"\n".join(console.expect(b"Snout  Matrix  VP8", 35))
+    title = b"Snout  Matrix  Opus" if server.audio_only else b"Snout  Matrix  VP8"
+    before = b"\n".join(console.expect(title, 35))
     first = time.monotonic() - start
     assert b"Camera off" in before and b"Mic muted" in before and b"Media server can access" in before
     # xterm's 6x6x6 color cube. Require a full cycle in sequence at the
     # guest renderer, regardless of the phase at which the guest joined.
     header = b''.join(console.expect(b'[Q] Hang up', 5))
-    for color in (160, 40, 20):
-        console.expect(f";5;{color};48;5;{color}m".encode(), 10)
+    if server.audio_only:
+        # Stay connected past the normal video stall threshold.
+        time.sleep(6)
+    else:
+        for color in (160, 40, 20):
+            console.expect(f";5;{color};48;5;{color}m".encode(), 10)
     # The publisher receives roster updates in batches. Keep a short call
     # open until the observer has actually seen this particular join.
     assert joined.wait(6), 'publisher did not see viewer join'
@@ -120,6 +144,15 @@ def trial(console, server, joined):
         print("Peer decoded guest RGB, mute and resume passed", flush=True)
     else:
         assert b"[T]" not in header
+    if server.mute_video:
+        server.loop.call_soon_threadsafe(server.track.mute)
+        console.expect(b"Snout  Matrix  Opus", 6)
+        time.sleep(6)
+        server.loop.call_soon_threadsafe(server.track.unmute)
+        console.expect(b"Snout  Matrix  VP8", 10)
+        for color in (160, 40, 20):
+            console.expect(f";5;{color};48;5;{color}m".encode(), 10)
+        print("Incoming video mute, sustained Opus and resumed RGB passed", flush=True)
     stop = time.monotonic()
     key(b"q")
     console.expect(b"\x1b[0m\x1b[H\x1b[2J", 8)
@@ -127,10 +160,18 @@ def trial(console, server, joined):
     result = b"\n".join(console.expect(matrix.PROMPT, 15))
     assert server.writes == ["join", "grant", "leave"] and not server.active, server.writes
     assert b"fixture-only" not in result and b"eyJ" not in result
-    match = re.search(rb"decoded=(\d+) displayed=(\d+) dropped=(\d+) duplicates=(\d+) audio_frames=(\d+) underruns=(\d+)", result)
-    assert match and int(match[2]) >= 3, result[-300:]
+    match = re.search(rb"decoded=(\d+) displayed=(\d+) dropped=(\d+) duplicates=(\d+) audio_frames=(\d+) underruns=(\d+) dtx=(\d+) drains=(\d+)", result)
+    assert match, result[-300:]
+    if server.audio_only:
+        assert int(match[1]) == int(match[2]) == 0 and int(match[5]) >= 48000, match[0]
+    else:
+        assert int(match[2]) >= 3, match[0]
+    if server.mute_video:
+        assert int(match[5]) >= 5 * 48000, match[0]
+    assert int(match[6]) <= int(match[8])
     assert int(match[5]) >= 4800 if server.audio else int(match[5]) == 0, match[0]
-    print(f"VP8 RGB sequence passed, first {first:.3f}s, cleared {stopped:.3f}s, return to shell {time.monotonic()-stop:.3f}s,"
+    media = "Opus alone" if server.audio_only else "VP8 RGB sequence"
+    print(f"{media} passed, first {first:.3f}s, cleared {stopped:.3f}s, return to shell {time.monotonic()-stop:.3f}s,"
           f" {match[0].decode()}", flush=True)
 
 
@@ -214,19 +255,29 @@ async def exercise(args, server, command, key, secret, url, stun, bindings):
         tasks = []
         try:
             console = await asyncio.to_thread(login, proc)
+            if args.warmup:
+                # Exercise the bounded stack-slot arena before sampling.
+                # Page tables allocated on first touch are shared by later
+                # launches, even when the call itself never opened a socket.
+                for _ in range(512):
+                    await asyncio.to_thread(console.command, "ps", timeout=10)
+            baseline = await asyncio.to_thread(idle_resources, console, 0) if args.cycles > 1 else None
             options = rtc.RoomOptions(auto_subscribe=args.chart, connect_timeout=5, rtc_config=rtc.RtcConfiguration(
                 ice_servers=[rtc.IceServer(urls=["stun:" + stun])]))
             await sender.connect(url, token(True), options)
-            track = rtc.LocalVideoTrack.create_video_track("pattern", source)
-            await sender.local_participant.publish_track(track, rtc.TrackPublishOptions(
-                source=rtc.TrackSource.SOURCE_CAMERA, video_codec=rtc.VideoCodec.VP8, simulcast=False))
-            tasks.append(asyncio.create_task(send()))
+            if not args.audio_only:
+                track = rtc.LocalVideoTrack.create_video_track("pattern", source)
+                server.track = track
+                server.loop = asyncio.get_running_loop()
+                await sender.local_participant.publish_track(track, rtc.TrackPublishOptions(
+                    source=rtc.TrackSource.SOURCE_CAMERA, video_codec=rtc.VideoCodec.VP8, simulcast=False))
+                tasks.append(asyncio.create_task(send()))
             if audio:
                 sound = rtc.LocalAudioTrack.create_audio_track("tone", audio)
                 await sender.local_participant.publish_track(sound, rtc.TrackPublishOptions(
                     source=rtc.TrackSource.SOURCE_MICROPHONE, dtx=False, red=False))
                 tasks.append(asyncio.create_task(tone()))
-            for _ in range(args.cycles):
+            for cycle in range(1, args.cycles + 1):
                 server.published = threading.Event()
                 server.colors = threading.Event()
                 server.muted = threading.Event()
@@ -237,6 +288,9 @@ async def exercise(args, server, command, key, secret, url, stun, bindings):
                 await asyncio.wait_for(left.wait(), 5)
                 assert VIEWER not in sender.remote_participants
                 lk.check_bindings(*bindings)
+                if baseline is not None:
+                    current = await asyncio.to_thread(idle_resources, console, cycle)
+                    assert current == baseline, f"guest process or descriptor totals changed {baseline} -> {current}"
         finally:
             proc.kill()
             for task in tasks:
@@ -255,9 +309,18 @@ async def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--audio", action="store_true", help="add synthetic Opus and verify guest playback")
+    parser.add_argument("--audio-only", action="store_true", help="send Opus without offering a camera track")
+    parser.add_argument("--mute-video", action="store_true", help="mute the source camera for six seconds while playing Opus")
     parser.add_argument("--chart", action="store_true", help="verify a guest test chart on the reference peer")
     parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument("--warmup", action="store_true", help="warm guest page tables with 512 ps launches before measuring")
     args = parser.parse_args()
+    if args.audio_only:
+        if args.chart or args.mute_video:
+            parser.error("--chart and --mute-video require incoming video")
+        args.audio = True
+    if args.mute_video:
+        args.audio = True
     assert 1 <= args.cycles <= 100
     for name in list(os.environ):
         if name.upper().startswith(("LIVEKIT_", "LK_")) or name.upper().endswith("_PROXY"):
@@ -272,6 +335,8 @@ async def main():
         work = Path(tmp)
         server.paths = []
         server.audio = args.audio
+        server.audio_only = args.audio_only
+        server.mute_video = args.mute_video
         server.mode = "denied"  # same fixture profile, successful grant in Handler
         context = certificates(work)
         command = matrix.guest(args.arch, args.accel, work)

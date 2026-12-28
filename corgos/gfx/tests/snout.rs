@@ -352,6 +352,90 @@ fn matrix_video_keeps_transport_and_capture_status_visible() {
 }
 
 #[test]
+fn matrix_opus_clears_previous_video_and_keeps_capture_status_visible() {
+    let mut screen = screen::Screen::default();
+    let frame = Picture {
+        width: 2,
+        height: 2,
+        pixels: vec![0xff0000; 4],
+    };
+    let size = (56, 20);
+    let public = screen::View::Matrix { chart: None };
+    for view in [
+        public,
+        screen::View::Protected(screen::Controls {
+            mic: true,
+            voice: true,
+            ready: true,
+            ..Default::default()
+        }),
+    ] {
+        let mut output = Vec::new();
+        let mut collect = |bytes: &[u8]| {
+            output.extend_from_slice(bytes);
+            true
+        };
+        screen
+            .draw(
+                &frame,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                view,
+                &mut collect,
+            )
+            .unwrap();
+        output.clear();
+        screen
+            .listen(size, view, |bytes| {
+                output.extend_from_slice(bytes);
+                true
+            })
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        for label in [
+            "\x1b[2J",
+            "Snout  Matrix  Opus",
+            "Camera off",
+            "Audio only",
+            "[Q]",
+        ] {
+            assert!(s.contains(label));
+        }
+        assert!(!s.contains("VP8") && !s.contains("\x1b[38;5;"));
+        if view == public {
+            assert!(s.contains("Media server can access this call") && s.contains("Mic muted"));
+        } else {
+            assert!(
+                s.contains("End-to-end encrypted")
+                    && s.contains("MIC ON")
+                    && s.contains("Speaker paused")
+            );
+        }
+        // A resumed keyframe of the same dimensions and colors still needs
+        // a full repaint after the audio panel replaced it.
+        output.clear();
+        screen
+            .draw(
+                &frame,
+                "Snout  Matrix  VP8",
+                size,
+                &Default::default(),
+                view,
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let s = std::str::from_utf8(&output).unwrap();
+        assert!(s.contains("\x1b[2J") && s.contains("VP8") && s.contains("\x1b[38;5;"));
+    }
+    assert!(screen.listen((40, 20), public, |_| true).is_err());
+    assert!(screen.listen(size, public, |_| false).is_err());
+}
+
+#[test]
 fn protected_video_repaints_consent_and_capture_indicators() {
     let mut screen = screen::Screen::default();
     let picture = Picture {

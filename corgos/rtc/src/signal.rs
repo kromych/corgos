@@ -146,6 +146,10 @@ pub struct Track {
 pub struct Signal {
     pub track: Option<Track>,
     pub audio: Option<Track>,
+    // Keep the original publication IDs across a mute. Neither a different
+    // device nor a replacement track can inherit a negotiated SSRC.
+    pub(crate) video_paused: bool,
+    pub(crate) audio_paused: bool,
     pub joined: bool,
     pub can_publish: bool,
     pub can_speak: bool,
@@ -225,13 +229,25 @@ fn permissions(peer: &Fields<'_>) -> Result<(bool, bool)> {
 }
 
 impl Signal {
+    pub(crate) fn selected(&self) -> Option<&Track> {
+        self.track.as_ref().or(self.audio.as_ref())
+    }
+    fn require_track(&self) -> Result<()> {
+        if (self.track.is_none() || self.video_paused)
+            && (self.audio.is_none() || self.audio_paused)
+        {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
     fn participants<'a>(
         &mut self,
         peers: impl Iterator<Item = Result<Fields<'a>>>,
         expected: &str,
         allowed: &[String],
     ) -> Result<Action<'static>> {
-        let mut send = None;
+        let mut sub = Message::default();
         for p in peers {
             let peer = p?;
             let (identity, sid) = (peer.required(2)?, peer.required(1)?);
@@ -246,54 +262,55 @@ impl Signal {
             if self.protected && !gone && !allowed.iter().any(|p| p == identity) {
                 return Err("protected call has an unexpected participant");
             }
-            if let Some(current) = &self.track {
-                if current.participant == sid || current.identity == identity {
-                    let version = peer.number(10)?;
-                    if version < self.version {
-                        continue;
-                    }
-                    if gone || publication(&peer, false, self.protected)?.as_ref() != Some(current)
-                    {
-                        return Err("participant left or video changed");
-                    }
-                    let audio = publication(&peer, true, self.protected)?;
-                    if self.audio.is_some() && audio != self.audio {
-                        // An old SSRC is never rebound to a new publication.
-                        self.audio = None;
-                    } else if self.audio.is_none() && audio.is_some() {
-                        let mut sub = Message::default();
-                        if let Some(t) = &audio {
-                            sub.bytes(1, t.sid.as_bytes());
-                        }
-                        sub.number(2, 1);
-                        self.audio = audio;
-                        send = Some(sub.envelope(6));
-                    }
-                    self.version = version;
+            if let Some(current) = self.selected() {
+                if current.participant != sid && current.identity != identity {
+                    continue;
                 }
+                if current.participant != sid || current.identity != identity {
+                    return Err("LiveKit participant changed");
+                }
+                if peer.number(10)? < self.version {
+                    continue;
+                }
+                if gone || !allowed.contains(&current.identity) {
+                    return Err("LiveKit participant left");
+                }
+            } else if gone {
                 continue;
-            }
-            if gone {
-                continue;
-            }
-            if !allowed.iter().any(|s| s == identity) {
+            } else if !allowed.iter().any(|s| s == identity) {
                 self.unrecognized = true;
                 continue;
             }
-            if let Some(track) = publication(&peer, false, self.protected)? {
-                let mut sub = Message::default();
-                sub.bytes(1, track.sid.as_bytes());
-                self.audio = publication(&peer, true, self.protected)?;
-                if let Some(t) = &self.audio {
-                    sub.bytes(1, t.sid.as_bytes());
+            for (audio, pinned, paused) in [
+                (false, &mut self.track, &mut self.video_paused),
+                (true, &mut self.audio, &mut self.audio_paused),
+            ] {
+                let incoming = publication(&peer, audio, self.protected)?;
+                *paused = incoming.is_none();
+                if let Some(t) = incoming {
+                    if let Some(old) = pinned {
+                        if *old != t {
+                            return Err("LiveKit publication changed");
+                        }
+                    } else {
+                        sub.bytes(1, t.sid.as_bytes());
+                        *pinned = Some(t);
+                    }
                 }
-                sub.number(2, 1);
+            }
+            if self.selected().is_some() {
+                self.require_track()?;
+                if self.track.is_some() && self.track == self.audio {
+                    return Err(INVALID);
+                }
                 self.version = peer.number(10)?;
-                self.track = Some(track);
-                send = Some(sub.envelope(6));
             }
         }
-        Ok(send.map(Action::Send).unwrap_or(Action::None))
+        if sub.0.is_empty() {
+            return Ok(Action::None);
+        }
+        sub.number(2, 1);
+        Ok(Action::Send(sub.envelope(6)))
     }
 
     pub fn receive<'a>(
@@ -392,11 +409,15 @@ impl Signal {
                     17 => true,
                     _ => f.number(2)? != 0,
                 };
-                if revoked && self.audio.as_ref().is_some_and(|t| t.sid == track) {
-                    self.audio = None;
-                }
-                if revoked && self.track.as_ref().is_some_and(|t| t.sid == track) {
-                    return Err(DENIED);
+                let audio = self.audio.as_ref().is_some_and(|t| t.sid == track);
+                let video = self.track.as_ref().is_some_and(|t| t.sid == track);
+                if revoked && (audio || video) {
+                    if *kind != 9 {
+                        return Err(DENIED);
+                    }
+                    self.audio_paused |= audio;
+                    self.video_paused |= video;
+                    self.require_track()?;
                 }
                 Ok(Action::None)
             }
@@ -556,6 +577,110 @@ mod tests {
             assert_eq!(result == Ok(true), valid);
             assert_eq!(s.track.is_some(), valid);
         }
+    }
+
+    fn peer(
+        participant: &str,
+        identity: &str,
+        version: u64,
+        audio: Option<&str>,
+        video: Option<bool>,
+    ) -> Vec<u8> {
+        let mut p = Message::default();
+        p.bytes(1, participant.as_bytes());
+        p.bytes(2, identity.as_bytes());
+        p.number(10, version);
+        if let Some(sid) = audio {
+            let mut t = Message::default();
+            t.bytes(1, sid.as_bytes());
+            t.number(9, 2);
+            t.bytes(11, b"audio/opus");
+            p.bytes(4, &t.0);
+        }
+        if let Some(muted) = video {
+            let mut t = Message::default();
+            t.bytes(1, b"camera");
+            t.number(2, 1);
+            t.number(9, 1);
+            t.number(4, u64::from(muted));
+            t.bytes(11, b"video/VP8");
+            p.bytes(4, &t.0);
+        }
+        p.0
+    }
+
+    fn update(s: &mut Signal, peers: &[Vec<u8>]) -> Result<Option<Vec<u8>>> {
+        let mut msg = Message::default();
+        for p in peers {
+            msg.bytes(1, p);
+        }
+        let allowed = ["known".into(), "other".into()];
+        Ok(match s.receive(&msg.envelope(5), 1, "local", &allowed)? {
+            Action::Send(m) => Some(m),
+            Action::None => None,
+            _ => panic!(),
+        })
+    }
+
+    #[test]
+    fn audio_first_pins_one_participant_and_keeps_voice_during_camera_mute() {
+        let mut s = Signal {
+            joined: true,
+            ..Default::default()
+        };
+        let voice = |v, camera| peer("PA_1", "known", v, Some("voice"), camera);
+        let other = peer("PA_2", "other", 2, None, Some(false));
+        let msg = update(&mut s, &[voice(1, None), other]).unwrap().unwrap();
+        let sub = Fields::parse(Fields::parse(&msg).unwrap().bytes(6).unwrap()).unwrap();
+        assert_eq!(sub.required(1).unwrap(), "voice");
+        assert_eq!(sub.number(2).unwrap(), 1);
+        assert_eq!(s.selected().unwrap().identity, "known");
+        assert!(s.track.is_none() && !s.audio_paused);
+        let msg = update(&mut s, &[voice(2, Some(false))]).unwrap().unwrap();
+        let sub = Fields::parse(Fields::parse(&msg).unwrap().bytes(6).unwrap()).unwrap();
+        assert_eq!(sub.required(1).unwrap(), "camera");
+        assert!(update(&mut s, &[voice(3, Some(true))]).unwrap().is_none());
+        assert!(s.video_paused && !s.audio_paused);
+        assert!(update(&mut s, &[voice(2, Some(false))]).unwrap().is_none());
+        assert!(s.video_paused);
+        assert!(update(&mut s, &[voice(4, Some(false))]).unwrap().is_none());
+        assert!(!s.video_paused && !s.audio_paused);
+        assert_eq!(
+            update(&mut s, &[peer("PA_1", "known", 5, None, None)]),
+            Err(DENIED)
+        );
+    }
+
+    #[test]
+    fn audio_only_rejects_rebinding_downgrade_and_revocation() {
+        let p = peer("PA_1", "known", 1, Some("voice"), None);
+        let init = || Signal {
+            joined: true,
+            ..Default::default()
+        };
+        let mut encrypted = Signal {
+            protected: true,
+            ..init()
+        };
+        assert!(update(&mut encrypted, core::slice::from_ref(&p)).is_err());
+        assert!(encrypted.selected().is_none());
+        for replacement in [
+            peer("PA_1", "other", 2, Some("voice"), None),
+            peer("PA_2", "known", 2, Some("voice"), None),
+            peer("PA_1", "known", 2, Some("replacement"), None),
+        ] {
+            let mut s = init();
+            update(&mut s, core::slice::from_ref(&p)).unwrap();
+            assert!(update(&mut s, &[replacement]).is_err());
+        }
+        let mut s = init();
+        update(&mut s, &[p]).unwrap();
+        let mut revoke = Message::default();
+        revoke.bytes(2, b"voice");
+        assert!(matches!(
+            s.receive(&revoke.envelope(15), 10, "local", &[]),
+            Err(DENIED)
+        ));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 mod outgoing;
 use super::{
     posix,
-    screen::{Controls, Screen, View},
+    screen::{Screen, View},
     session::Session,
     sys, write_frame, PrivateBytes,
 };
@@ -50,22 +50,40 @@ impl Output for Pipes {
         let sock = self.publisher.as_mut().ok_or("missing publisher socket")?;
         match sock.try_send_to(data, ip, port) {
             Ok(_) => Ok(()),
-            Err(e) if e == -EAGAIN => Ok(()),
-            _ => Err("publisher send failed"),
+            Err(e) if transient(e) => Ok(()),
+            Err(e) => Err(udp_error(e, "publisher send failed")),
         }
     }
     fn media(&mut self, ip: u32, port: u16, data: &[u8]) -> Result<()> {
         match self.udp.try_send_to(data, ip, port) {
             Ok(_) => Ok(()),
-            Err(e) if e == -EAGAIN => Ok(()), // let ICE / DTLS retry on its own timer
-            _ => Err("media send failed"),
+            Err(e) if transient(e) => Ok(()), // let ICE / DTLS retry on its own timer
+            Err(e) => Err(udp_error(e, "media send failed")),
         }
     }
 }
 
-fn show(rx: &mut Receiver, screen: &mut Screen, controls: Controls) -> Result<()> {
+fn transient(e: i32) -> bool {
+    // ETIMEDOUT means the service rejected an expired request before use.
+    // IPC failures with uncertain completion return EIO and retire the page.
+    e == -EAGAIN || e == -corgos_abi::posix::ETIMEDOUT
+}
+
+fn udp_error(e: i32, fallback: &'static str) -> &'static str {
+    use corgos_abi::posix::{EIO, ENODEV};
+    match -e {
+        EMSGSIZE => "media datagram too large",
+        ENODEV => "media interface or address changed",
+        EIO => "media socket transfer failed or timed out",
+        _ => fallback,
+    }
+}
+
+fn show(rx: &mut Receiver, screen: &mut Screen, view: View) -> Result<()> {
     let size = posix::tty_size(1).ok_or("cannot read console size")?;
-    let (width, height) = rx.last_size.ok_or("missing video frame")?;
+    let Some((width, height)) = rx.last_size else {
+        return screen.listen(size, view, write_frame);
+    };
     let mut pic = Picture {
         width,
         height,
@@ -76,13 +94,7 @@ fn show(rx: &mut Receiver, screen: &mut Screen, controls: Controls) -> Result<()
         "Snout  Matrix  VP8",
         size,
         &sys::sysinfo().unwrap_or_default(),
-        if rx.protected() {
-            View::Protected(controls)
-        } else {
-            View::Matrix {
-                chart: rx.can_publish().then_some(controls.chart),
-            }
-        },
+        view,
         write_frame,
     );
     rx.pixels = core::mem::take(&mut pic.pixels);
@@ -132,13 +144,13 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
     let mut shown = 0;
     let mut stage = "";
     let mut warned = false;
-    let mut last = now();
+    let mut displayed = None;
     while session.active() {
         session.deliver_keys(rx)?;
         if rx.selected().is_some_and(|id| !session.allows(id)) {
             return Err("Matrix participant left");
         }
-        if rx.decoded == 0 && rx.stage() != stage {
+        if displayed.is_none() && !outgoing.prompting() && rx.stage() != stage {
             stage = rx.stage();
             posix::pprintln!("snout: {stage}");
         }
@@ -146,26 +158,52 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
             posix::pprintln!("snout: ignoring an unrecognized LiveKit participant");
             warned = true;
         }
-        if rx.decoded > 0 && now().saturating_sub(last) > 5000 {
-            return Err("video stalled");
-        }
-        let was_prompting = outgoing.prompting();
-        let prev = outgoing.controls(rx);
         outgoing.input(session.command(), rx, pipes)?;
-        let controls = outgoing.controls(rx);
-        if prev != controls && !outgoing.prompting() && rx.decoded > 0 {
-            show(rx, &mut screen, controls)?;
-        }
+        rx.tick(now(), pipes)?;
         if outgoing.silence() {
             speaker.suspend(rx, now());
         } else {
             speaker.update(rx, now());
         }
-        outgoing.drive(session, rx, pipes, &mut udp)?;
-        if was_prompting && !outgoing.prompting() {
-            screen = Screen::default();
-            due = Some(now());
+        let video = rx.last_size.is_some();
+        if !video {
+            due = None;
+            if speaker.failed() && !rx.awaiting_video() {
+                return Err("no audio output or video");
+            }
         }
+        if outgoing.prompting() {
+            // seriald exclusively owns the one-shot physical challenge.
+            due = None;
+            if displayed.take().is_some() {
+                screen = Screen::default();
+            }
+        } else if !rx.receiving(now()) {
+            if displayed.take().is_some() {
+                screen = Screen::default();
+                write_frame(b"\x1b[0m\x1b[H\x1b[2J");
+            }
+        } else {
+            let controls = outgoing.controls(rx);
+            let view = if rx.protected() {
+                View::Protected(controls)
+            } else {
+                View::Matrix {
+                    chart: rx.can_publish().then_some(controls.chart),
+                }
+            };
+            if displayed != Some((video, view)) || due.is_some_and(|t| now() >= t) {
+                if !session.active() || !rx.selected().is_some_and(|id| session.allows(id)) {
+                    break;
+                }
+                show(rx, &mut screen, view)?;
+                displayed = Some((video, view));
+                if video && due.take().is_some() {
+                    shown += 1;
+                }
+            }
+        }
+        outgoing.drive(session, rx, pipes, &mut udp)?;
         // A capture callback may have observed Q, foreground loss or a
         // roster change. Do not drain a pending burst after cancellation.
         if session.stop_requested() {
@@ -174,7 +212,6 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
             }
             continue;
         }
-        rx.tick(now(), pipes)?;
         let buffered = pipes.tls.has_buffered_data();
         if posix::poll_timeout(
             &mut fds,
@@ -213,9 +250,9 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
                     Ok((n, ip, port)) => {
                         redraw |= rx.packet((ip, port), &mut udp.0[..n], now(), pipes)?;
                     }
-                    Err(e) if e == -EAGAIN => break,
+                    Err(e) if transient(e) => break,
                     Err(e) if e == -EMSGSIZE => continue,
-                    Err(_) => return Err("media receive failed"),
+                    Err(e) => return Err(udp_error(e, "media receive failed")),
                 }
                 if now().saturating_sub(start) >= 15 {
                     break;
@@ -228,21 +265,6 @@ fn watch(session: &mut Session, rx: &mut Receiver, pipes: &mut Pipes) -> Result<
                 let delay = speaker.delay(rx, ms);
                 due = Some(due.unwrap_or(u64::MAX).min(ms + delay));
             }
-        }
-        if outgoing.prompting() {
-            // seriald exclusively owns the one-shot physical challenge.
-            due = None;
-            if rx.decoded > 0 {
-                last = now();
-            }
-        } else if due.is_some_and(|t| now() >= t) {
-            if !session.active() || !rx.selected().is_some_and(|id| session.allows(id)) {
-                break;
-            }
-            show(rx, &mut screen, outgoing.controls(rx))?;
-            due = None;
-            shown += 1;
-            last = now();
         }
     }
     let (loss, duplicates) = rx.drops();

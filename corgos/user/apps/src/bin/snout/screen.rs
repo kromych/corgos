@@ -63,7 +63,7 @@ pub(crate) struct Controls {
     pub ready: bool,
     pub voice: bool,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum View {
     Preview,
     Receive,
@@ -107,22 +107,22 @@ impl Screen {
         ok.then_some(()).ok_or(DISPLAY_ERROR)
     }
 
-    pub(super) fn draw(
+    fn layout(
         &mut self,
-        pic: &Picture,
+        pic: Option<&Picture>,
         title: &str,
         (cols, rows): (usize, usize),
         info: &SysInfo,
         view: View,
-        mut write_frame: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), &'static str> {
         if matches!(view, View::Matrix { .. } | View::Protected(_)) && cols < 56 {
-            return Err("Matrix video needs 56 columns");
+            return Err("Matrix calls need 56 columns");
         }
         if cols <= CONTROLS.len() || rows < 6 {
             return Err("console too small for preview");
         }
-        let size = (cols, rows, pic.width, pic.height);
+        let (width, height) = pic.map_or((0, 0), |p| (p.width, p.height));
+        let size = (cols, rows, width, height);
         let chart = if let View::Matrix { chart } = view {
             chart
         } else {
@@ -137,16 +137,18 @@ impl Screen {
             self.secure = secure;
             self.chart = chart;
             self.size = size;
-            self.raster = fit(
-                pic,
-                cols,
-                rows,
-                matches!(
-                    view,
-                    View::Duplex { .. } | View::Matrix { .. } | View::Protected(_)
-                ),
-                info,
-            );
+            self.raster = pic.map_or((0, 0), |pic| {
+                fit(
+                    pic,
+                    cols,
+                    rows,
+                    matches!(
+                        view,
+                        View::Duplex { .. } | View::Matrix { .. } | View::Protected(_)
+                    ),
+                    info,
+                )
+            });
             self.rate = None;
             let (w, h) = self.raster;
             self.cells.fill([0; 2]);
@@ -159,12 +161,14 @@ impl Screen {
                     "\x1b[1;31mUNENCRYPTED"
                 };
                 let _ = write!(self, "{status}\x1b[0m  {title}");
-            } else {
+            } else if let Some(pic) = pic {
                 let _ = write!(
                     self,
                     "\x1b[1;36m{title}   {}x{}\x1b[0m",
                     pic.width, pic.height
                 );
+            } else {
+                let _ = write!(self, "\x1b[1;36m{title}\x1b[0m");
             }
             if let Some(c) = secure {
                 let cam = if c.camera {
@@ -223,7 +227,39 @@ impl Screen {
                 let x = (cols - controls.len()) / 2 + 1;
                 let _ = write!(self, "\x1b[{rows};{x}H{controls}");
             }
+            if pic.is_none() {
+                let label = if secure.is_some_and(|c| c.mic) {
+                    "Audio only    Speaker paused"
+                } else {
+                    "Audio only"
+                };
+                let x = (cols - label.len()) / 2 + 1;
+                let _ = write!(self, "\x1b[{};{x}H{label}", rows / 2);
+            }
         }
+        Ok(())
+    }
+
+    pub(super) fn listen(
+        &mut self,
+        size: (usize, usize),
+        view: View,
+        mut write_frame: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), &'static str> {
+        self.layout(None, "Snout  Matrix  Opus", size, &SysInfo::default(), view)?;
+        self.flush(&mut write_frame)
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        pic: &Picture,
+        title: &str,
+        (cols, rows): (usize, usize),
+        info: &SysInfo,
+        view: View,
+        mut write_frame: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), &'static str> {
+        self.layout(Some(pic), title, (cols, rows), info, view)?;
         if let View::Duplex { fps, .. } = view {
             if self.rate != Some(fps) {
                 self.rate = Some(fps);

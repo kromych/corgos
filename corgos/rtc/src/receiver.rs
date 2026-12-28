@@ -9,6 +9,10 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 
+const START_MS: u64 = 15_000;
+const STALL_MS: u64 = 5_000;
+const PICTURE_MS: u64 = 1_500;
+
 pub trait Output {
     fn publish(&mut self, _ip: u32, _port: u16, _data: &[u8]) -> Result<()> {
         Err("no publisher socket")
@@ -34,7 +38,9 @@ pub struct Receiver {
     next_dtls: u64,
     video: Option<Stream>,
     audio: Option<Stream>,
-    pub sound: Option<crate::playout::Buffer>,
+    last_video: Option<u64>,
+    last_media: Option<u64>,
+    sound: Option<crate::playout::Buffer>,
     decoder: Decoder,
     frames: rtp::Frames,
     pub decoded: u32,
@@ -80,6 +86,8 @@ impl Receiver {
             next_dtls: 0,
             video: None,
             audio: None,
+            last_video: None,
+            last_media: None,
             sound: None,
             decoder: Decoder::new()?,
             frames: rtp::Frames::default(),
@@ -133,10 +141,42 @@ impl Receiver {
         self.protection
             .as_ref()
             .is_some_and(|p| p.send.active(ms) && p.receive.active(ms))
-            && self.decoded > 0
+            && self.receiving(ms)
+    }
+    fn last_audio(&self) -> Option<u64> {
+        self.sound.as_ref()?.last_decoded
+    }
+    pub fn playout(&mut self, ms: u64) -> Option<crate::playout::Reader<'_>> {
+        if self
+            .protection
+            .as_ref()
+            .is_some_and(|p| !p.receive.active(ms))
+        {
+            return None;
+        }
+        Some(crate::playout::Reader {
+            source: self.sound.as_mut()?,
+            ms,
+        })
+    }
+    /// Only decoded media from the selected participant counts. A track
+    /// announcement, a sender report or a queued Opus packet is insufficient.
+    pub fn receiving(&self, ms: u64) -> bool {
+        self.selected().is_some()
+            && self
+                .last_video
+                .max(self.last_audio())
+                .is_some_and(|t| (t..=t.saturating_add(STALL_MS)).contains(&ms))
+            && self
+                .protection
+                .as_ref()
+                .is_none_or(|p| p.receive.active(ms))
     }
     pub fn selected(&self) -> Option<&str> {
-        self.signal.track.as_ref().map(|t| t.identity.as_str())
+        self.signal.selected().map(|t| t.identity.as_str())
+    }
+    pub fn awaiting_video(&self) -> bool {
+        self.decoded == 0 && self.signal.track.is_some() && !self.signal.video_paused
     }
     pub fn unrecognized(&self) -> bool {
         self.signal.unrecognized
@@ -160,16 +200,25 @@ impl Receiver {
         if !link.dtls.ready() {
             return "verifying DTLS";
         }
-        if self.signal.track.is_none() {
-            return "no matching VP8 camera track";
+        if self.selected().is_none() {
+            return "no matching VP8 or Opus track";
+        }
+        if self.last_size.is_some() {
+            return "receiving VP8";
+        }
+        if self.last_audio().is_some() {
+            return "receiving Opus";
+        }
+        if self.sound.is_some() {
+            return "waiting for Opus audio";
+        }
+        if self.signal.track.is_none() || self.signal.video_paused {
+            return "waiting for audio offer";
         }
         if self.video.is_none() {
             return "waiting for video offer";
         }
-        if self.decoded == 0 {
-            return "waiting for VP8 keyframe";
-        }
-        "receiving VP8"
+        "waiting for VP8 keyframe"
     }
     fn write(&self, op: u8, data: &[u8], out: &mut impl Output) -> Result<()> {
         let mut mask = [0; 4];
@@ -186,14 +235,11 @@ impl Receiver {
         if self.video.is_some() && self.video != offer.video {
             return Err("video track changed");
         }
-        self.video = offer.video;
-        if self.audio != offer.audio {
-            self.sound = offer
-                .audio
-                .map(|_| crate::playout::Buffer::with_delay(80))
-                .transpose()?;
-            self.audio = offer.audio;
+        if self.audio.is_some() && self.audio != offer.audio {
+            return Err("audio track changed");
         }
+        self.video = offer.video;
+        self.audio = offer.audio;
         if let Some(link) = &self.secure {
             if link.remote != offer.remote {
                 return Err("LiveKit transport changed");
@@ -274,12 +320,50 @@ impl Receiver {
                     b.fill(0);
                     core::hint::black_box(&b);
                     result?;
-                    if self.signal.audio.is_none() {
-                        self.sound = None;
-                        self.audio = None;
-                    }
+                    self.refresh_subscriptions()?;
                 }
             }
+        }
+        Ok(())
+    }
+    fn clear_video(&mut self) {
+        self.frames.pause();
+        self.last_video = None;
+        self.last_size = None;
+        self.pixels.fill(0);
+        core::hint::black_box(&self.pixels);
+        self.pixels.clear();
+    }
+    fn refresh_subscriptions(&mut self) -> Result<()> {
+        if self.signal.video_paused {
+            self.clear_video();
+        }
+        if self.signal.audio_paused {
+            self.sound = None;
+        } else if self.audio.is_some() && self.sound.is_none() {
+            self.sound = Some(crate::playout::Buffer::with_delay(80)?);
+        }
+        Ok(())
+    }
+    fn check_media(&mut self, ms: u64) -> Result<()> {
+        self.last_media = self.last_media.max(self.last_video).max(self.last_audio());
+        if let Some(last) = self.last_media {
+            if ms.saturating_sub(last) > STALL_MS {
+                return Err("media stalled");
+            }
+        } else if ms.saturating_sub(self.start) > START_MS {
+            return Err(self.stage());
+        }
+        // Video can stop without a mute notification. Drop its pixels
+        // and wait for a new keyframe while the peer keeps speaking.
+        if self
+            .last_video
+            .is_some_and(|t| ms.saturating_sub(t) > PICTURE_MS)
+            && self
+                .last_audio()
+                .is_some_and(|t| ms.saturating_sub(t) <= PICTURE_MS)
+        {
+            self.clear_video();
         }
         Ok(())
     }
@@ -291,9 +375,7 @@ impl Receiver {
                 return Err("verified media keys expired");
             }
         }
-        if self.decoded == 0 && ms.saturating_sub(self.start) > 15000 {
-            return Err(self.stage());
-        }
+        self.check_media(ms)?;
         if let Some(tx) = &mut self.publisher {
             if !self.signal.can_publish || (tx.offers_voice() && !self.signal.can_speak) {
                 return Err("publication permission revoked");
@@ -320,16 +402,14 @@ impl Receiver {
             }
             return Ok(());
         }
-        let Some(stream) = self.video else {
-            return Ok(());
-        };
         let us = u32::from_be_bytes(self.local.tie[..4].try_into().unwrap());
-        if let Some(pli) = self.frames.feedback(ms, us, stream.ssrc) {
+        let video = self.video.filter(|_| !self.signal.video_paused);
+        if let Some(pli) = video.and_then(|s| self.frames.feedback(ms, us, s.ssrc)) {
             let mut buf = Datagram([0; 4096]);
             let n = link.dtls.protect_control(&pli, &mut buf.0)?;
             out.media(self.peer, port, &buf.0[..n])?;
         }
-        if ms >= self.report_at {
+        if (video.is_some() || self.sound.is_some()) && ms >= self.report_at {
             self.report_at = ms + 2000;
             let mut rr = [0x80, 201, 0, 1, 0, 0, 0, 0];
             rr[4..].copy_from_slice(&us.to_be_bytes());
@@ -338,6 +418,25 @@ impl Receiver {
             out.media(self.peer, port, &buf.0[..n])?;
         }
         Ok(())
+    }
+
+    /// Only reached after source matching and SRTP authentication.
+    fn audio_packet(&mut self, data: &[u8], ms: u64) {
+        let (Some(sound), Some(pkt)) = (&mut self.sound, rtp::Packet::parse(data)) else {
+            return;
+        };
+        let clear;
+        let payload = if let Some(p) = &mut self.protection {
+            let Ok(bytes) = p.receive.decrypt(Codec::Opus, pkt.payload, ms) else {
+                self.rejected = self.rejected.saturating_add(1);
+                return;
+            };
+            clear = zeroize::Zeroizing::new(bytes);
+            &clear[..]
+        } else {
+            pkt.payload
+        };
+        sound.push(pkt.seq, pkt.timestamp, payload, ms);
     }
 
     pub fn packet(
@@ -364,17 +463,19 @@ impl Receiver {
                     .handshake(ms, data, |p| out.media(src.0, src.1, p))?;
             }
             128..=191 if link.dtls.ready() => {
-                let audio = self.audio.is_some_and(|stream| rtp::matches(data, stream));
+                let audio_stream = self.audio.filter(|_| !self.signal.audio_paused);
+                let video = self.video.filter(|_| !self.signal.video_paused);
+                let audio = audio_stream.is_some_and(|stream| rtp::matches(data, stream));
                 let control = (192..=223).contains(&data[1]);
                 if control {
-                    if ![self.video, self.audio]
+                    if ![video, audio_stream]
                         .into_iter()
                         .flatten()
                         .any(|st| data.get(4..8) == Some(&st.ssrc.to_be_bytes()))
                     {
                         return Ok(false);
                     }
-                } else if !audio && !self.video.is_some_and(|st| rtp::matches(data, st)) {
+                } else if !audio && !video.is_some_and(|st| rtp::matches(data, st)) {
                     return Ok(false);
                 }
                 let Some(n) = link.dtls.open(control, data) else {
@@ -389,21 +490,7 @@ impl Receiver {
                     return Ok(false);
                 }
                 if audio {
-                    if let (Some(sound), Some(pkt)) =
-                        (&mut self.sound, rtp::Packet::parse(&data[..n]))
-                    {
-                        if let Some(p) = &mut self.protection {
-                            if let Ok(mut bytes) = p.receive.decrypt(Codec::Opus, pkt.payload, ms) {
-                                sound.push(pkt.seq, pkt.timestamp, &bytes, ms);
-                                bytes.fill(0);
-                                core::hint::black_box(&bytes);
-                            } else {
-                                self.rejected = self.rejected.saturating_add(1);
-                            }
-                        } else {
-                            sound.push(pkt.seq, pkt.timestamp, pkt.payload, ms);
-                        }
-                    }
+                    self.audio_packet(&data[..n], ms);
                     return Ok(false);
                 }
                 if let Some(frame) = self.frames.push(&data[..n], ms) {
@@ -428,6 +515,7 @@ impl Receiver {
                             self.timeline.picture =
                                 u32::from_be_bytes(data[4..8].try_into().unwrap());
                             self.last_size = Some(size);
+                            self.last_video = Some(ms);
                             self.decoded = self.decoded.saturating_add(1);
                             return Ok(true);
                         }
@@ -470,6 +558,7 @@ impl Receiver {
         }
         let link = self.secure.as_ref().ok_or("no subscriber transport")?;
         if !link.dtls.ready()
+            || !self.receiving(ms)
             || (self.protected() && !self.verified(ms))
             || !self.signal.can_publish
             || self.publisher.is_some()
@@ -583,3 +672,6 @@ impl Drop for Receiver {
         core::hint::black_box(&self.pixels);
     }
 }
+
+#[cfg(test)]
+mod tests;

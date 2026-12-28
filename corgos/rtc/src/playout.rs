@@ -5,6 +5,7 @@ use crate::{
     Result,
 };
 use alloc::{collections::VecDeque, vec, vec::Vec};
+use zeroize::Zeroizing;
 
 const MAX_PACKETS: usize = 24;
 const START_MS: u64 = 40;
@@ -30,7 +31,7 @@ struct Packet {
     timestamp: u32,
     received: u64,
     frames: usize,
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
 }
 
 struct Cursor {
@@ -48,10 +49,35 @@ pub struct Buffer {
     // Keep only sequence and timestamp across idle periods. With no packets
     // lost, skipped samples identify discontinuous transmission (DTX).
     expected: Option<(u16, u32)>,
-    pcm: Vec<i16>,
+    pcm: Zeroizing<Vec<i16>>,
     offset: usize,
     end: usize,
+    // Capture authority and stall detection use original arrival time.
+    // Neither PLC nor draining a buffered block renews the media lease.
+    pub(crate) last_decoded: Option<u64>,
     pub stats: Stats,
+}
+
+/// A speaker may drain authenticated packets during this poll, never
+/// enqueue payloads or alter the receiver's media freshness timestamps.
+pub struct Reader<'a> {
+    pub(crate) source: &'a mut Buffer,
+    pub(crate) ms: u64,
+}
+
+impl Reader<'_> {
+    pub fn pop(&mut self) -> Option<&[i16]> {
+        self.source.pop(self.ms)
+    }
+    pub fn pop_for_sink(&mut self, queued: usize) -> Option<&[i16]> {
+        self.source.pop_for_sink(self.ms, queued)
+    }
+    pub fn has_pending(&self) -> bool {
+        self.source.has_pending()
+    }
+    pub fn dtx(&self) -> u64 {
+        self.source.stats.dtx
+    }
 }
 
 impl Buffer {
@@ -67,9 +93,10 @@ impl Buffer {
             start: 0,
             cursor: None,
             expected: None,
-            pcm: vec![0; opus::MAX_FRAMES * opus::CHANNELS],
+            pcm: Zeroizing::new(vec![0; opus::MAX_FRAMES * opus::CHANNELS]),
             offset: 0,
             end: 0,
+            last_decoded: None,
             stats: Stats::default(),
         })
     }
@@ -136,7 +163,7 @@ impl Buffer {
                 timestamp,
                 received: now_ms,
                 frames,
-                bytes: packet.to_vec(),
+                bytes: Zeroizing::new(packet.to_vec()),
             },
         );
         true
@@ -201,6 +228,7 @@ impl Buffer {
         let frames = match self.decoder.decode(&packet.bytes, &mut self.pcm) {
             Ok(frames) => {
                 self.stats.decoded += 1;
+                self.last_decoded = self.last_decoded.max(Some(packet.received));
                 frames
             }
             Err(_) => {

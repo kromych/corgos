@@ -6,10 +6,11 @@ use super::{
 use crate::{capture_error, photo::Photo, screen::Controls};
 use alloc::{vec, vec::Vec};
 use corgos_gfx::picture::Picture;
-use corgos_net::{matrix::consent::Camera, snout::MAX_JPEG};
+use corgos_net::{
+    matrix::consent::{mic_deadline, Camera, MicAction},
+    snout::MAX_JPEG,
+};
 use corgos_rtc::{encode, opus};
-
-const DURATION: u64 = 60_000;
 
 #[derive(Default)]
 pub(super) struct Outgoing {
@@ -91,6 +92,15 @@ impl Outgoing {
         rx.pause_chart(true, pipes)
     }
 
+    fn stop_voice(&mut self, rx: &mut Receiver, pipes: &mut Pipes) -> Result<()> {
+        self.starting_voice = false;
+        // Release local input before any signaling write can block.
+        if self.voice.take().is_some_and(|v| v.active) {
+            rx.mute_voice(true, pipes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn input(
         &mut self,
         key: Option<u8>,
@@ -102,11 +112,29 @@ impl Outgoing {
         if self.camera.is_some() && !self.consent.allows(rx.verified(ms), ms) {
             self.stop_video(rx, pipes)?;
         }
-        if self.voice.as_ref().is_some_and(|v| ms >= v.end) {
-            let active = self.voice.take().unwrap().active;
-            if active {
-                rx.mute_voice(true, pipes)?;
+        if key == Some(b'm') {
+            let allowed = rx.verified(ms)
+                && rx.can_publish()
+                && rx.can_speak()
+                && (pipes.publisher.is_none() || rx.can_pause());
+            let engaged = self.silence();
+            match self.consent.microphone(engaged, allowed) {
+                MicAction::Ignore => {}
+                MicAction::Mute => self.stop_voice(rx, pipes)?,
+                MicAction::Request { stop_camera } => {
+                    // The trusted console owns input for up to 10 s. Do
+                    // not leave an idle camera lease behind the prompt.
+                    if stop_camera {
+                        self.stop_video(rx, pipes)?;
+                    }
+                    self.prepare(rx, pipes, false)?;
+                    self.starting_voice = true;
+                }
             }
+            return Ok(());
+        }
+        if self.voice.as_ref().is_some_and(|v| ms >= v.end) {
+            self.stop_voice(rx, pipes)?;
         }
         if self.starting_voice && rx.publisher_ready() {
             self.starting_voice = false;
@@ -125,7 +153,7 @@ impl Outgoing {
         let Some(key) = key else {
             return Ok(());
         };
-        if rx.decoded == 0 || !rx.can_publish() || (rx.protected() && !rx.verified(ms)) {
+        if !rx.receiving(ms) || !rx.can_publish() || (rx.protected() && !rx.verified(ms)) {
             return Ok(());
         }
         if self.consent.waiting() {
@@ -139,13 +167,6 @@ impl Outgoing {
         }
         if key == b'c' && self.camera.is_some() {
             return self.stop_video(rx, pipes);
-        }
-        if key == b'm' && self.voice.is_some() {
-            let active = self.voice.take().unwrap().active;
-            if active {
-                rx.mute_voice(true, pipes)?;
-            }
-            return Ok(());
         }
         if self.starting_voice || self.prompting() || (pipes.publisher.is_some() && !rx.can_pause())
         {
@@ -161,10 +182,6 @@ impl Outgoing {
                 }
             }
             b'c' if rx.verified(ms) => self.consent.prompt(rx.verified(ms), ms),
-            b'm' if rx.verified(ms) && rx.can_speak() => {
-                self.prepare(rx, pipes, false)?;
-                self.starting_voice = true;
-            }
             _ => {}
         }
         Ok(())
@@ -186,9 +203,9 @@ impl Outgoing {
                 Ok((n, ip, port)) => {
                     rx.publisher_packet((ip, port), &mut packet.0[..n], now(), pipes)?
                 }
-                Err(e) if e == -EAGAIN => break,
+                Err(e) if super::transient(e) => break,
                 Err(e) if e == -EMSGSIZE => continue,
-                Err(_) => return Err("publisher receive failed"),
+                Err(e) => return Err(super::udp_error(e, "publisher receive failed")),
             }
         }
         if !rx.publisher_ready() {
@@ -199,10 +216,11 @@ impl Outgoing {
         }
         if let Some(v) = self.voice.as_mut() {
             if !v.active {
+                let before_start = now();
                 match v.microphone.try_start() {
                     Ok(()) => {
                         v.active = true;
-                        v.end = now() + DURATION;
+                        v.end = mic_deadline(before_start);
                         rx.mute_voice(false, pipes)?;
                     }
                     Err(e) if e == -EAGAIN => {}
@@ -212,10 +230,16 @@ impl Outgoing {
                 return Ok(());
             }
             for _ in 0..3 {
+                if now() >= v.end {
+                    return self.stop_voice(rx, pipes);
+                }
                 let mut pcm = [0; 960];
                 let block = match v.microphone.try_read(&mut pcm) {
                     Ok(s) => s,
                     Err(e) if e == -EAGAIN => break,
+                    Err(e) if e == -corgos_abi::posix::ETIMEDOUT => {
+                        return self.stop_voice(rx, pipes);
+                    }
                     Err(_) => return Err("microphone lease ended"),
                 };
                 let mut encoded = [0; 512];
@@ -225,15 +249,13 @@ impl Outgoing {
                 let ms = now();
                 let sample = block.sample_ns / 1_000_000;
                 let result = (|| {
-                    if sample <= ms
-                        && ms - sample <= 100
-                        && ms < v.end
-                        && session.active()
-                        && !session.stop_requested()
-                    {
+                    if ms < v.end && session.active() && !session.stop_requested() {
                         session.deliver_keys(rx)?;
-                        rx.voice(&encoded[..size?], sample, now(), pipes)?;
-                        self.blocks = self.blocks.saturating_add(1);
+                        let send = now();
+                        if sample <= send && send - sample <= 100 && send < v.end {
+                            rx.voice(&encoded[..size?], sample, send, pipes)?;
+                            self.blocks = self.blocks.saturating_add(1);
+                        }
                     }
                     Ok(())
                 })();

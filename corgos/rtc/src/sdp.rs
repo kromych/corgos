@@ -173,7 +173,10 @@ impl<'a> Offer<'a> {
             };
             media.push(Section { kind, mid, pt });
         }
-        if media.is_empty() || bundle.next().is_some() {
+        if media.is_empty()
+            || bundle.next().is_some()
+            || video.zip(audio).is_some_and(|(v, a)| v.ssrc == a.ssrc)
+        {
             return Err(BAD);
         }
         Ok(Self {
