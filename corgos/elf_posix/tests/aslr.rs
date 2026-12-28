@@ -1,5 +1,7 @@
-//! Native PIE loading, relocation of cached pages, and layout boundaries.
-use corgos_abi::elf64::{ElfError, EM_AARCH64, EM_X86_64, PF_R, PF_W, PF_X, PT_LOAD};
+//! PIE and jailed Linux ELF loading, relocation of cached pages, and layout boundaries.
+use corgos_abi::elf64::{
+    ElfError, EM_AARCH64, EM_X86_64, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD, PT_PHDR,
+};
 use corgos_abi::vm::{
     is_user_mappable_va, VmPerms, PAGE_SIZE, STACK_STRIDE, USER_MMAP_LIMIT, USER_STACK_PAGES,
     USER_STACK_TOP,
@@ -111,6 +113,128 @@ fn native_and_cached_launches_rebase_each_word_once() {
 
 fn rejected(bytes: &[u8], why: ElfError) {
     assert_eq!(plan_elf64_load(bytes, None, EM_X86_64).unwrap_err(), why);
+}
+
+const LINK: u64 = 0x400000;
+const INTERP: usize = TEXT + 56;
+const FIXED_TEXT: usize = INTERP + 56;
+const FIXED_DATA: usize = FIXED_TEXT + 56;
+const DYNAMIC: usize = FIXED_DATA + 56;
+
+// A SYSV/Linux main with a mapped PHDR table, PT_INTERP and a DT_NULL
+// terminator, plus a position-independent loader without the native marker.
+fn linux_pair(machine: u16) -> (Vec<u8>, Vec<u8>) {
+    let mut loader = pie(machine, &[]);
+    loader[56] = 2;
+    let mut main = loader.clone();
+    main[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    main[56] = 5;
+    put(&mut main, 24, LINK + ENTRY);
+    main.copy_within(TEXT..RELA, FIXED_TEXT);
+    put(&mut main, FIXED_TEXT + 16, LINK);
+    put(&mut main, FIXED_DATA + 16, LINK + DATA_RVA);
+    let path = b"/lib/ld.so\0";
+    main[400..400 + path.len()].copy_from_slice(path);
+    main[PAGE_SIZE..PAGE_SIZE + 16].fill(0);
+    for (ph, kind, offset, va, len) in [
+        (TEXT, PT_PHDR, 64, LINK + 64, 5 * 56),
+        (INTERP, PT_INTERP, 400, LINK + 400, path.len() as u64),
+        (DYNAMIC, PT_DYNAMIC, PAGE, LINK + DATA_RVA, 16),
+    ] {
+        main[ph..ph + 56].fill(0);
+        main[ph..ph + 4].copy_from_slice(&kind.to_le_bytes());
+        put(&mut main, ph + 8, offset);
+        put(&mut main, ph + 16, va);
+        put(&mut main, ph + 32, len);
+        put(&mut main, ph + 40, len);
+    }
+    (main, loader)
+}
+
+#[test]
+fn fixed_linux_main_keeps_link_addresses_and_randomizes_loader_and_stack() {
+    for (machine, abi) in [(EM_X86_64, ELFOSABI_SYSV), (EM_AARCH64, ELFOSABI_LINUX)] {
+        let (mut main, loader) = linux_pair(machine);
+        main[7] = abi;
+        let plan = plan_elf64_exec(&main, Some(&loader), machine, true).unwrap();
+        assert_eq!(plan.abi, ImageAbi::Linux);
+        assert!(plan.fixed_main);
+        assert_eq!(plan.segments[0].va_start, LINK);
+        assert_eq!(plan.segments[1].va_start, LINK + DATA_RVA);
+        assert_eq!(plan.program_entry_va, LINK + ENTRY);
+        assert_eq!(plan.phdr_va, LINK + 64);
+        for draw in [0, u64::MAX] {
+            let expected = Layout::random(|| draw);
+            let layout = plan.layout(|| draw);
+            assert_eq!(layout.image, 0);
+            for addr in [
+                LINK,
+                LINK + DATA_RVA,
+                plan.program_entry_va,
+                plan.phdr_va,
+                plan.brk_initial,
+            ] {
+                assert_eq!(layout.slide(addr), 0);
+            }
+            assert_eq!(layout.interp, expected.interp);
+            assert_eq!(layout.stack, expected.stack);
+            assert_eq!(layout.mmap, expected.mmap);
+            assert_eq!(layout.brk_gap, expected.brk_gap);
+            assert_eq!(
+                plan.entry_va + layout.slide(plan.entry_va),
+                expected.interp + ENTRY
+            );
+        }
+        main[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        let pie = plan_elf64_exec(&main, Some(&loader), machine, true).unwrap();
+        assert!(!pie.fixed_main);
+        assert_ne!(pie.layout(|| 0).image, pie.layout(|| u64::MAX).image);
+    }
+}
+
+#[test]
+fn fixed_image_requires_jailed_dynamic_linux_main_and_pie_interpreter() {
+    let (main, loader) = linux_pair(EM_X86_64);
+    let bad = ElfError::BadProgramHeader;
+    assert_eq!(
+        plan_elf64_load(&main, Some(&loader), EM_X86_64).unwrap_err(),
+        bad
+    );
+    assert_eq!(
+        plan_elf64_exec(&main, None, EM_X86_64, true).unwrap_err(),
+        bad
+    );
+    assert_eq!(
+        plan_elf64_exec(&main, Some(&main), EM_X86_64, true).unwrap_err(),
+        bad
+    );
+    let reject = |change: fn(&mut [u8]), why| {
+        let mut altered = main.clone();
+        change(&mut altered);
+        assert_eq!(
+            plan_elf64_exec(&altered, Some(&loader), EM_X86_64, true).unwrap_err(),
+            why
+        );
+    };
+    reject(|b| b[7] = ELFOSABI_FREEBSD, bad);
+    reject(|b| b[7] = 255, bad);
+    reject(|b| b[INTERP] = 0, bad);
+    reject(|b| b[DYNAMIC] = 0, bad);
+    reject(|b| put(b, DYNAMIC + 32, 15), bad);
+    reject(|b| b[400] = 0, bad);
+    reject(|b| b[TEXT] = PT_INTERP as u8, bad);
+    reject(
+        |b| b[TEXT..TEXT + 4].copy_from_slice(&0x6f43_4f52u32.to_le_bytes()),
+        bad,
+    );
+    reject(|b| b[FIXED_TEXT + 4] |= PF_W as u8, ElfError::WxSegment);
+    reject(
+        |b| put(b, FIXED_DATA + 16, LINK),
+        ElfError::OverlappingSegments,
+    );
+    reject(|b| put(b, FIXED_DATA + 16, 0), ElfError::InvalidAddress);
+    reject(|b| put(b, FIXED_DATA + 16, GIB), ElfError::InvalidAddress);
+    reject(|b| put(b, 24, LINK + DATA_RVA), ElfError::InvalidAddress);
 }
 
 #[test]

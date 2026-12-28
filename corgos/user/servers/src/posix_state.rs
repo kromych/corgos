@@ -34,7 +34,8 @@ use corgos_abi::vm::{
 use corgos_elf_posix::console_lock::IdleWatch;
 use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
-    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, ImageAbi, Layout, LoadedElfPlan,
+    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_exec, relocated_run,
+    ImageAbi, LoadedElfPlan,
 };
 use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
@@ -476,6 +477,7 @@ pub struct CachedSeg {
 /// `(st_mtime, st_size)`-validated parsed ELF64 load plan cached across `execve` calls.
 pub struct CachedElf {
     pub alignment: u64,
+    pub fixed_main: bool,
     pub mtime: i64,
     pub size: usize,
     pub total_bytes: usize,
@@ -559,6 +561,7 @@ impl CachedElf {
             size,
             total_bytes,
             alignment: plan.alignment,
+            fixed_main: plan.fixed_main,
             entry_va: plan.entry_va,
             program_entry_va: plan.program_entry_va,
             phdr_va: plan.phdr_va,
@@ -574,6 +577,7 @@ impl CachedElf {
     fn meta_plan(&self) -> LoadedElfPlan {
         LoadedElfPlan {
             alignment: self.alignment,
+            fixed_main: self.fixed_main,
             entry_va: self.entry_va,
             program_entry_va: self.program_entry_va,
             phdr_va: self.phdr_va,
@@ -1383,6 +1387,7 @@ impl PosixState {
         pid: u32,
         host_path: &str,
         jail_root: &str,
+        target_jail_id: u32,
         expected_machine: u16,
     ) -> Result<Arc<CachedElf>, i32> {
         let (mtime, size) = self.stat_file_meta(host_path)?;
@@ -1410,7 +1415,13 @@ impl PosixState {
                 }
                 None => None,
             };
-        let plan = plan_elf64_load(&elf_bytes, interp_bytes.as_deref(), expected_machine)
+        // The default jail ID is also a fallback for host paths. Require the
+        // final resolved executable and its interpreter root to be confined.
+        let in_named_jail = self.jails.get(target_jail_id).is_some_and(|jail| {
+            is_confined_to_jail(&jail.root_path, jail_root)
+                && is_confined_to_jail(jail_root, host_path)
+        });
+        let plan = plan_elf64_exec(&elf_bytes, interp_bytes.as_deref(), expected_machine, in_named_jail)
             .map_err(|_| -EINVAL)?;
         let cached = Arc::new(CachedElf::from_plan(mtime, size, plan));
         let bytes_cost = cached.total_bytes;
@@ -1566,10 +1577,10 @@ impl PosixState {
         } else {
             EM_AARCH64
         };
-        let plan = self.load_or_plan_elf(pid, &cur_host, &jail_root, expected_machine)?;
-        let layout = Layout::random(sys::random_word).aligned(plan.alignment);
-        let slide = |va: u64| layout.slide(va);
+        let plan = self.load_or_plan_elf(pid, &cur_host, &jail_root, target_jail_id, expected_machine)?;
         let mut meta = plan.meta_plan();
+        let layout = meta.layout(sys::random_word);
+        let slide = |va: u64| layout.slide(va);
         meta.entry_va += slide(meta.entry_va);
         meta.program_entry_va += slide(meta.program_entry_va);
         meta.phdr_va += slide(meta.phdr_va);
