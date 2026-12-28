@@ -405,7 +405,9 @@ On every boot, including after a panic or an unclean shutdown, `vfsd` checks the
 | `e2fsck -n /tmp/data.img` | Check an offline ext2 image |
 | `e2fsck --root /tmp/os.img` | Include the CorgOS root permission checks |
 
-The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result. The startup budget is 16,384 metadata reads and three seconds, checked between batches of reads. A blocked device request can exceed that time.
+The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result.
+
+The startup check reads up to 98,304 metadata blocks and checks a ten-second deadline between batches. A blocked device request can exceed that time. The checker can examine up to 393,216 allocated user inodes, 524,288 directory entries and 8 MiB of names. Large source checkouts can reach these limits. An incomplete report identifies the limit and shows how far the check got.
 
 Startup continues after the check. If the checker finds structural damage or cannot read metadata, the root stays read-only until remount. Look for `ro` in `/proc/mounts` and the reason in `/proc/e2fsck`. Permission findings, warnings and an expired scan budget alone leave the root writable. CorgOS does not repair the filesystem or replay a journal. Check a backup of the unmounted volume from Linux before attempting repairs.
 

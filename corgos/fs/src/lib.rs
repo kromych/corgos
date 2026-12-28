@@ -49,7 +49,13 @@ pub trait BlockDevice {
     /// Read a block for a one-pass scan. Caches may skip insertion on a miss
     /// but must still return any pending writes to the requested block.
     fn read_for_scan(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
-        self.read_block(blk_num, dst)
+        self.read_blocks_for_scan(blk_num, core::slice::from_mut(dst))
+    }
+
+    /// Contiguous scan reads have the same cache-coherency and no-eviction
+    /// requirements as a single block. Raw devices can issue one request.
+    fn read_blocks_for_scan(&self, first: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.read_blocks(first, dst)
     }
 
     /// Write `blocks.len()` contiguous 4 KiB blocks starting at `start_blk`.

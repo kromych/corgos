@@ -425,15 +425,27 @@ impl<D: BlockDevice> BlockDevice for CachedBlockDev<D> {
         self.total_blocks
     }
 
-    fn read_for_scan(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
-        self.check_span(blk_num, 1)?;
+    fn read_blocks_for_scan(&self, first: u32, dst: &mut [[u8; BLOCK_SIZE]]) -> Result<(), i32> {
+        self.check_span(first, dst.len())?;
         let g = self.inner.lock();
-        if let Some(idx) = g.index.get(blk_num) {
-            dst.copy_from_slice(&g.slots[idx].data[..]);
-            return Ok(());
+        // Split at resident pages. A startup audit must see dirty data and
+        // must never trigger writeback by evicting a cache entry.
+        let mut i = 0;
+        while i < dst.len() {
+            let block = first + i as u32;
+            if let Some(idx) = g.index.get(block) {
+                dst[i].copy_from_slice(&g.slots[idx].data[..]);
+                i += 1;
+            } else {
+                let start = i;
+                i += 1;
+                while i < dst.len() && !g.index.contains_key(first + i as u32) {
+                    i += 1;
+                }
+                g.dev.read_blocks_for_scan(block, &mut dst[start..i])?;
+            }
         }
-        // A read-only scan must never evict a dirty block and trigger writeback.
-        g.dev.read_for_scan(blk_num, dst)
+        Ok(())
     }
 
     fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
@@ -744,6 +756,10 @@ mod tests {
         assert_eq!(buf, [42; BLOCK_SIZE]);
         cache.read_for_scan(0, &mut buf).unwrap();
         assert_eq!(buf, [7; BLOCK_SIZE]);
+        let mut run = [[0; BLOCK_SIZE]; 3];
+        cache.read_blocks_for_scan(15, &mut run).unwrap();
+        assert_eq!(run, [[7; BLOCK_SIZE], [42; BLOCK_SIZE], [0; BLOCK_SIZE]]);
+        assert_eq!(cache.read_blocks_for_scan(30, &mut run), Err(-EIO));
         assert_eq!(cache.dirty_count(), 16);
     }
 

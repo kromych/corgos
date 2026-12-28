@@ -4,17 +4,26 @@
 //! against the same inode snapshot. Never replay a journal or modify the disk.
 
 use super::*;
-use alloc::collections::BTreeMap;
 use core::fmt::{self, Write};
 
 mod groups;
 mod inodes;
 mod permissions;
 
-const MAX_READS: u32 = 16_384;
+// A kernel checkout alone has about 106,000 inodes. Budget for three
+// worktrees and their packs, with independent bounds for hard links and names.
+const MAX_READS: u32 = 98_304;
 const MAX_DETAILS: usize = 32;
-const MAX_ENTRIES: usize = 131_072;
-const MAX_NAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ENTRIES: usize = 524_288;
+const MAX_NAME_BYTES: usize = 8 * 1024 * 1024;
+const SCAN_BATCH: usize = 16;
+
+fn scan_buffer() -> Result<Vec<[u8; BLOCK_SIZE]>, i32> {
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(SCAN_BATCH).map_err(|_| -ENOMEM)?;
+    pages.resize(SCAN_BATCH, [0; BLOCK_SIZE]);
+    Ok(pages)
+}
 
 #[derive(Default)]
 pub struct Report {
@@ -68,21 +77,34 @@ impl Report {
         block: u32,
         dst: &mut [u8; BLOCK_SIZE],
     ) -> Result<(), i32> {
-        if self.reads >= MAX_READS {
-            return Err(-ETIMEDOUT);
+        self.read_run(fs, block, core::slice::from_mut(dst))
+    }
+
+    fn read_run<D: BlockDevice>(
+        &mut self,
+        fs: &ExtFs<D>,
+        block: u32,
+        dst: &mut [[u8; BLOCK_SIZE]],
+    ) -> Result<(), i32> {
+        let count = dst.len() as u32;
+        if count > MAX_READS - self.reads {
+            self.warn(format_args!("metadata block limit {MAX_READS} reached"));
+            return Err(-ENOSPC);
         }
-        if self.reads.is_multiple_of(16) {
+        if count > 1 || self.reads.is_multiple_of(16) {
             self.check_time()?;
         }
-        if block >= fs.sb.blocks_count {
+        if block as u64 + count as u64 > fs.sb.blocks_count as u64 {
             self.error(format_args!("block {block} outside filesystem"));
             return Err(-EINVAL);
         }
-        self.reads += 1;
-        fs.dev.read_for_scan(block, dst).map_err(|e| {
+        self.reads += count;
+        fs.dev.read_blocks_for_scan(block, dst).map_err(|e| {
             // Keep the device errno in the diagnostic. It may coincide with
             // a scan limit such as ETIMEDOUT or ENOMEM.
-            self.error(format_args!("block {block} read failed ({e})"));
+            self.error(format_args!(
+                "block {block} read failed ({e}), count={count}"
+            ));
             -EIO
         })
     }
@@ -120,6 +142,7 @@ impl fmt::Display for Report {
 
 #[derive(Default)]
 struct Node {
+    ino: u32,
     mode: u16,
     uid: u32,
     gid: u32,
@@ -144,21 +167,141 @@ impl Node {
     }
 }
 
+// The inode walker visits allocated records in ascending order. Append one
+// directory at a time in that same order, sorting only its own names. A few
+// large buffers can be unmapped after boot, unlike per-name slab allocations.
+#[derive(Clone, Copy)]
+struct DirEntry {
+    dir: u32,
+    ino: u32,
+    offset: u32,
+    len: u8,
+    file_type: u8,
+}
+
+impl DirEntry {
+    fn name<'a>(&self, arena: &'a [u8]) -> &'a [u8] {
+        let start = self.offset as usize;
+        &arena[start..start + self.len as usize]
+    }
+}
+
 #[derive(Default)]
 struct Tree {
-    nodes: BTreeMap<u32, Node>,
-    entries: BTreeMap<u32, BTreeMap<Vec<u8>, u32>>,
-    names: usize,
-    name_bytes: usize,
+    nodes: Vec<Node>,
+    entries: Vec<DirEntry>,
+    names: Vec<u8>,
+    scanned: usize,
 }
 
 impl Tree {
+    fn inode_index(&self, ino: u32) -> Option<usize> {
+        self.nodes.binary_search_by_key(&ino, |node| node.ino).ok()
+    }
+
     fn inode(&self, ino: u32) -> Option<&Node> {
-        self.nodes.get(&ino)
+        self.inode_index(ino).map(|i| &self.nodes[i])
+    }
+
+    fn inode_mut(&mut self, ino: u32) -> Option<&mut Node> {
+        let i = self.inode_index(ino)?;
+        Some(&mut self.nodes[i])
+    }
+
+    fn children(&self, dir: u32) -> core::ops::Range<usize> {
+        let first = self.entries.partition_point(|e| e.dir < dir);
+        let count = self.entries[first..].partition_point(|e| e.dir == dir);
+        first..first + count
     }
 
     fn entry(&self, dir: u32, name: &[u8]) -> Option<u32> {
-        self.entries.get(&dir)?.get(name).copied()
+        let children = &self.entries[self.children(dir)];
+        let i = children
+            .binary_search_by(|e| e.name(&self.names).cmp(name))
+            .ok()?;
+        Some(children[i].ino)
+    }
+
+    fn append(
+        &mut self,
+        dir: u32,
+        ino: u32,
+        name: &[u8],
+        file_type: u8,
+        report: &mut Report,
+    ) -> Result<(), i32> {
+        // Charge duplicates too. Offsets and lengths come only from these
+        // checked bounds and the on-disk single-byte name length.
+        let bytes = self.names.len() + name.len();
+        self.scanned += 1;
+        if self.scanned > MAX_ENTRIES || bytes > MAX_NAME_BYTES {
+            report.warn(format_args!(
+                "directory scan limit reached entries={}/{} name_bytes={}/{}",
+                self.scanned, MAX_ENTRIES, bytes, MAX_NAME_BYTES
+            ));
+            return Err(-ENOSPC);
+        }
+        self.entries.try_reserve(1).map_err(|_| -ENOMEM)?;
+        self.names.try_reserve(name.len()).map_err(|_| -ENOMEM)?;
+        self.entries.push(DirEntry {
+            dir,
+            ino,
+            file_type,
+            offset: self.names.len() as u32,
+            len: name.len() as u8,
+        });
+        self.names.extend_from_slice(name);
+        Ok(())
+    }
+
+    // Keep the first on-disk occurrence of a duplicate. Sorting in place
+    // handles names repeated across pages without an unbounded hash chain.
+    fn finish_directory(&mut self, first: usize, report: &mut Report) -> Result<(), i32> {
+        let names = &self.names;
+        self.entries[first..].sort_unstable_by(|a, b| {
+            a.name(names)
+                .cmp(b.name(names))
+                .then(a.offset.cmp(&b.offset))
+        });
+        let mut next = first;
+        for i in first..self.entries.len() {
+            if i.is_multiple_of(4096) {
+                report.check_time()?;
+            }
+            let entry = self.entries[i];
+            let DirEntry { dir, ino, .. } = entry;
+            let name = entry.name(names);
+            if next > first && self.entries[next - 1].name(names) == name {
+                report.error(format_args!(
+                    "directory {dir} duplicate name at inode {ino}"
+                ));
+                continue;
+            }
+            self.entries[next] = entry;
+            next += 1;
+            let Some(index) = self.inode_index(ino) else {
+                report.error(format_args!(
+                    "directory {dir} references unavailable inode {ino}"
+                ));
+                continue;
+            };
+            let node = &mut self.nodes[index];
+            node.references += 1;
+            if entry.file_type != 0 && entry.file_type != node.file_type() {
+                report.error(format_args!("directory {dir} wrong type for inode {ino}"));
+            }
+            if node.file_type() == 2
+                && name != b"."
+                && name != b".."
+                && (ino == EXT_ROOT_INO || node.parent.replace(dir).is_some())
+            {
+                report.error(format_args!(
+                    "directory {ino} has an extra parent link in {dir}"
+                ));
+            }
+        }
+        self.entries.truncate(next);
+        Ok(())
     }
 
     fn directory_block(
@@ -191,38 +334,54 @@ impl Tree {
                 report.error(format_args!("directory {dir} invalid name for inode {ino}"));
                 continue;
             }
-            self.names += 1;
-            self.name_bytes += n;
-            if self.names > MAX_ENTRIES || self.name_bytes > MAX_NAME_BYTES {
-                return Err(-ENOMEM);
-            }
-            let entries = self.entries.entry(dir).or_default();
-            if entries.contains_key(name) {
-                report.error(format_args!(
-                    "directory {dir} duplicate name at inode {ino}"
-                ));
+            self.append(dir, ino, name, raw[7], report)?;
+        }
+        Ok(())
+    }
+
+    fn directories<D: BlockDevice>(
+        &mut self,
+        fs: &ExtFs<D>,
+        maps: &groups::Maps,
+        mut dirs: &[ExtInode],
+        report: &mut Report,
+    ) -> Result<(), i32> {
+        // Source trees have many small directories. Combine only consecutive
+        // validated pages, keeping directory parsing in inode order.
+        let mut pages = scan_buffer()?;
+        let typed = fs.sb.features.incompat & EXT2_FEATURE_INCOMPAT_FILETYPE != 0;
+        while let Some(dir) = dirs.first() {
+            let first = dir.direct(0);
+            let count = dirs
+                .iter()
+                .take(SCAN_BATCH)
+                .enumerate()
+                .take_while(|&(i, d)| {
+                    d.size == BLOCK_SIZE as u64
+                        && !d.uses_extents()
+                        && valid_data(fs, maps, d.direct(0))
+                        && d.direct(0) == first + i as u32
+                })
+                .count();
+            if count == 0 {
+                report.check_time()?;
+                let start = self.entries.len();
+                let read = self.directory(fs, maps, dir, report);
+                // Even an incomplete scan must fence earlier structural errors.
+                self.finish_directory(start, report)?;
+                read?;
+                dirs = &dirs[1..];
                 continue;
             }
-            entries.insert(name.to_vec(), ino);
-            let Some(node) = self.nodes.get_mut(&ino) else {
-                report.error(format_args!(
-                    "directory {dir} references unavailable inode {ino}"
-                ));
-                continue;
-            };
-            node.references += 1;
-            if has_type && raw[7] != 0 && raw[7] != node.file_type() {
-                report.error(format_args!("directory {dir} wrong type for inode {ino}"));
+            report.read_run(fs, first, &mut pages[..count])?;
+            for (d, page) in dirs[..count].iter().zip(&pages) {
+                let start = self.entries.len();
+                let read = self.directory_block(d.ino, page, typed, report);
+                self.finish_directory(start, report)?;
+                read?;
+                report.directories += 1;
             }
-            if node.file_type() == 2
-                && name != b"."
-                && name != b".."
-                && (ino == EXT_ROOT_INO || node.parent.replace(dir).is_some())
-            {
-                report.error(format_args!(
-                    "directory {ino} has an extra parent link in {dir}"
-                ));
-            }
+            dirs = &dirs[count..];
         }
         Ok(())
     }
@@ -245,10 +404,9 @@ impl Tree {
         if inode.uses_extents() {
             return Err(-EOPNOTSUPP);
         }
-        let valid = |b| b != 0 && b < fs.sb.blocks_count && maps.block(b) && !maps.metadata(b);
         let mut table = [0; BLOCK_SIZE];
         if blocks > DIRECT_LIMIT {
-            if !valid(inode.indirect()) {
+            if !valid_data(fs, maps, inode.indirect()) {
                 report.error(format_args!("directory {dir} invalid indirect block"));
                 return Ok(());
             }
@@ -261,7 +419,7 @@ impl Tree {
             } else {
                 r32(&table, (i - DIRECT_LIMIT) * 4)
             };
-            if !valid(b) {
+            if !valid_data(fs, maps, b) {
                 report.error(format_args!("directory {dir} invalid data block {b}"));
                 continue;
             }
@@ -275,11 +433,10 @@ impl Tree {
 
     fn validate(&mut self, report: &mut Report) -> Result<(), i32> {
         let mut work = Vec::new();
-        work.try_reserve_exact(self.entries.len())
+        work.try_reserve_exact(self.nodes.len())
             .map_err(|_| -ENOMEM)?;
         if let Some(root) = self
-            .nodes
-            .get_mut(&EXT_ROOT_INO)
+            .inode_mut(EXT_ROOT_INO)
             .filter(|node| node.file_type() == 2)
         {
             root.reached = true;
@@ -289,23 +446,31 @@ impl Tree {
             report.error(format_args!("missing or invalid root directory"));
         }
         // Iterative traversal handles disconnected cycles without recursion.
+        let mut visited = 0usize;
         while let Some(dir) = work.pop() {
-            let Some(entries) = self.entries.get(&dir) else {
-                continue;
-            };
-            for (name, ino) in entries {
+            for i in self.children(dir) {
+                let entry = self.entries[i];
+                let name = entry.name(&self.names);
+                if visited.is_multiple_of(4096) {
+                    report.check_time()?;
+                }
+                visited += 1;
                 if name == b"." || name == b".." {
                     continue;
                 }
-                if let Some(node) = self.nodes.get_mut(ino) {
+                if let Some(node) = self.inode_mut(entry.ino) {
                     if !node.reached && node.file_type() == 2 {
-                        work.push(*ino);
+                        work.push(entry.ino);
                     }
                     node.reached = true;
                 }
             }
         }
-        for (&ino, node) in &self.nodes {
+        for (i, node) in self.nodes.iter().enumerate() {
+            let ino = node.ino;
+            if i.is_multiple_of(4096) {
+                report.check_time()?;
+            }
             if !node.reached {
                 report.error(format_args!("inode {ino} unreachable from root"));
             }
@@ -328,6 +493,10 @@ impl Tree {
         }
         Ok(())
     }
+}
+
+fn valid_data<D: BlockDevice>(fs: &ExtFs<D>, maps: &groups::Maps, b: u32) -> bool {
+    b != 0 && b < fs.sb.blocks_count && maps.block(b) && !maps.metadata(b)
 }
 
 impl<D: BlockDevice> ExtFs<crate::CachedBlockDev<D>> {
@@ -366,14 +535,12 @@ impl<D: BlockDevice> ExtFs<D> {
         };
         match self.scan(&mut r, root) {
             Ok(()) => r.complete = true,
-            // Invalid geometry and failed I/O already include a precise diagnostic.
-            Err(e) if e == -EINVAL || e == -EIO => {}
+            // Geometry, I/O and explicit capacity limits have a precise diagnostic.
+            Err(e) if e == -EINVAL || e == -EIO || e == -ENOSPC => {}
             Err(e) if e == -ENOMEM => {
                 r.warn(format_args!("memory or filesystem size limit reached"))
             }
-            Err(e) if e == -ETIMEDOUT => {
-                r.warn(format_args!("time or metadata read limit reached"))
-            }
+            Err(e) if e == -ETIMEDOUT => r.warn(format_args!("scan deadline reached")),
             Err(e) if e == -EOPNOTSUPP => {
                 r.warn(format_args!("unsupported ext layout or feature flags"))
             }
@@ -398,31 +565,32 @@ impl<D: BlockDevice> ExtFs<D> {
         }
         let maps = groups::check(self, report)?;
         let mut tree = Tree::default();
+        tree.nodes
+            .try_reserve_exact(maps.allocated)
+            .map_err(|_| -ENOMEM)?;
         let mut dirs = Vec::new();
         inodes::scan(self, &maps, report, |inode, _| {
-            tree.nodes.insert(
-                inode.ino,
-                Node {
-                    mode: inode.mode,
-                    uid: inode.uid,
-                    gid: inode.gid,
-                    links_count: inode.links_count,
-                    ..Node::default()
-                },
-            );
+            tree.nodes.push(Node {
+                ino: inode.ino,
+                mode: inode.mode,
+                uid: inode.uid,
+                gid: inode.gid,
+                links_count: inode.links_count,
+                ..Node::default()
+            });
             if inode.mode as u32 & S_IFMT == S_IFDIR {
                 dirs.try_reserve(1).map_err(|_| -ENOMEM)?;
                 dirs.push(*inode);
             }
             Ok(())
         })?;
-        for dir in &dirs {
-            tree.directory(self, &maps, dir, report)?;
-        }
+        tree.directories(self, &maps, &dirs, report)?;
+        drop(dirs);
+        drop(maps);
         report.check_time()?;
         tree.validate(report)?;
         if root {
-            permissions::check(&tree, report);
+            permissions::check(&tree, report)?;
         }
         report.check_time()
     }
@@ -451,6 +619,64 @@ mod tests {
         fs.create_file("/etc/rc.sh", 0o644).unwrap();
         fs.write_file("/etc/rc.sh", 0, b"echo ready\n").unwrap();
         fs
+    }
+
+    #[test]
+    fn directory_index_keeps_first_cross_page_name_and_charges_duplicates() {
+        let mut tree = Tree {
+            scanned: MAX_ENTRIES - 4,
+            ..Tree::default()
+        };
+        for ino in [11, 4_000_001] {
+            tree.nodes.push(Node {
+                ino,
+                mode: S_IFREG as u16,
+                ..Node::default()
+            });
+        }
+        let mut report = Report::default();
+        for (ino, name) in [(11, b'z'), (4_000_001, b'a'), (4_000_001, b'z')] {
+            let mut block = [0; BLOCK_SIZE];
+            w32(&mut block, 0, ino);
+            w16(&mut block, 4, BLOCK_SIZE as u16);
+            block[6..9].copy_from_slice(&[1, 1, name]);
+            tree.directory_block(2, &block, true, &mut report).unwrap();
+        }
+        tree.finish_directory(0, &mut report).unwrap();
+        assert_eq!(report.errors, 1);
+        assert!(report.details.contains("duplicate name"));
+        assert_eq!(tree.entry(2, b"z"), Some(11));
+        assert_eq!(tree.entry(2, b"a"), Some(4_000_001));
+        assert_eq!(tree.inode(4_000_001).unwrap().references, 1);
+        assert!(tree.inode(12).is_none());
+
+        // Reusing the name in a different directory is valid. Even after
+        // compaction the discarded duplicate still counts toward the limit.
+        let start = tree.entries.len();
+        tree.append(9, 4_000_001, b"z", 1, &mut report).unwrap();
+        tree.finish_directory(start, &mut report).unwrap();
+        assert_eq!(tree.entry(9, b"z"), Some(4_000_001));
+        assert_eq!(tree.entry(9, b"a"), None);
+        assert_eq!(tree.entry(5, b"z"), None);
+        assert_eq!(tree.inode(4_000_001).unwrap().references, 2);
+        assert_eq!(tree.append(9, 11, b"x", 1, &mut report), Err(-ENOSPC));
+        assert_eq!((report.errors, report.warnings), (1, 1));
+        assert_eq!((tree.entries.len(), tree.names.len()), (3, 4));
+    }
+
+    #[test]
+    fn name_arena_accepts_the_last_byte_and_rejects_the_next_entry() {
+        let mut tree = Tree {
+            names: vec![0; MAX_NAME_BYTES - 255],
+            ..Tree::default()
+        };
+        let mut report = Report::default();
+        let name = [0xff; 255];
+        tree.append(2, 11, &name, 1, &mut report).unwrap();
+        assert_eq!(tree.entry(2, &name), Some(11));
+        assert_eq!(tree.append(2, 12, b"x", 1, &mut report), Err(-ENOSPC));
+        assert_eq!((tree.entries.len(), tree.names.len()), (1, MAX_NAME_BYTES));
+        assert_eq!((report.errors, report.warnings), (0, 1));
     }
 
     #[test]
@@ -539,6 +765,32 @@ mod tests {
         assert_eq!(r.status(), "incomplete");
         assert_eq!((r.errors, r.warnings), (1, 0), "{r}");
         assert!(r.details.contains("group 0 metadata"));
+    }
+
+    #[test]
+    fn scan_run_charges_each_block_and_respects_the_deadline() {
+        let fs = fixture();
+        let mut pages = [[0; BLOCK_SIZE]; 2];
+        let mut report = Report {
+            reads: MAX_READS - 2,
+            ..Report::default()
+        };
+        report.read_run(&fs, 0, &mut pages).unwrap();
+        assert_eq!(report.reads, MAX_READS);
+        assert_eq!(report.read_run(&fs, 0, &mut pages), Err(-ENOSPC));
+        assert_eq!(
+            (report.reads, report.errors, report.warnings),
+            (MAX_READS, 0, 1)
+        );
+        assert!(report.details.contains("metadata block limit"));
+        report.reads = 5;
+        report.deadline = Some((|| 1, 1));
+        assert_eq!(report.read_run(&fs, 0, &mut pages), Err(-ETIMEDOUT));
+        assert_eq!(report.reads, 5);
+        report.deadline = None;
+        let last = fs.sb.blocks_count - 1;
+        assert_eq!(report.read_run(&fs, last, &mut pages), Err(-EINVAL));
+        assert_eq!((report.reads, report.errors), (5, 1));
     }
 
     #[test]

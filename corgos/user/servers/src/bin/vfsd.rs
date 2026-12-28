@@ -3492,7 +3492,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut proc_tables = BTreeMap::new();
     let audit = if let Some(fs) = ext2.as_ref() {
         let start = sys::clock_ns();
-        let report = fs.check_and_protect_root(Some((sys::clock_ns, start.saturating_add(3_000_000_000))));
+        let report = fs.check_and_protect_root(Some((sys::clock_ns, start.saturating_add(10_000_000_000))));
         let ms = sys::clock_ns().saturating_sub(start) / 1_000_000;
         let mut audit = format!("{report}elapsed_ms={ms} mode=read-only\n");
         if fs.device().is_read_only() {
