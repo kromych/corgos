@@ -7,7 +7,11 @@ CorgOS is an upper-half Rust microkernel operating system with POSIX userspace a
 Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
 
 <details>
-<summary>Desktop, hardware, console and game screenshots</summary>
+<summary>Video calls, desktop, hardware, console and game screenshots</summary>
+
+![Both ends of a Snout video call with a corgi in daylight on one console and a corgi at night on the other](docs/screenshots/snout.png)
+
+Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-way-video). Simulated cameras sent 320×240 MJPEG frames over TLS 1.3. Each console measured 30 fps at the time of capture.
 
 ![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
 

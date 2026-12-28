@@ -75,6 +75,10 @@ This creates a private P-256 key file with mode `0600`. Repeating the command di
 
 ### Two-way video
 
+![Snout showing the remote video on each console, with frame rate and hang-up controls](screenshots/snout.png)
+
+The two consoles above show the same call from opposite ends. For this capture, the simulated cameras in the [host test](../corgos/gfx/tests/snout/video.rs) sent day and night scenes made from the CorgOS mascot in place of the usual grayscale patterns. Each side received 90 frames over TLS 1.3. The counters show the latest measured rate on the host. USB cameras and network conditions affect the rate on hardware.
+
 On the answering console, replace `CALLER_PIN` with the caller's fingerprint. Choose an available TCP port from 1024 through 65535.
 
 ```sh
