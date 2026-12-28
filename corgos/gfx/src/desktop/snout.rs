@@ -327,7 +327,7 @@ pub(super) fn draw(state: &Snout, pal: &ThemePalette, r: Rect, canvas: &mut Canv
     let live = state.active();
     let ready = state.jpeg().is_some();
     let labels = if state.matrix.is_some() {
-        ["Join [Enter]", "Back [Esc]", "", ""]
+        ["Join [Enter]", "Back [Esc]", "", "Mode [F2]"]
     } else if state.lan_peer.is_some() {
         ["Call [C]", "Answer [A]", "Back [Esc]", ""]
     } else {

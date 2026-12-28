@@ -50,6 +50,7 @@ import run as corgos_run  # noqa: E402
 
 SECTOR = 512
 ISO_SECTOR = 2048
+DEFAULT_ROOTFS_MIB = 52
 USB_ROOT_GUID = "11111111-2222-4333-8444-555555550002"
 
 
@@ -610,7 +611,7 @@ def build_media(
     out_dir: Path,
     x86_v2: bool = False,
     skip_build: bool = False,
-    rootfs_mib: int = 44,
+    rootfs_mib: int = DEFAULT_ROOTFS_MIB,
     esp_mib: int = 48,
     rc_cmd: str | None = None,
     ram_usb: bool = False,
@@ -767,7 +768,7 @@ def main() -> int:
                     action="store_true", help="Omit the separately licensed x86-64 Ethernet and Wi-Fi files")
     ap.add_argument("--iwl8265-probe", action="store_true", help="Enable the experimental 8265 probe in RAM trial B only")
     ap.add_argument("--iwl8265-station", action="store_true", help="Enable the experimental 8265 station in RAM trial B only")
-    ap.add_argument("--rootfs-mib", type=int, default=44, help="Root ext2 filesystem size in MiB")
+    ap.add_argument("--rootfs-mib", type=int, default=DEFAULT_ROOTFS_MIB, help="Root ext2 filesystem size in MiB")
     ap.add_argument("--esp-mib", type=int, default=48, help="Minimum FAT32 ESP size in MiB")
     ap.add_argument("--rc-cmd", type=str, default=None, help="Optional /etc/rc.sh command for automated boot testing")
     ap.add_argument("--skip-build", action="store_true", help="Skip cargo builds and reuse existing target binaries")

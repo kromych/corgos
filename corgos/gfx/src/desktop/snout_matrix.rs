@@ -1,13 +1,14 @@
 //! The desktop only collects the server and room. Matrix reads the private
 //! file, identifies participants and asks for consent on the local console.
 use super::*;
-use corgos_abi::input::{KEY_ENTER, KEY_TAB};
+use corgos_abi::input::{KEY_ENTER, KEY_F2, KEY_TAB};
 
 #[derive(Default)]
 pub(super) struct Form {
     server: String,
     room: String,
     editing_room: bool,
+    transport_only: bool,
 }
 
 pub(super) fn button(r: Rect) -> Rect {
@@ -37,6 +38,7 @@ impl Snout {
         };
         self.message.clear();
         match ev.code {
+            KEY_F2 => form.transport_only = !form.transport_only,
             KEY_TAB => form.editing_room = !form.editing_room,
             KEY_ENTER if form.editing_room => self.submit_matrix(actions),
             KEY_ENTER => form.editing_room = true,
@@ -72,6 +74,10 @@ impl Snout {
         } else if back.contains(x, y) {
             self.stop("");
         } else if let Some(form) = &mut self.matrix {
+            if button(r).contains(x, y) {
+                form.transport_only = !form.transport_only;
+                return;
+            }
             let [server, room] = fields(area(r));
             if server.contains(x, y) || room.contains(x, y) {
                 form.editing_room = room.contains(x, y);
@@ -90,6 +96,7 @@ impl Snout {
             form.editing_room = true;
         } else {
             actions.push(DesktopAction::SnoutMatrix {
+                protected: !form.transport_only,
                 server: core::mem::take(&mut form.server),
                 room: core::mem::take(&mut form.room),
             });
@@ -110,8 +117,16 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, area: Rect, pal: &ThemePalette, form
     centered(
         canvas,
         Rect::new(area.x, server.y - 40, area.w, 16),
-        "Media server can access this call",
-        pal.muted,
+        if form.transport_only {
+            "Media server can access this call"
+        } else {
+            "Require end-to-end encryption and verified device"
+        },
+        if form.transport_only {
+            pal.red
+        } else {
+            pal.muted
+        },
     );
     for (field, label, placeholder, value, active) in [
         (
@@ -151,7 +166,11 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, area: Rect, pal: &ThemePalette, form
     centered(
         canvas,
         Rect::new(area.x, room.y2() + 10, area.w, 16),
-        "Use a private device token in ~/matrix.token",
+        if form.transport_only {
+            "Use a private device token in ~/matrix.token"
+        } else {
+            "Use the dedicated device in ~/matrix"
+        },
         pal.muted,
     );
 }

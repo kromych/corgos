@@ -168,7 +168,7 @@ fn lan_form_stops_preview_and_requires_an_explicit_operation_and_peer() {
 }
 
 #[test]
-fn matrix_handoff_releases_camera_and_only_passes_server_and_room() {
+fn matrix_handoff_releases_camera_and_requires_protection_by_default() {
     let (mut shell, r) = launch();
     let key = |c: u8| InputEvent::key(c as u16, c, 0, true);
     let (go, back, _) = buttons(r);
@@ -189,11 +189,27 @@ fn matrix_handoff_releases_camera_and_only_passes_server_and_room() {
     assert_eq!(
         shell.handle_input(key(b'\n'), 120),
         [DesktopAction::SnoutMatrix {
+            protected: true,
             server: "matrix.example.org:8448".into(),
             room: "!room:example.org".into()
         }]
     );
     assert!(shell.snout.matrix.is_none() && !shell.snout.active());
+    shell.handle_input(key(b'm'), 125);
+    assert_eq!(render(&shell), form);
+    assert!(click(&mut shell, matrix::button(r)).is_empty());
+    assert_ne!(render(&shell), form);
+    for &c in b"example.org\t!room:test" {
+        shell.handle_input(key(c), 126);
+    }
+    assert_eq!(
+        click(&mut shell, go),
+        [DesktopAction::SnoutMatrix {
+            protected: false,
+            server: "example.org".into(),
+            room: "!room:test".into()
+        }]
+    );
     shell.handle_input(key(b'm'), 130);
     assert!(shell.snout.matrix.is_some());
     assert!(click(&mut shell, back).is_empty());

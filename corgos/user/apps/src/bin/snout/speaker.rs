@@ -55,6 +55,11 @@ impl Speaker {
         if self.failed || now < self.check {
             return Ok(());
         }
+        // A status IPC cannot make progress with no packets ready. The
+        // cached sample clock still tells us when to check for a drain.
+        if !buffer.has_pending() && self.queued_at(now) != 0 {
+            return Ok(());
+        }
         self.check = now + 5;
         if let Some(sink) = &mut self.stream {
             let status = sink.status()?;
@@ -122,10 +127,14 @@ impl Speaker {
             posix::pprintln!("snout: audio output unavailable, continuing with video");
         }
     }
-    pub fn delay(&self, rx: &Receiver, now: u64) -> u64 {
+    fn queued_at(&self, now: u64) -> usize {
         let Some(s) = self.status else { return 0 };
         let elapsed = now.saturating_sub(s.sample_ns / 1_000_000).min(120) as usize;
-        let queued = s.queued_frames.saturating_sub(elapsed * 48);
+        s.queued_frames.saturating_sub(elapsed * 48)
+    }
+
+    pub fn delay(&self, rx: &Receiver, now: u64) -> u64 {
+        let queued = self.queued_at(now);
         if queued == 0 {
             0
         } else {

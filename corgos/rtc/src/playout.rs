@@ -161,6 +161,19 @@ impl Buffer {
                 return None;
             }
             let gap = front.timestamp.wrapping_sub(cursor.timestamp);
+            if dtx && gap <= MAX_GAP && gap != 0 && queued.is_some_and(|n| n != 0) {
+                // Preserve short silences in a running stream. Do not use
+                // packet loss concealment to repeat speech during DTX.
+                self.pcm[..gap as usize * opus::CHANNELS].fill(0);
+                self.cursor = Some(Cursor {
+                    seq: front.seq,
+                    timestamp: front.timestamp,
+                    due: due.saturating_add(gap as u64),
+                });
+                self.expected = None;
+                self.stats.dtx += 1;
+                return Some(gap as usize);
+            }
             if !dtx && gap != 0 && gap <= MAX_GAP && gap.is_multiple_of(120) {
                 // Allow reordering until close to playout. With a hardware
                 // queue leave two 20 ms periods for the next pump.
@@ -215,6 +228,10 @@ impl Buffer {
         self.cursor
             .as_ref()
             .map(|c| c.timestamp.wrapping_sub(buffered as u32))
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.offset != self.end || !self.packets.is_empty()
     }
 
     /// Return at most 20 ms of interleaved stereo. Call when the audio
@@ -310,9 +327,14 @@ mod tests {
         assert!(b.pop_for_sink(1_600, 0).is_some());
         assert_eq!(b.stats.dtx, 1);
         assert!(b.push(1, resumed + 1920, SILENCE, 1_600));
-        assert!(b.pop_for_sink(1_601, 912).is_some());
+        let gap = b.pop_for_sink(1_601, 912).unwrap();
+        assert_eq!(gap.len(), BLOCK);
+        assert!(gap.iter().all(|&v| v == 0));
         assert_eq!(b.stats.dtx, 2);
         assert_eq!(b.stats.concealed, 0);
+        assert!(b.has_pending());
+        assert!(b.pop_for_sink(1_601, 1872).is_some());
+        assert!(!b.has_pending());
         assert!(b.push(3, resumed + 3840, SILENCE, 1_620));
         assert!(b.pop_for_sink(1_620, 3 * 960).is_none());
         assert!(b.pop_for_sink(1_645, 1680).is_some());
