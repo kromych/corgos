@@ -28,11 +28,22 @@ class FirmwareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x86-64"):
             media.build_media("aarch64", Path("."), iwl8265_probe=True, recovery_slot=Path("."))
 
-    def test_notice_required_even_with_all_binaries(self):
+    def test_bluetooth_bundle(self):
+        files = wifi.load()
+        expected = {f"intel/ibt-{revision}.{ext}" for revision in ("11-5", "12-16") for ext in ("sfi", "ddc")}
+        expected.update(f"qca/{kind}_usb_{rom:08x}.bin"
+                        for rom in (0x200, 0x201, 0x300, 0x302) for kind in ("nvm", "rampatch"))
+        expected.add("qca/NOTICE.txt")
+        self.assertEqual(expected, {name for name in files if name.startswith(("intel/", "qca/"))})
+        self.assertTrue({"LICENCE.ibt_firmware", "LICENSE.QualcommAtheros_ath10k", "bluetooth.json"} <= files.keys())
+
+    def test_modified_missing_and_linked_inputs_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp).resolve() / "input"
             shutil.copytree(wifi.SOURCE, source)
-            for name in ("LICENSE.r8169", f"{wifi.QCA}/notice_ath10k_firmware-6.txt",
+            for name in ("bluetooth.json", "LICENCE.ibt_firmware", "LICENSE.QualcommAtheros_ath10k",
+                         "qca/NOTICE.txt", "intel/ibt-12-16.sfi", "qca/nvm_usb_00000302.bin",
+                         "LICENSE.r8169", f"{wifi.QCA}/notice_ath10k_firmware-6.txt",
                          f"{wifi.QCA9377}/notice_ath10k_firmware-6.txt"):
                 with self.subTest(name=name):
                     notice = source / name

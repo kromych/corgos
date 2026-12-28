@@ -19,3 +19,11 @@ __pycache__/
 !/vendor/firmware/ath10k/QCA6174/hw3.0/board-2.bin
 !/vendor/firmware/ath10k/QCA9377/hw1.0/firmware-6.bin
 !/vendor/firmware/ath10k/QCA9377/hw1.0/board-2.bin
+!/vendor/firmware/qca/nvm_usb_00000200.bin
+!/vendor/firmware/qca/nvm_usb_00000201.bin
+!/vendor/firmware/qca/nvm_usb_00000300.bin
+!/vendor/firmware/qca/nvm_usb_00000302.bin
+!/vendor/firmware/qca/rampatch_usb_00000200.bin
+!/vendor/firmware/qca/rampatch_usb_00000201.bin
+!/vendor/firmware/qca/rampatch_usb_00000300.bin
+!/vendor/firmware/qca/rampatch_usb_00000302.bin

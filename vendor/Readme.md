@@ -47,6 +47,19 @@ The [XPS 8930](../docs/xps_8930_bringup.md) uses the PCIe QCA9377 API 6 image an
 
 Keep the binaries unchanged and distribute the notices with them. The Qualcomm Atheros files are for use only with Qualcomm Atheros chipsets. The builder and commit gate verify each size and SHA-256 in [wifi_firmware.py](../tools/wifi_firmware.py). When updating a release, check the notices as well as the binaries and run the host Wi-Fi and Live installation tests. The 8265 driver also checks its specific release before DMA.
 
+### USB Bluetooth firmware
+
+[bluetooth.json](firmware/bluetooth.json) records the upstream release, paths, byte counts and SHA-256 digests of the Bluetooth files, including the shared Qualcomm Atheros license. The x86-64 Live builder verifies the manifest before reading any of its paths. It installs the manifest, firmware and notices in `/lib/firmware` unless `--no-network-firmware` is set. ARM images omit this bundle.
+
+| USB device | Required controller information | Files relative to `firmware/` | Terms |
+| --- | --- | --- | --- |
+| [ThinkPad X1 Carbon Gen 6](../docs/x1_carbon_gen6_bringup.md), `8087:0a2b` | Intel platform `0x37`, variant and device revision `11/5` or `12/16` in decimal | Matching `intel/ibt-11-5` or `intel/ibt-12-16` pair with `.sfi` and `.ddc` extensions | [Intel Bluetooth](firmware/LICENCE.ibt_firmware) |
+| [Dell XPS 13 9370](../docs/xps_9370_bringup.md), `0489:e0a2` | QCA Rome with standard NVM and ROM `00000200`, `00000201`, `00000300` or `00000302` in hex | `qca/rampatch_usb_<ROM>.bin` and `qca/nvm_usb_<ROM>.bin` | [Qualcomm Atheros](firmware/LICENSE.QualcommAtheros_ath10k) and [Bluetooth notices](firmware/qca/NOTICE.txt) |
+
+Only the USB IDs have been observed on these machines. The [selector](../corgos/usb/src/bt_firmware.rs) requires a single matching revision report. It returns no files for unknown revisions, ambiguous reports or boards that need regional or board-specific configuration. It does not load firmware. The [Intel](https://codebrowser.dev/linux/linux/drivers/bluetooth/btintel.c.html#2035) and [QCA](https://codebrowser.dev/linux/linux/drivers/bluetooth/btusb.c.html#3297) driver references describe the revision fields.
+
+For updates, take each file unmodified from the same path in the pinned linux-firmware release. Check WHENCE, include all required notices, refresh the manifest and pin its byte count and SHA-256 in [wifi_firmware.py](../tools/wifi_firmware.py). Run `python3 tools/test_wifi_firmware.py` and `cargo test --frozen -p corgos_usb bt_firmware` offline. The [Live installation test](../tools/test_live_install.py) checks file ownership, permissions and digests on the Live and installed systems.
+
 ## Snout media libraries
 
 Snout builds freestanding C sources with Clang and archives the objects with LLVM's `llvm-ar` (the Rust `llvm-tools` component) or the system archiver. Builds and tests work offline. The compressed files in [rtc](rtc/) contain source and headers only. Each upstream notice is distributed alongside the bundle and copied into `/usr/share/licenses/corgos/` in boot images.
