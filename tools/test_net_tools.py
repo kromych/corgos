@@ -82,17 +82,17 @@ def dns(guest):
 
 
 def downloads(guest):
-    # Drop one transfer. The next peer either honors the Range request or
-    # sends a complete, shorter file. A later bad digest must keep that file.
+    # Interrupt the first response after a prefix longer than the replacement.
     original = b"old file with a longer prefix\n"
     updated = b"updated\n"
+    prefix = 16
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(15)
         url = f"http://10.0.2.2:{listener.getsockname()[1]}/note"
 
-        def reply(body, length, start=0, resume=False):
+        def reply(data, *, cut=False, partial=False, ignore_range=False, etag=None, if_range=None):
             with listener.accept()[0] as conn:
                 conn.settimeout(5)
                 request = b""
@@ -101,37 +101,51 @@ def downloads(guest):
                     if not part or len(request) > 8192:
                         raise RuntimeError("incomplete download request")
                     request += part
-                if start and f"range: bytes={start}-".encode() not in request.lower():
-                    raise RuntimeError(f"missing range request: {request!r}")
+                headers = [line.partition(b":") for line in request.split(b"\r\n")[1:]]
+                offset = f"bytes={prefix}-" if partial or ignore_range else None
+                for key, expected in [(b"range", offset), (b"if-range", if_range)]:
+                    values = [v.strip() for k, _, v in headers if k.lower() == key]
+                    if values != ([expected.encode()] if expected else []):
+                        raise RuntimeError(f"expected {key!r} = {expected!r}, got {request!r}")
                 status = "200 OK"
-                if resume:
-                    status = f"206 Partial Content\r\nContent-Range: bytes {start}-{length-1}/{length}"
-                    length -= start
-                conn.sendall((f"HTTP/1.1 {status}\r\nContent-Length: {length}\r\n"
-                              "Connection: close\r\n\r\n").encode() + body)
+                if partial:
+                    status = f"206 Partial Content\r\nContent-Range: bytes {prefix}-{len(data)-1}/{len(data)}"
+                    data = data[prefix:]
+                tag = f"ETag: {etag}\r\n" if etag else ""
+                header = f"HTTP/1.1 {status}\r\n{tag}Content-Length: {len(data)}\r\nConnection: close\r\n\r\n"
+                conn.sendall(header.encode() + (data[:prefix] if cut else data))
 
         guest.send(f"pkgget --fetch {url} -o note.txt --sha256")
         if b"--sha256 requires one value" not in guest.expect(guest.prompt):
             raise RuntimeError("a missing digest must fail before connecting")
-        for mode, expected in [("resume", original), ("restart", updated), ("bad digest", updated)]:
+        for mode, expected, pinned in [
+            ("resume", original, True), ("restart", updated, True), ("bad digest", updated, True),
+            ("missing ETag", updated, False), ("same ETag", original, False), ("changed ETag", updated, False),
+        ]:
             digest = hashlib.sha256(expected).hexdigest()
-            guest.send(f"pkgget --fetch {url} -o note.txt --sha256 {digest}")
+            option = f" --sha256 {digest}" if pinned else ""
+            guest.send(f"pkgget --fetch {url} -o note.txt{option}")
             if mode == "bad digest":
-                reply(original, len(original))
+                reply(original)
                 marker = b"ERROR SHA-256 mismatch"
             else:
-                prefix = 16
-                reply(original[:prefix], len(original))
-                if mode == "resume":
-                    reply(original[prefix:], len(original), prefix, True)
+                tag = '"Version-A"' if mode in ("same ETag", "changed ETag") else None
+                reply(original, cut=True, etag=tag)
+                if mode == "restart":
+                    reply(updated, ignore_range=True)
+                elif mode == "missing ETag":
+                    reply(updated)
+                elif mode == "changed ETag":
+                    reply(original.upper(), partial=True, if_range=tag, etag='"Version-B"')
+                    reply(updated)
                 else:
-                    reply(updated, len(updated), prefix)
+                    reply(original, partial=True, if_range=tag, etag=tag)
                 marker = b"[pkgget] Saved"
             out = guest.expect(guest.prompt, 15)
             if marker not in out:
                 raise RuntimeError(f"{mode}: {out[-800:]!r}")
-            guest.send("cat note.txt")
-            if expected.strip() not in guest.expect(guest.prompt).splitlines():
+            guest.send("pkgget --sha256-file note.txt")
+            if f"{digest}  note.txt ({len(expected)} bytes,".encode() not in guest.expect(guest.prompt):
                 raise RuntimeError(f"{mode}: published incorrect bytes")
             print(f"pkgget {mode} passed", flush=True)
 

@@ -15,6 +15,7 @@ struct MemBlockDev {
     reads: Cell<usize>,
     writes: usize,
     unreadable: Cell<Option<u32>>,
+    fail_write: Cell<Option<u32>>,
 }
 
 impl MemBlockDev {
@@ -91,6 +92,7 @@ impl MemBlockDev {
             reads: Cell::new(0),
             writes: 0,
             unreadable: Cell::new(None),
+            fail_write: Cell::new(None),
         }
     }
 }
@@ -109,10 +111,38 @@ impl BlockDevice for MemBlockDev {
         Ok(())
     }
     fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
+        if self.fail_write.get() == Some(blk_num) {
+            self.fail_write.set(None);
+            return Err(-EIO);
+        }
         self.writes += 1;
         let b = self.blocks.get_mut(blk_num as usize).ok_or(-EIO)?;
         b.copy_from_slice(src);
         Ok(())
+    }
+}
+
+#[test]
+fn failed_shrink_cannot_reallocate_live_blocks() {
+    for keep in [0, BLOCK_SIZE] {
+        let mut fs = ExtFs::mount(MemBlockDev::format_ext2(128)).unwrap();
+        fs.create_file("/a", 0o600).unwrap();
+        fs.create_file("/b", 0o600).unwrap();
+        let old = [0xa5; BLOCK_SIZE * 2];
+        fs.write_file("/a", 0, &old).unwrap();
+        let free = fs.free_blocks();
+        fs.device().fail_write.set(Some(4)); // First inode table block.
+        assert_eq!(fs.truncate_to("/a", keep as u64), Err(-EIO));
+        assert!(fs.device().fail_write.get().is_none());
+        let write = fs.write_file("/b", 0, &[0x11; BLOCK_SIZE]);
+        if keep == 0 {
+            assert_eq!(write, Ok(BLOCK_SIZE));
+            assert_eq!(fs.free_blocks(), free - 1);
+        } else {
+            assert_eq!(write, Err(-EIO));
+            assert_eq!(fs.create_file("/c", 0o600), Err(-EIO));
+        }
+        assert_eq!(fs.read_file("/a", 0, old.len()).unwrap(), old);
     }
 }
 
@@ -137,7 +167,7 @@ fn checkout_reuses_path_inodes() {
 
     // Count requests at the cache boundary, including hits. A negative lookup,
     // creation, partial write and stat used to cost 107 block reads. Four
-    // walks need 14 + 14 + 15 + 15 reads, plus 12 for the mutations.
+    // walks need 14 + 14 + 15 + 15 reads, plus 11 for the mutations.
     let path = format!("{dir}/added.h");
     fs.device().reads.set(0);
     let writes = fs.device().writes;
@@ -147,8 +177,8 @@ fn checkout_reuses_path_inodes() {
     assert_eq!(fs.stat_path(&path).unwrap().st_ino, ino as u64);
     let reads = fs.device().reads.get();
     let writes = fs.device().writes - writes;
-    assert!(reads <= 70, "{reads} reads");
-    assert_eq!(writes, 11);
+    assert!(reads <= 69, "{reads} reads");
+    assert_eq!(writes, 10);
 
     // Finding a name in block zero must not hide an error later in the directory.
     let before = fs.device().writes;

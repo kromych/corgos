@@ -175,165 +175,98 @@ fn flush_write_buf(fd: i32, wbuf: &mut Vec<u8>) -> Result<(), HttpError> {
     Ok(())
 }
 
-fn download_to_file(url: &str, dst_path: &str, file: &PendingFile, tls_opts: &TlsClientOpts) -> Result<u64, HttpError> {
+fn download_to_file(
+    url: &str,
+    dst_path: &str,
+    file: &PendingFile,
+    tls_opts: &TlsClientOpts,
+    check_digest: bool,
+) -> Result<u64, HttpError> {
+    use corgos_net::http::download::{Download, Event};
     const WRITE_CHUNK: usize = 262_144;
+    const LOG_INTERVAL: u64 = 32 * 1024 * 1024;
     let tag = dst_path.rsplit('/').next().unwrap_or(dst_path);
-    let mut last_err = HttpError::IoError;
-    let mut resume_from = 0u64;
-    let mut total_expected: Option<u64> = None;
-    let start_ns = sys::clock_ns();
-    let mut last_log_ns = start_ns;
-    let mut next_log_bytes = 32u64 * 1024 * 1024;
-    let mut wbuf: Vec<u8> = Vec::with_capacity(WRITE_CHUNK);
-
-    // Keep the same staging file across retries. Its position always
-    // equals the successfully written prefix at the next Range request.
     let fd = file.fd();
-    for attempt in 1..=10u32 {
-        struct AttemptState {
-            cur_bytes: u64,
-            total_expected: Option<u64>,
-            last_log_ns: u64,
-            next_log_bytes: u64,
-            wbuf: Vec<u8>,
-        }
-        let state = core::cell::RefCell::new(AttemptState {
-            cur_bytes: resume_from,
-            total_expected,
-            last_log_ns,
-            next_log_bytes,
-            wbuf: core::mem::take(&mut wbuf),
-        });
-        state.borrow_mut().wbuf.clear();
-
-        let mut conn = Connector;
-        let res = http_get_stream_with_options(
-            &mut conn,
-            url,
-            current_unix_secs(),
-            Some(&tls_opts.store),
-            tls_opts.verify_mode,
-            resume_from,
-            &[],
-            |status, full_len, resumed| {
-                let mut st = state.borrow_mut();
-                st.total_expected = full_len;
-                if resume_from > 0 && !resumed {
-                    // Server ignored Range and replied 200 OK: rewind file to 0.
-                    pprintln!("[pkgget:{tag}] Server replied HTTP {status} (no Range); restarting from 0");
-                    if posix::truncate(file.temp_path(), 0) < 0 || posix::lseek(fd, 0, SEEK_SET) != 0 {
-                        return Err(HttpError::CallbackFailed);
+    let mut download = Download::default();
+    let mut wbuf = Vec::with_capacity(WRITE_CHUNK);
+    let start = sys::clock_ns();
+    let mut last_log = start;
+    let mut next_log = LOG_INTERVAL;
+    let mut expected = None;
+    let mut written = 0u64;
+    for attempt in 1..=10 {
+        let result = download.attempt(
+            &mut Connector, url, current_unix_secs(), Some(&tls_opts.store),
+            tls_opts.verify_mode, check_digest,
+            |event| {
+                match event {
+                    Event::Begin { offset, total } => {
+                        expected = total;
+                        if offset != 0 {
+                            pprintln!("[pkgget:{tag}] Resumed HTTP 206 at {offset} bytes");
+                        } else if written != 0 {
+                            pprintln!("[pkgget:{tag}] Restarting from 0");
+                            if posix::truncate(file.temp_path(), 0) < 0 || posix::lseek(fd, 0, SEEK_SET) != 0 {
+                                return Err(HttpError::CallbackFailed);
+                            }
+                            written = 0;
+                            next_log = LOG_INTERVAL;
+                        } else if let Some(len) = total {
+                            pprintln!("[pkgget:{tag}] HTTP 200: total={len} bytes");
+                        }
                     }
-                    st.cur_bytes = 0;
-                    st.next_log_bytes = 32 * 1024 * 1024;
-                } else if resumed {
-                    pprintln!(
-                        "[pkgget:{tag}] Resumed HTTP 206 at {} MiB / {} MiB",
-                        resume_from >> 20,
-                        full_len.unwrap_or(0) >> 20
-                    );
-                } else if let Some(fl) = full_len {
-                    pprintln!(
-                        "[pkgget:{tag}] HTTP {status}: total={} bytes ({} MiB)",
-                        fl,
-                        fl >> 20
-                    );
-                }
-                Ok(())
-            },
-            |chunk| {
-                let mut st = state.borrow_mut();
-                let mut off = 0usize;
-                while off < chunk.len() {
-                    let space = WRITE_CHUNK - st.wbuf.len();
-                    let take = space.min(chunk.len() - off);
-                    st.wbuf.extend_from_slice(&chunk[off..off + take]);
-                    off += take;
-                    if st.wbuf.len() == WRITE_CHUNK {
-                        flush_write_buf(fd, &mut st.wbuf)?;
+                    Event::Data(mut chunk) => {
+                        written += chunk.len() as u64;
+                        while !chunk.is_empty() {
+                            let take = (WRITE_CHUNK - wbuf.len()).min(chunk.len());
+                            wbuf.extend_from_slice(&chunk[..take]);
+                            chunk = &chunk[take..];
+                            if wbuf.len() == WRITE_CHUNK {
+                                flush_write_buf(fd, &mut wbuf)?;
+                            }
+                        }
+                        let now = sys::clock_ns();
+                        if written >= next_log || now.saturating_sub(last_log) >= 5_000_000_000 {
+                            let ms = (now.saturating_sub(start) / 1_000_000).max(1);
+                            let rate = written.saturating_mul(1000) / ms / 1024;
+                            if let Some(len) = expected.filter(|&n| n > 0) {
+                                let pct = written.saturating_mul(100) / len;
+                                pprintln!("[pkgget:{tag}] {} / {} MiB ({pct}%) @ {rate} KiB/s", written >> 20, len >> 20);
+                            } else {
+                                pprintln!("[pkgget:{tag}] {} MiB @ {rate} KiB/s", written >> 20);
+                            }
+                            last_log = now;
+                            next_log = written.saturating_add(LOG_INTERVAL);
+                        }
                     }
-                }
-                st.cur_bytes += chunk.len() as u64;
-                let now = sys::clock_ns();
-                if st.cur_bytes >= st.next_log_bytes || now.saturating_sub(st.last_log_ns) >= 5_000_000_000 {
-                    let elapsed_ms = (now.saturating_sub(start_ns) / 1_000_000).max(1);
-                    let kib_s = (st.cur_bytes / 1024).saturating_mul(1000) / elapsed_ms;
-                    if let Some(tot) = st.total_expected.filter(|&t| t > 0) {
-                        let pct = (st.cur_bytes.saturating_mul(100)) / tot;
-                        pprintln!(
-                            "[pkgget:{tag}] {} / {} MiB ({pct}%) @ {}.{:02} MiB/s",
-                            st.cur_bytes >> 20,
-                            tot >> 20,
-                            kib_s / 1024,
-                            ((kib_s % 1024) * 100) / 1024
-                        );
-                    } else {
-                        pprintln!(
-                            "[pkgget:{tag}] {} MiB @ {}.{:02} MiB/s",
-                            st.cur_bytes >> 20,
-                            kib_s / 1024,
-                            ((kib_s % 1024) * 100) / 1024
-                        );
-                    }
-                    st.last_log_ns = now;
-                    st.next_log_bytes = st.cur_bytes.saturating_add(32 * 1024 * 1024);
                 }
                 Ok(())
             },
         );
-        let mut st = state.into_inner();
-        // Even an interrupted network transfer can have buffered data.
-        // Never retry a failed disk write or seek past unpersisted bytes.
-        if matches!(res, Err(HttpError::CallbackFailed)) {
+        // Never retry a partial disk write. Flush the accepted prefix even
+        // after a transport error before asking for another byte range.
+        if matches!(result, Err(HttpError::CallbackFailed)) {
             return Err(HttpError::CallbackFailed);
         }
-        flush_write_buf(fd, &mut st.wbuf)?;
-        let cur_bytes = st.cur_bytes;
-        total_expected = st.total_expected;
-        last_log_ns = st.last_log_ns;
-        next_log_bytes = st.next_log_bytes;
-        wbuf = st.wbuf;
-
-        match res {
-            Ok(m) if (200..300).contains(&m.status) => {
-                let elapsed_ms = (sys::clock_ns().saturating_sub(start_ns) / 1_000_000).max(1);
-                let kib_s = (cur_bytes / 1024).saturating_mul(1000) / elapsed_ms;
-                pprintln!(
-                    "[pkgget:{tag}] Download complete: {} bytes ({} MiB) in {}.{:01}s ({}.{:02} MiB/s)",
-                    cur_bytes,
-                    cur_bytes >> 20,
-                    elapsed_ms / 1000,
-                    (elapsed_ms % 1000) / 100,
-                    kib_s / 1024,
-                    ((kib_s % 1024) * 100) / 1024
-                );
-                return Ok(cur_bytes);
+        flush_write_buf(fd, &mut wbuf)?;
+        if written != download.bytes() {
+            return Err(HttpError::CallbackFailed);
+        }
+        match result {
+            Ok(bytes) => {
+                let ms = (sys::clock_ns().saturating_sub(start) / 1_000_000).max(1);
+                pprintln!("[pkgget:{tag}] Download complete: {bytes} bytes in {ms} ms");
+                return Ok(bytes);
             }
-            Ok(m) => {
-                pprintln!(
-                    "[pkgget] fetch attempt {attempt}/10 HTTP {} for {url}",
-                    m.status
-                );
-                last_err = HttpError::HttpStatus(m.status);
-                posix::nanosleep(500_000_000);
-            }
-            Err(HttpError::TlsError(msg)) => {
-                pprintln!(
-                    "[pkgget] TLS verification failed for {url}: {msg} (pass -k / --insecure to bypass)"
-                );
-                return Err(HttpError::TlsError(msg));
-            }
+            Err(e @ HttpError::TlsError(_)) => return Err(e),
+            Err(e) if attempt == 10 => return Err(e),
             Err(e) => {
-                resume_from = cur_bytes;
-                pprintln!(
-                    "[pkgget] fetch attempt {attempt}/10 interrupted ({e:?}, persisted={resume_from} B) for {url}"
-                );
-                last_err = e;
+                pprintln!("[pkgget] fetch attempt {attempt}/10 interrupted ({e:?}, written={written} B)");
                 posix::nanosleep(1_000_000_000);
             }
         }
     }
-    Err(last_err)
+    Err(HttpError::IoError)
 }
 
 /// Snapshot names before usrmerge starts moving entries. A directory
@@ -595,7 +528,7 @@ fn fetch(url: &str, path: &str, expected: Option<&str>, tls: &TlsClientOpts) -> 
             return 2;
         }
     };
-    let bytes = match download_to_file(url, path, &file, tls) {
+    let bytes = match download_to_file(url, path, &file, tls, expected.is_some()) {
         Ok(n) => n,
         Err(e) => {
             pprintln!("[pkgget] Fetch failed: {e:?}");

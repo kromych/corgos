@@ -352,6 +352,9 @@ fn read_on_fat(
         .map(|n| (n, false))
 }
 
+#[path = "../hardlink.rs"]
+mod hardlink;
+
 #[path = "../tmpfs.rs"]
 mod tmpfs;
 use tmpfs::{TmpFile, MAX_TMPFS_BYTES, MAX_TMPFS_FILES};
@@ -1849,7 +1852,8 @@ impl VfsState {
     ) -> Option<IpcMsg> {
         let mut reply = IpcMsg::default();
         let opening = op == PosixOp::Open as u64;
-        let file_op = opening || op == PosixOp::Stat as u64 || op == PosixOp::Lstat as u64
+        let file_op = opening || op == PosixOp::FindHardLink as u64
+            || op == PosixOp::Stat as u64 || op == PosixOp::Lstat as u64
             || op == PosixOp::Read as u64 || op == PosixOp::Write as u64
             || op == PosixOp::GetDents as u64 || op == PosixOp::GetDentsLong as u64
             || op == PosixOp::Truncate as u64
@@ -1871,11 +1875,35 @@ impl VfsState {
                 reply.words[0] = (-ENODEV as i64) as u64;
                 return Some(reply);
             }
-            if opening {
+            if opening || op == PosixOp::Lstat as u64 {
                 reply.words[1] = token;
             }
         }
         match op {
+            x if x == PosixOp::FindHardLink as u64 => {
+                let result = if self.unsupported_link_path(path) {
+                    Err(-EOPNOTSUPP)
+                } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
+                    let mount = &self.ext_mounts[idx];
+                    hardlink::surviving_link(&mount.fs, sub, &mount.mountpoint, |p| {
+                        !self.unsupported_link_path(p)
+                            && self.find_ext_mount_sub(p).is_some_and(|(i, _)| i == idx)
+                    })
+                } else if let Some(fs) = self.ext2.as_ref() {
+                    hardlink::surviving_link(fs, path, "", |p| {
+                        !self.unsupported_link_path(p) && self.find_ext_mount_sub(p).is_none()
+                    })
+                } else {
+                    Err(-ENOENT)
+                };
+                reply.words[0] = match result {
+                    Ok(alias) if write_shm_bytes(data_shm, alias.as_bytes(), self.scratch_va) == alias.len() => {
+                        alias.len() as u64
+                    }
+                    Ok(_) => (-EIO as i64) as u64,
+                    Err(e) => e as u64,
+                };
+            }
             x if x == PosixOp::ReadPrivate as u64 => {
                 // Complete the check and read in one serialized dispatch.
                 // A failed or short read must never publish partial contents.

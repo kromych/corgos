@@ -11,8 +11,6 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
-use alloc::rc::Rc;
-use core::cell::RefCell;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -54,8 +52,10 @@ pub const MAX_FDS: usize = 256;
 pub const MAX_PROCS: usize = 256;
 pub const MAX_PIPES: usize = 512;
 pub const MAX_OPEN_FILES: usize = 4096;
-const MAX_UNLINKED_BYTES: usize = 16 * 1024 * 1024;
-type UnlinkedFile = Rc<RefCell<Vec<u8>>>;
+#[path = "open_file.rs"]
+mod open_file;
+pub use open_file::OpenFileDesc;
+use open_file::MAX_UNLINKED_BYTES;
 pub const PIPE_BUF_CAP: usize = 2 * 1024 * 1024;
 pub const IPC_SHM_MAX: usize = 262_144;
 pub const IPC_SHM_PAGES: usize = IPC_SHM_MAX / 4096;
@@ -100,20 +100,6 @@ pub enum FdKind {
     PipeRead(u64),
     PipeWrite(u64),
     Socket(u32),
-}
-
-/// Shared POSIX Open File Description (`struct file`) referenced by one or more FDs across processes.
-pub struct OpenFileDesc {
-    pub private: bool,
-    pub path: String,
-    /// Attachment or mount selected at Open. Shared by dup/fork, zero on the built-in filesystems.
-    pub media_id: u64,
-    pub offset: usize,
-    pub flags: u32,
-    pub refs: usize,
-    /// When unlinked while still open (`tmpfile()`, shell here-docs), holds the live file payload
-    /// in memory until the final referencing FD closes.
-    pub unlinked_data: Option<UnlinkedFile>,
 }
 
 pub struct ThreadMeta {
@@ -231,12 +217,19 @@ pub enum DeferredIo {
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
     NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId, deadline_ns: u64 },
-    NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
+    NetDns { pid: u32, owner: u64, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
     /// Blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
     PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
+}
+
+fn cancel_dns(owner: u64) {
+    let mut req = IpcMsg { tag: PosixOp::DnsResolve as u64, ..IpcMsg::default() };
+    req.words[1] = owner;
+    req.words[2] = 1;
+    let _ = crate::ipc_call_resilient(SLOT_NET_EP, &req);
 }
 
 impl DeferredIo {
@@ -257,6 +250,9 @@ impl DeferredIo {
 
     /// Release capability slots held by a cancelled deferred I/O operation.
     pub fn discard_caps(self) {
+        if let DeferredIo::NetDns { owner, .. } = self {
+            cancel_dns(owner);
+        }
         match self {
             DeferredIo::SerialRead { reply_cap, shm_cap, .. }
             | DeferredIo::NetSend { reply_cap, shm_cap, .. }
@@ -962,23 +958,20 @@ impl PosixState {
     }
 
     pub fn vfs_remove(&mut self, op: PosixOp, path: &str) -> Result<IpcMsg, i32> {
-        let snapshot = if op == PosixOp::Unlink {
-            self.snapshot_open_file(path)?
-        } else {
-            None
-        };
+        let plan = self.prepare_removal(path)?;
         let charge = self.jails.find_by_host_path(path).and_then(|jid| {
-            let rep = self.vfs_call(PosixOp::Stat, path, 0, 0).ok()?;
+            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
             if (rep.words[0] as i64) < 0 {
                 return None;
             }
             let st = self.read_shm_stat();
-            ((st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0).then_some((jid, st.st_size as u64))
+            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
+                .then_some((jid, st.st_size as u64))
         });
         let rep = self.vfs_call(op, path, 0, 0)?;
         if (rep.words[0] as i64) >= 0 {
             self.invalidate_symlink_cache();
-            self.detach_open_file(path, snapshot);
+            open_file::commit(&mut self.open_files, None, path, plan);
             if let Some((jid, size)) = charge {
                 self.jails.release_disk(jid, size);
             }
@@ -1167,6 +1160,11 @@ impl PosixState {
         target
     }
 
+    pub fn native_descriptor_path(&mut self, pid: u32, path: &str, follow: bool) -> Result<String, i32> {
+        let root = self.procs.get(&pid).and_then(|p| p.jail_root.clone());
+        open_file::native_path(root.as_deref().unwrap_or("/"), path, follow, |p| self.readlink_host_cached(p))
+    }
+
     /// Two-path VFS RPC (`Rename`, `Symlink`, `Link`) placing `path1` in `shm_path` and `path2` in `shm_data`.
     pub fn vfs_call_two_paths(&mut self, op: PosixOp, path1: &str, path2: &str) -> Result<IpcMsg, i32> {
         self.vfs_call_two_paths_owned(op, path1, path2, 0)
@@ -1184,7 +1182,7 @@ impl PosixState {
             return Err(-ENAMETOOLONG);
         }
         let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
-        let snapshot = if rename { self.snapshot_open_file(path2)? } else { None };
+        let plan = if rename { self.prepare_removal(path2)? } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
         let len2 = self.write_shm_data(path2.as_bytes());
@@ -1201,18 +1199,9 @@ impl PosixState {
         let rep = crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)?;
         // A rename between hard links to one inode changes neither path.
         if rename && (rep.words[0] as i64) >= 0 && rep.words[1] == 0 {
-            self.detach_open_file(path2, snapshot);
-            // Open descriptions are path-backed. Follow the source and its children.
-            let move_path = |path: &mut String| {
-                if path.strip_prefix(path1).is_some_and(|tail| tail.is_empty() || tail.starts_with('/')) {
-                    path.replace_range(..path1.len(), path2);
-                }
-            };
-            for f in self.open_files.values_mut().filter(|f| f.unlinked_data.is_none()) {
-                move_path(&mut f.path);
-            }
+            open_file::commit(&mut self.open_files, Some(path1), path2, plan);
             for proc in self.procs.values_mut().filter(|p| p.jail_root.is_none()) {
-                move_path(&mut proc.cwd);
+                open_file::move_path(&mut proc.cwd, path1, path2);
             }
         }
         Ok(rep)
@@ -2304,10 +2293,9 @@ impl PosixState {
         if self.open_files.len() >= MAX_OPEN_FILES {
             return Err(-EMFILE);
         }
-        let fid = self.next_file_id;
-        self.next_file_id += 1;
-        self.open_files.insert(
-            fid,
+        let fid = open_file::insert(
+            &mut self.open_files,
+            &mut self.next_file_id,
             OpenFileDesc {
                 private: crate::posix_auth::host_private(&path),
                 path,
@@ -2335,9 +2323,7 @@ impl PosixState {
     pub fn dup_fd_kind(&mut self, kind: &FdKind) {
         match kind {
             FdKind::VfsFile(fid) => {
-                if let Some(f) = self.open_files.get_mut(fid) {
-                    f.refs += 1;
-                }
+                open_file::retain(&mut self.open_files, *fid);
             }
             FdKind::PipeRead(id) => {
                 if let Some(p) = self.pipes.get_mut(id) {
@@ -2356,43 +2342,46 @@ impl PosixState {
         }
     }
 
-    /// Snapshot once per path. Commit it only after the VFS confirms removal.
-    fn snapshot_open_file(&self, path: &str) -> Result<Option<UnlinkedFile>, i32> {
-        if !self.open_files.values().any(|f| f.unlinked_data.is_none() && f.path == path) {
-            return Ok(None);
-        }
-        let rep = self.vfs_call(PosixOp::Stat, path, 0, 0)?;
-        if (rep.words[0] as i64) < 0 {
-            return Err(rep.words[0] as i64 as i32);
-        }
-        let st = self.read_shm_stat();
-        if (st.st_mode & S_IFMT) != S_IFREG {
-            return Ok(None);
-        }
-        let size = st.st_size.max(0) as usize;
-        if size > MAX_UNLINKED_BYTES {
-            return Err(-ENOSPC);
-        }
-        let mut buf = Vec::with_capacity(size);
-        while buf.len() < size {
-            let chunk = (size - buf.len()).min(IPC_SHM_MAX);
-            let rep = self.vfs_call(PosixOp::Read, path, buf.len() as u64, chunk as u64)?;
-            let got = rep.words[0] as usize;
-            if got == 0 || got > chunk {
-                return Err(-EIO);
-            }
-            buf.extend_from_slice(self.read_shm_data(got));
-        }
-        Ok(Some(Rc::new(RefCell::new(buf))))
-    }
-
-    fn detach_open_file(&mut self, path: &str, snapshot: Option<UnlinkedFile>) {
-        let Some(data) = snapshot else { return };
-        for f in self.open_files.values_mut() {
-            if f.unlinked_data.is_none() && f.path == path {
-                f.unlinked_data = Some(data.clone());
-            }
-        }
+    fn prepare_removal(&self, path: &str) -> Result<Option<open_file::Removal>, i32> {
+        open_file::prepare(
+            &self.open_files,
+            path,
+            || {
+                let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0)?;
+                if (rep.words[0] as i64) < 0 {
+                    return Err(rep.words[0] as i32);
+                }
+                Ok((self.read_shm_stat(), rep.words[1]))
+            },
+            |media_id| {
+                let rep = self.vfs_call_owned(PosixOp::FindHardLink, path, 0, 0, media_id)?;
+                let len = rep.words[0] as i64;
+                if len < 0 {
+                    return Err(len as i32);
+                }
+                if !(1..=4095).contains(&len) {
+                    return Err(-EIO);
+                }
+                let alias = core::str::from_utf8(self.read_shm_data(len as usize)).map_err(|_| -EIO)?;
+                if self.jails.find_by_host_path(path) != self.jails.find_by_host_path(alias) {
+                    return Err(-EBUSY);
+                }
+                Ok(String::from(alias))
+            },
+            |media_id, size| {
+                let mut buf = Vec::with_capacity(size);
+                while buf.len() < size {
+                    let chunk = (size - buf.len()).min(IPC_SHM_MAX);
+                    let rep = self.vfs_call_owned(PosixOp::Read, path, buf.len() as u64, chunk as u64, media_id)?;
+                    let got = rep.words[0] as usize;
+                    if got == 0 || got > chunk {
+                        return Err(-EIO);
+                    }
+                    buf.extend_from_slice(self.read_shm_data(got));
+                }
+                Ok(buf)
+            },
+        )
     }
 
     pub fn vfs_file_read(
@@ -2410,7 +2399,10 @@ impl PosixState {
                 }
                 let off = explicit_off.unwrap_or(f.offset);
                 if let Some(ref data) = f.unlinked_data {
-                    let data = data.borrow();
+                    if data.is_dir() {
+                        return Err(-EISDIR);
+                    }
+                    let data = data.bytes.borrow();
                     if off >= data.len() {
                         return Ok(Vec::new());
                     }
@@ -2456,7 +2448,10 @@ impl PosixState {
         }
         let off = explicit_off.unwrap_or(f.offset);
         let n = if let Some(data) = &f.unlinked_data {
-            let data = data.borrow();
+            if data.is_dir() {
+                return -EISDIR as i64;
+            }
+            let data = data.bytes.borrow();
             if off >= data.len() {
                 return 0;
             }
@@ -2574,29 +2569,7 @@ impl PosixState {
                     return -EBADF as i64;
                 }
                 if let Some(ref buf) = f.unlinked_data {
-                    let mut buf = buf.borrow_mut();
-                    let pos = if let Some(eo) = explicit_off {
-                        eo
-                    } else if (f.flags & O_APPEND) != 0 {
-                        buf.len()
-                    } else {
-                        f.offset
-                    };
-                    if data.is_empty() {
-                        return 0;
-                    }
-                    let end = pos.saturating_add(data.len());
-                    if end > MAX_UNLINKED_BYTES {
-                        return -ENOSPC as i64;
-                    }
-                    if end > buf.len() {
-                        buf.resize(end, 0);
-                    }
-                    buf[pos..end].copy_from_slice(data);
-                    if explicit_off.is_none() {
-                        f.offset = end;
-                    }
-                    return data.len() as i64;
+                    return buf.write(&mut f.offset, explicit_off, f.flags, data);
                 }
                 (f.path.clone(), explicit_off.unwrap_or(f.offset), f.flags, f.media_id)
             }
@@ -2719,15 +2692,7 @@ impl PosixState {
     pub fn vfs_file_stat(&self, fid: u32) -> Result<PosixStat, i32> {
         let f = self.open_files.get(&fid).ok_or(-EBADF)?;
         if let Some(ref data) = f.unlinked_data {
-            return Ok(PosixStat {
-                st_dev: 1,
-                st_ino: (fid as u64) | 0x8000_0000,
-                st_mode: S_IFREG | 0o600,
-                st_nlink: 0,
-                st_size: data.borrow().len() as i64,
-                st_blksize: 4096,
-                ..PosixStat::default()
-            });
+            return Ok(data.stat());
         }
         match self.vfs_call_owned(PosixOp::Stat, &f.path, 0, 0, f.media_id) {
             Ok(r) if (r.words[0] as i64) >= 0 => Ok(self.read_shm_stat()),
@@ -2748,7 +2713,7 @@ impl PosixState {
                     if new_size > MAX_UNLINKED_BYTES as u64 {
                         return -ENOSPC as i64;
                     }
-                    data.borrow_mut().resize(new_size as usize, 0);
+                    data.bytes.borrow_mut().resize(new_size as usize, 0);
                     return 0;
                 }
                 (f.path.clone(), f.media_id)
@@ -2773,15 +2738,7 @@ impl PosixState {
     pub fn close_fd_kind(&mut self, kind: FdKind) {
         match kind {
             FdKind::VfsFile(fid) => {
-                let remove = if let Some(f) = self.open_files.get_mut(&fid) {
-                    f.refs = f.refs.saturating_sub(1);
-                    f.refs == 0
-                } else {
-                    false
-                };
-                if remove {
-                    self.open_files.remove(&fid);
-                }
+                open_file::close(&mut self.open_files, fid);
             }
             FdKind::PipeRead(id) => {
                 let remove = if let Some(p) = self.pipes.get_mut(&id) {
@@ -3465,7 +3422,7 @@ impl PosixState {
         if self.deferred_io.is_empty() || wake_mask == 0 {
             return;
         }
-        let now_ns = if (wake_mask & WAKE_TIMER) != 0 {
+        let now_ns = if (wake_mask & (WAKE_TIMER | WAKE_NET)) != 0 {
             sys::clock_ns()
         } else {
             0
@@ -3618,7 +3575,7 @@ impl PosixState {
                     }
                 }
                 item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
-                    let expired = do_timer && now_ns >= deadline_ns;
+                    let expired = now_ns >= deadline_ns;
                     if !do_net && !expired {
                         self.deferred_io.push(item);
                         continue;
@@ -3699,8 +3656,9 @@ impl PosixState {
                         }
                     }
                 }
-                item @ DeferredIo::NetDns { reply_cap, shm_cap, len, deadline_ns, .. } => {
+                item @ DeferredIo::NetDns { owner, reply_cap, shm_cap, len, deadline_ns, .. } => {
                     if now_ns >= deadline_ns {
+                        cancel_dns(owner);
                         if shm_cap != 0 {
                             let _ = sys::cap_delete(shm_cap);
                         }
@@ -3718,6 +3676,7 @@ impl PosixState {
                         ..IpcMsg::default()
                     };
                     req.words[0] = len as u64;
+                    req.words[1] = owner;
                     req.caps[0] = shm_cap;
                     req.cap_count = if shm_cap != 0 { 1 } else { 0 };
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {

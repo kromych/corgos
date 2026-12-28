@@ -1310,10 +1310,9 @@ pub fn handle_linux_path_ops(
                     if let Err(e) = st.check_delete_perm(pid, &host_path) {
                         return Some(e as i64);
                     }
-                    st.invalidate_symlink_cache();
                     Some(
-                        st.vfs_call(PosixOp::Rmdir, &host_path, 0, 0)
-                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                        st.vfs_remove(PosixOp::Rmdir, &host_path)
+                            .map_or_else(|e| e as i64, |r| r.words[0] as i64),
                     )
                 }
             }
@@ -1338,7 +1337,7 @@ pub fn handle_linux_path_ops(
                     };
                     Some(
                         st.vfs_remove(op, &host_path)
-                            .map_or(-EIO as i64, |r| r.words[0] as i64),
+                            .map_or_else(|e| e as i64, |r| r.words[0] as i64),
                     )
                 }
             }
@@ -1362,7 +1361,7 @@ pub fn handle_linux_path_ops(
             }
             Some(
                 st.vfs_call_two_paths(PosixOp::Rename, &old_host, &new_host)
-                    .map_or(-EIO as i64, |r| r.words[0] as i64),
+                    .map_or_else(|e| e as i64, |r| r.words[0] as i64),
             )
         }
         LinuxSyscall::Chmod | LinuxSyscall::FchmodAt => {
@@ -1446,11 +1445,13 @@ pub fn handle_linux_path_ops(
                 .and_then(|s| s.clone());
             match kind {
                 Some(FdKind::VfsFile(fid)) => {
-                    let Some((path, offset, media_id)) =
-                        st.open_files.get(&fid).map(|f| (f.path.clone(), f.offset, f.media_id))
-                    else {
+                    let Some(file) = st.open_files.get(&fid) else {
                         return Some(-EBADF as i64);
                     };
+                    if let Some(data) = &file.unlinked_data {
+                        return Some(if data.is_dir() { 0 } else { -ENOTDIR as i64 });
+                    }
+                    let (path, offset, media_id) = (file.path.clone(), file.offset, file.media_id);
                     if let Err(e) = st.check_dir_read_perm(pid, &path) {
                         return Some(e as i64);
                     }

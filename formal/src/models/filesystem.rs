@@ -4,12 +4,11 @@
 //! writes, and a sector's own writes retain their order. Equal writes can
 //! be omitted since a crash cannot distinguish their persistence.
 use crate::model_checker::{check_progress, FormalModel};
-use corgos_fs::{mkfs, BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE};
+use corgos_fs::{mkfs, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE};
 use std::{collections::BTreeMap, rc::Rc};
 
-#[path = "../../../corgos/fs/src/trace_disk.rs"]
-mod trace_disk;
-use trace_disk::Disk;
+use super::trace_disk::{self, Disk};
+mod transfers;
 
 const SECTOR: usize = 512;
 const OLD: &[u8] = b"old command";
@@ -36,23 +35,27 @@ struct Replacement {
 }
 
 impl Replacement {
-    fn ext2_trace() -> Disk {
+    fn ext2_fixture() -> Disk {
         let mut disk = Disk::new(512);
         mkfs::format_ext2(&mut disk, "ROOT", 1_798_010_000).unwrap();
         let mut fs = ExtFs::mount(disk).unwrap();
         fs.mkdir("/etc", 0o755).unwrap();
         fs.mkdir("/bin", 0o755).unwrap();
-        // Reuse the same allocation so we can observe each changed data
-        // sector independently of file growth and allocation.
-        for (path, bytes) in [
-            ("/etc/rc.sh", OTHER),
-            ("/bin/sh", OLD),
-            ("/bin/incoming", &[0x22; NEW.len()]),
-        ] {
+        for (path, bytes) in [("/etc/rc.sh", OTHER), ("/bin/sh", OLD)] {
             fs.create_file(path, 0o755).unwrap();
             fs.write_file(path, 0, bytes).unwrap();
         }
         assert_eq!(fs.check_volume().errors, 0);
+        fs.into_device()
+    }
+
+    fn ext2_trace() -> Disk {
+        // Isolate switching the name from growth and allocation. The transfer
+        // cases also exercise fresh creation and truncation.
+        let mut fs = ExtFs::mount(Self::ext2_fixture()).unwrap();
+        fs.create_file("/bin/incoming", 0o755).unwrap();
+        fs.write_file("/bin/incoming", 0, &[0x22; NEW.len()])
+            .unwrap();
         let initial = fs.into_device();
         initial.events.borrow_mut().clear();
         let mut fs = ExtFs::mount(CachedBlockDev::new(initial.clone(), 16)).unwrap();
@@ -80,6 +83,10 @@ impl Replacement {
             Format::Ext2 => Self::ext2_trace(),
             Format::Fat32 => Self::fat_trace(),
         };
+        Self::collect(format, initial, omit_flush)
+    }
+
+    fn collect(format: Format, initial: Disk, omit_flush: Option<usize>) -> Self {
         let events = initial.events.take();
         assert!(matches!(events.last(), Some(None)));
         let mut latest = initial.clone();
@@ -163,7 +170,7 @@ impl Replacement {
             return Err("unrelated file changed".into());
         }
         if !fs.device().is_read_only() && (report.errors != 0 || fs.check_volume().errors != 0) {
-            return Err("inconsistent volume admitted writes".into());
+            return Err(format!("inconsistent volume admitted writes, root {report}, offline {}", fs.check_volume()));
         }
         if self.is_valid_terminal(&durable)
             && (live.as_deref() != Ok(NEW)

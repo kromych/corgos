@@ -44,6 +44,8 @@ pub const TCP_CLOSE_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Number of pre-armed `smoltcp` listening TCP sockets per bound listener port so
 /// bursts of concurrent inbound connections never hit RST while keeping `Interface::poll` fast.
 pub const TCP_LISTEN_BACKLOG: usize = 24;
+/// Upper bound on a blocking name lookup, including retransmissions.
+pub const DNS_TIMEOUT_NS: u64 = 30_000_000_000;
 const DNS_CACHE_TTL_NS: u64 = 300_000_000_000; // 5-minute RFC 1035 resolver cache
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -274,6 +276,12 @@ struct ManagedSocket {
     backend: SockBackend,
 }
 
+struct Lookup {
+    handle: dns::QueryHandle,
+    // A single wire query can serve multiple independent blocking calls.
+    deadlines: BTreeMap<u64, u64>,
+}
+
 struct Ping {
     owner: u64,
     dst: [u8; 4],
@@ -304,6 +312,7 @@ pub struct CorgosNetStack {
     dns_servers: Vec<[u8; 4]>,
     dhcp_configured: bool,
     dns_cache: BTreeMap<String, (u32, u64)>,
+    lookups: BTreeMap<String, Lookup>,
     pub icmp_replies: u64,
     pings: Vec<Ping>,
     next_ping: u16,
@@ -417,6 +426,7 @@ impl CorgosNetStack {
             },
             dhcp_configured: false,
             dns_cache: BTreeMap::new(),
+            lookups: BTreeMap::new(),
             icmp_replies: 0,
             pings: Vec::new(),
             next_ping: 0,
@@ -604,6 +614,9 @@ impl CorgosNetStack {
         self.set_dns_servers(&[]);
         self.dhcp_configured = false;
         self.retain_pings(|_| false);
+        // A disconnected NIC stops receiving timer polls. A pending open
+        // cannot finish on this address, but established sockets stay live.
+        self.expire_connects(u64::MAX);
     }
 
     /// Bring up an external NIC (Wi-Fi, Ethernet, or USB NIC) with its hardware
@@ -645,6 +658,9 @@ impl CorgosNetStack {
 
     /// Configure upstream DNS servers explicitly (also called automatically upon DHCPv4 lease).
     pub fn set_dns_servers(&mut self, servers: &[[u8; 4]]) {
+        if servers.is_empty() || self.dns_servers != servers {
+            self.retain_lookups(|_, _| false);
+        }
         self.dns_servers = servers.to_vec();
         let addrs: Vec<IpAddress> = servers
             .iter()
@@ -704,13 +720,18 @@ impl CorgosNetStack {
 
     /// Start an asynchronous RFC 1035 IPv4 A-record DNS query via `smoltcp::socket::dns`.
     pub fn dns_start(&mut self, hostname: &str, now_ns: u64) -> Result<dns::QueryHandle, i32> {
-        let cx = self.iface.context();
-        let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
-        let qh = sock
-            .start_query(cx, hostname, DnsQueryType::A)
-            .map_err(|_| -EAGAIN)?;
+        let qh = self.start_query(hostname)?;
         self.poll(now_ns);
         Ok(qh)
+    }
+
+    fn start_query(&mut self, hostname: &str) -> Result<dns::QueryHandle, i32> {
+        let cx = self.iface.context();
+        let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
+        sock.start_query(cx, hostname, DnsQueryType::A).map_err(|err| match err {
+            dns::StartQueryError::NoFreeSlot => -corgos_abi::posix::ENOSPC,
+            dns::StartQueryError::InvalidName | dns::StartQueryError::NameTooLong => -EINVAL,
+        })
     }
 
     /// Release an outstanding query on timeout or cancellation. A completed
@@ -723,6 +744,10 @@ impl CorgosNetStack {
     /// still waiting for UDP reply, or `Err(-ENOENT)` on `NXDOMAIN` or failure.
     pub fn dns_poll(&mut self, qh: dns::QueryHandle, now_ns: u64) -> Result<Option<u32>, i32> {
         self.poll(now_ns);
+        self.query_result(qh)
+    }
+
+    fn query_result(&mut self, qh: dns::QueryHandle) -> Result<Option<u32>, i32> {
         let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
         match sock.get_query_result(qh) {
             Ok(addrs) => {
@@ -735,6 +760,69 @@ impl CorgosNetStack {
             Err(dns::GetQueryResultError::Pending) => Ok(None),
             Err(dns::GetQueryResultError::Failed) => Err(-ENOENT),
         }
+    }
+
+    pub fn has_lookups(&self) -> bool {
+        !self.lookups.is_empty()
+    }
+
+    pub fn resolving(&self, host: &str) -> bool {
+        self.lookups.contains_key(host)
+    }
+
+    fn retain_lookups(&mut self, keep: impl Fn(u64, u64) -> bool) -> bool {
+        let mut changed = false;
+        self.lookups.retain(|_, lookup| {
+            let before = lookup.deadlines.len();
+            lookup.deadlines.retain(|&owner, end| keep(owner, *end));
+            changed |= before != lookup.deadlines.len();
+            if lookup.deadlines.is_empty() {
+                self.sockets.get_mut::<dns::Socket>(self.dns_handle).cancel_query(lookup.handle);
+                return false;
+            }
+            true
+        });
+        changed
+    }
+
+    /// Cancellation is idempotent. A stale caller cannot cancel a newer
+    /// query reusing the same smoltcp slot.
+    pub fn cancel_lookup(&mut self, owner: u64) {
+        self.retain_lookups(|id, _| id != owner);
+    }
+
+    /// A nonzero deadline starts or joins a lookup. A poll (zero deadline)
+    /// never starts fresh work, even after failure, link loss or cancellation.
+    pub fn resolve_dns(
+        &mut self, host: &str, owner: u64, deadline: u64, now: u64,
+    ) -> Result<Option<u32>, i32> {
+        if deadline != 0 {
+            if deadline <= now {
+                return Err(-ETIMEDOUT);
+            }
+            if let Some(lookup) = self.lookups.get_mut(host) {
+                lookup.deadlines.entry(owner).or_insert(deadline);
+            } else {
+                let handle = self.start_query(host)?;
+                let deadlines = BTreeMap::from([(owner, deadline)]);
+                self.lookups.insert(String::from(host), Lookup { handle, deadlines });
+            }
+        }
+        // Poll can invalidate the lease or expire the last waiter. Fetch
+        // the wire handle only after that, and never use it after completion.
+        self.poll(now);
+        let lookup = self.lookups.get(host).ok_or(-ENOENT)?;
+        if !lookup.deadlines.contains_key(&owner) {
+            return Err(-ENOENT);
+        }
+        let result = self.query_result(lookup.handle);
+        if result != Ok(None) {
+            self.lookups.remove(host);
+            if let Ok(Some(ip)) = result {
+                self.dns_cache_insert(host, ip, now);
+            }
+        }
+        result
     }
 
     fn now_instant(now_ns: u64) -> Instant {
@@ -822,15 +910,43 @@ impl CorgosNetStack {
         changed
     }
 
+    fn expire_connects(&mut self, now_ns: u64) -> bool {
+        let before = self.connecting.len();
+        self.connecting.retain(|&(sid, deadline)| {
+            let Some(Some(entry)) = self.managed.get_mut((sid - 1) as usize) else {
+                return false;
+            };
+            let SockBackend::SmolTcp(handle) = entry.backend else { return false };
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            if !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                return false;
+            }
+            if now_ns < deadline {
+                return true;
+            }
+            sock.abort();
+            self.sockets.remove(handle);
+            entry.backend = SockBackend::ConnectTimedOut;
+            false
+        });
+        before != self.connecting.len()
+    }
+
     /// Drive `smoltcp` state machines (ARP, IPv4, ICMP, UDP, RFC 793 TCP timers & retransmits).
     /// Returns `true` if any socket or ping state changed so callers can wake waiters.
     pub fn poll(&mut self, now_ns: u64) -> bool {
         let ts = Self::now_instant(now_ns);
         let mut activity = false;
 
+        // Service the exact boundary after ingress. A delayed timer must
+        // not permit a SYN-ACK first observed strictly beyond the deadline.
+        if self.connecting.iter().any(|&(_, end)| end < now_ns) {
+            activity |= self.expire_connects(now_ns - 1);
+        }
         // A waiter can exit without collecting its result. Expire both lost
         // requests and uncollected replies even when no new packets arrive.
         activity |= self.retain_pings(|p| p.deadline > now_ns);
+        activity |= self.retain_lookups(|_, end| end > now_ns);
         if self.poll_wire(ts) {
             activity = true;
         }
@@ -893,26 +1009,9 @@ impl CorgosNetStack {
             self.poll_wire(ts);
             activity = true;
         }
-        // Process inbound frames first: a handshake that completed on this
-        // poll wins over its deadline. Never arm smoltcp's idle timeout.
-        self.connecting.retain(|&(sid, deadline)| {
-            let Some(Some(entry)) = self.managed.get_mut((sid - 1) as usize) else {
-                return false;
-            };
-            let SockBackend::SmolTcp(handle) = entry.backend else { return false };
-            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-            if !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
-                return false;
-            }
-            if now_ns < deadline {
-                return true;
-            }
-            sock.abort();
-            self.sockets.remove(handle);
-            entry.backend = SockBackend::ConnectTimedOut;
-            activity = true;
-            false
-        });
+        // A handshake completed exactly at the deadline wins over expiry.
+        // Established streams have no idle deadline.
+        activity |= self.expire_connects(now_ns);
 
         // A missing ACK or peer FIN must not keep orphaned buffers forever.
         self.closing_tcp.retain(|&(h, deadline)| {
@@ -1035,6 +1134,7 @@ impl CorgosNetStack {
             .chain(self.connecting.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
             .chain(self.closing_tcp.iter().map(|&(_, end)| end.saturating_sub(now_ns)))
             .chain(self.pings.iter().map(|p| p.deadline.saturating_sub(now_ns)))
+            .chain(self.lookups.values().flat_map(|q| q.deadlines.values()).map(|end| end.saturating_sub(now_ns)))
             .min()
     }
 
@@ -1245,6 +1345,19 @@ impl CorgosNetStack {
     }
 
     pub fn connect(&mut self, sid: u32, dst_ip: u32, dst_port: u16, now_ns: u64) -> Result<(), i32> {
+        self.connect_until(sid, dst_ip, dst_port, now_ns, 0)
+    }
+
+    /// Limit an active open by both the protocol and caller's deadline.
+    /// Zero means no additional caller limit.
+    pub fn connect_until(&mut self, sid: u32, dst_ip: u32, dst_port: u16, now_ns: u64, until_ns: u64) -> Result<(), i32> {
+        let mut deadline = now_ns.saturating_add(TCP_CONNECT_TIMEOUT_NS);
+        if until_ns != 0 {
+            if until_ns <= now_ns {
+                return Err(-ETIMEDOUT);
+            }
+            deadline = deadline.min(until_ns);
+        }
         let lp = {
             let s = self.sock_ref(sid)?;
             if s.sock_type != SOCK_STREAM || matches!(s.backend,
@@ -1345,7 +1458,7 @@ impl CorgosNetStack {
             s.peer_ip = dst_ip;
             s.peer_port = dst_port;
         }
-        self.connecting.push((sid, now_ns.saturating_add(TCP_CONNECT_TIMEOUT_NS)));
+        self.connecting.push((sid, deadline));
         self.poll(now_ns);
         Ok(())
     }
@@ -1698,7 +1811,7 @@ impl CorgosNetStack {
                     }
                     return Ok(Some((n, peer_ip, peer_port)));
                 }
-            } else if !sock.may_recv() {
+            } else if !sock.may_recv() && !matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
                 // Peer closed (FIN received or connection closed) and RX buffer drained: report 0-byte EOF.
                 return Ok(Some((0, peer_ip, peer_port)));
             }
@@ -1830,6 +1943,9 @@ impl CorgosNetStack {
             }
             SockBackend::SmolTcp(h) => {
                 let sock = self.sockets.get::<tcp::Socket>(h);
+                if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                    return 0;
+                }
                 if sock.can_recv() {
                     ev |= POLLIN;
                 } else if !sock.may_recv() {

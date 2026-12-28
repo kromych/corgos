@@ -286,3 +286,57 @@ fn ext2_corrupt_metadata_never_admits_writes() {
     }
     println!("ext2 single-bit damage refused/fenced {counts:?}");
 }
+
+#[test]
+fn ext2_reuse_separates_file_lifetimes() {
+    const FREED: &str = "/retiring";
+    const NEXT: &str = "/new-owner";
+    const PRIOR: &[u8] = b"previous file";
+    const LATER: &[u8] = b"separate data";
+    for truncate in [false, true] {
+        for sync in [false, true] {
+            let mut fs = ExtFs::mount(ext_fixture()).unwrap();
+            let old_ino = fs.create_file_owned(FREED, 0o600, 41, 41).unwrap();
+            fs.write_file(FREED, 0, PRIOR).unwrap();
+            let block = fs.read_inode(old_ino).unwrap().direct(0);
+            let base = fs.into_device();
+            let label = format!("ext2 reuse truncate={truncate} sync={sync}");
+            let mut saw_new = false;
+            base.replay(
+                &label,
+                |disk| {
+                    let mut fs = ExtFs::mount(CachedBlockDev::new(disk, 16)).unwrap();
+                    if truncate {
+                        fs.truncate_file(FREED).unwrap();
+                    } else {
+                        fs.unlink(FREED).unwrap();
+                    }
+                    if sync {
+                        fs.device().flush_all().unwrap();
+                    }
+                    let ino = fs.create_file_owned(NEXT, 0o600, 42, 42).unwrap();
+                    assert_eq!(ino == old_ino, !truncate);
+                    fs.write_file(NEXT, 0, LATER).unwrap();
+                    assert_eq!(fs.read_inode(ino).unwrap().direct(0), block);
+                    fs.device().flush_all().unwrap();
+                },
+                |disk| {
+                    let fs = ExtFs::mount(CachedBlockDev::new(disk, 16)).unwrap();
+                    let old = fs.read_file(FREED, 0, BLOCK_SIZE);
+                    let new = fs.read_file(NEXT, 0, BLOCK_SIZE);
+                    for (bytes, expected) in [(&old, PRIOR), (&new, LATER)] {
+                        match bytes {
+                            Ok(b) if b.is_empty() => {}
+                            Ok(b) => assert_eq!(b, expected, "{label}"),
+                            Err(e) => assert_eq!(*e, -corgos_abi::posix::ENOENT),
+                        }
+                    }
+                    saw_new |= new.as_deref() == Ok(LATER);
+                    assert_eq!(fs.read_file("/etc/rc.sh", 0, 32).unwrap(), OLD);
+                    assert_eq!(fs.read_file("/bin/sh", 0, 32).unwrap(), OLD);
+                },
+            );
+            assert!(saw_new);
+        }
+    }
+}

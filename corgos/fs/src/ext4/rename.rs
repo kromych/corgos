@@ -27,6 +27,12 @@ impl<D: BlockDevice> BlockDevice for Staged<'_, D> {
         self.base.block_count()
     }
 
+    fn flush(&mut self) -> Result<(), i32> {
+        // Retirements from before the transaction may still be cached.
+        // The staged changes themselves must stay private until publish.
+        self.base.flush()
+    }
+
     fn read_block(&self, number: u32, dst: &mut Block) -> Result<(), i32> {
         if let Some(change) = self.changes.iter().find(|c| c.number == number) {
             dst.copy_from_slice(change.after.as_slice());
@@ -163,6 +169,8 @@ impl<D: BlockDevice> ExtFs<D> {
             dirty_groups: self.dirty_groups.clone(),
             last_alloc_group: self.last_alloc_group,
             meta_dirty: self.meta_dirty,
+            retired: self.retired,
+            allocation_fenced: self.allocation_fenced,
             now_unix: self.now_unix,
         };
         // Check the original destination for emptiness while it still
@@ -197,6 +205,7 @@ impl<D: BlockDevice> ExtFs<D> {
         self.dirty_groups = tx.dirty_groups;
         self.last_alloc_group = tx.last_alloc_group;
         self.meta_dirty = tx.meta_dirty;
+        self.retired |= tx.retired;
         Ok(true)
     }
 

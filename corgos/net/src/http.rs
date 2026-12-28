@@ -20,6 +20,8 @@ use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
 use rustls::unbuffered::{ConnectionState, EncodeError, UnbufferedStatus};
 
+pub mod download;
+
 pub const MAX_REDIRECTS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +391,7 @@ struct ParsedHeaders {
     status: u16,
     content_type: Option<String>,
     content_length: Option<u64>,
+    etag: Option<String>,
     content_range: Option<(u64, u64)>, // (start, total)
     chunked: bool,
     location: Option<String>,
@@ -420,6 +423,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
 
     let mut content_length = None;
     let mut content_type = None;
+    let mut etag = None;
     let mut content_range = None;
     let mut chunked = false;
     let mut location = None;
@@ -436,6 +440,10 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
                 content_length = Some(len);
             } else if key.eq_ignore_ascii_case("content-type") {
                 content_type = Some(String::from(val));
+            } else if key.eq_ignore_ascii_case("etag") {
+                if etag.replace(String::from(val)).is_some() {
+                    return Err(HttpError::BadResponse);
+                }
             } else if key.eq_ignore_ascii_case("content-range") && status == 206 {
                 if content_range.is_some() {
                     return Err(HttpError::BadResponse);
@@ -459,6 +467,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
         content_type,
         content_length,
         content_range,
+        etag,
         chunked,
         location,
     })
@@ -694,7 +703,7 @@ where
 {
     request_stream(
         connector, initial_url, unix_secs, trust_store, verify_mode, resume_offset,
-        extra_headers, None, Resource::Normal, on_headers, on_chunk,
+        extra_headers, None, Resource::Normal, callbacks(on_headers, on_chunk),
     )
 }
 
@@ -731,7 +740,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        &[], None, Resource::Page(options), on_headers, on_chunk,
+        &[], None, Resource::Page(options), callbacks(on_headers, on_chunk),
     )
 }
 
@@ -798,7 +807,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        extra_headers, Some(PostBody { len: length, read: &mut read }), Resource::Normal, on_headers, on_chunk,
+        extra_headers, Some(PostBody { len: length, read: &mut read }), Resource::Normal, callbacks(on_headers, on_chunk),
     )
 }
 
@@ -827,12 +836,27 @@ where
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict,
         resume.map_or(0, |(offset, _)| offset), &headers, None, Resource::Static,
-        |_, _, _| Ok(()), on_chunk,
+        callbacks(|_, _, _| Ok(()), on_chunk),
     )
 }
 
+enum Part<'a> {
+    Headers { status: u16, total: Option<u64>, resumed: bool, url: &'a str, etag: Option<&'a str> },
+    Data(&'a [u8]),
+}
+
+fn callbacks(
+    mut head: impl FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    mut body: impl FnMut(&[u8]) -> Result<(), HttpError>,
+) -> impl FnMut(Part<'_>) -> Result<(), HttpError> {
+    move |event| match event {
+        Part::Headers { status, total, resumed, .. } => head(status, total, resumed),
+        Part::Data(bytes) => body(bytes),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn request_stream<C, H, F>(
+fn request_stream<C, F>(
     connector: &mut C,
     initial_url: &str,
     unix_secs: u64,
@@ -842,13 +866,11 @@ fn request_stream<C, H, F>(
     extra_headers: &[(&str, &str)],
     mut body: Option<PostBody<'_>>,
     resource: Resource,
-    mut on_headers: H,
-    mut on_chunk: F,
+    mut emit: F,
 ) -> Result<HttpResponseMeta, HttpError>
 where
     C: HttpConnector,
-    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
-    F: FnMut(&[u8]) -> Result<(), HttpError>,
+    F: FnMut(Part<'_>) -> Result<(), HttpError>,
 {
     for &(key, value) in extra_headers {
         if key.is_empty()
@@ -963,9 +985,12 @@ where
             if headers.chunked || headers.content_length.is_none() {
                 return Err(HttpError::BadResponse);
             }
-            on_chunk(&hdr_buf[..hdr_end])?;
+            emit(Part::Data(&hdr_buf[..hdr_end]))?;
         }
-        on_headers(headers.status, full_size, resumed)?;
+        emit(Part::Headers {
+            status: headers.status, total: full_size, resumed,
+            url: &current_url, etag: headers.etag.as_deref(),
+        })?;
 
         // A resumed transfer has an exact size even with chunked or
         // close-delimited framing. Enforce it before writing to the caller.
@@ -976,7 +1001,7 @@ where
             if expected.is_some_and(|limit| total_bytes > limit) {
                 return Err(HttpError::BadResponse);
             }
-            on_chunk(bytes)
+            emit(Part::Data(bytes))
         };
         if headers.chunked {
             stream_chunked_body(&mut stream, leftover, &mut deliver)?;

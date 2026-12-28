@@ -252,7 +252,7 @@ fn replacement_preserves_other_links_to_both_files() {
 #[test]
 fn replacement_rollback_commits_metadata_before_restoring_the_old_name() {
     use corgos_fs::CachedBlockDev;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::{Cell, RefCell}, rc::Rc};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Fault {
@@ -265,6 +265,7 @@ fn replacement_rollback_commits_metadata_before_restoring_the_old_name() {
     struct VolatileDisk {
         current: MemBlockDev,
         stable: Rc<RefCell<Vec<[u8; BLOCK_SIZE]>>>,
+        armed: Rc<Cell<bool>>,
         fault: Fault,
         barriers: usize,
         torn: bool,
@@ -300,6 +301,10 @@ fn replacement_rollback_commits_metadata_before_restoring_the_old_name() {
         }
 
         fn flush(&mut self) -> Result<(), i32> {
+            if !self.armed.get() {
+                self.stable.borrow_mut().clone_from(&self.current.blocks);
+                return Ok(());
+            }
             self.barriers += 1;
             if self.fault == Fault::ReclaimAndUndoFlush && self.barriers == 3 {
                 return Err(-EIO);
@@ -315,7 +320,9 @@ fn replacement_rollback_commits_metadata_before_restoring_the_old_name() {
 
     for fault in [Fault::Preflush, Fault::SwitchFlush, Fault::Reclaim, Fault::ReclaimAndUndoFlush] {
         let stable = Rc::new(RefCell::new(Vec::new()));
+        let armed = Rc::new(Cell::new(false));
         let disk = VolatileDisk {
+            armed: armed.clone(),
             current: MemBlockDev::format_ext2(128),
             stable: stable.clone(),
             fault,
@@ -327,6 +334,8 @@ fn replacement_rollback_commits_metadata_before_restoring_the_old_name() {
             fs.create_file(name, 0o600).unwrap();
             fs.write_file(name, 0, bytes).unwrap();
         }
+        // Only count barriers issued by rename. New allocations also flush.
+        armed.set(true);
         let free = fs.free_blocks();
         assert_eq!(fs.rename("/staged", "/live"), Err(-EIO), "{fault:?}");
         // Cut power immediately. Never flush the cache or the volatile device again.
