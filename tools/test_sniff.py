@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test Sniff in a disposable guest over a loopback HTTPS connection."""
 import argparse
+from contextlib import contextmanager
 import http.server
 import os
 from pathlib import Path
@@ -21,9 +22,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
-        if self.path == "/start":
-            self.send_response(302)
-            self.send_header("Location", "/books/one")
+        assert self.headers.get("Accept-Encoding") == "identity"
+        assert self.headers.get("Accept") == "text/html, text/plain"
+        assert not self.headers.get("Cookie") and not self.headers.get("Authorization")
+        redirect = self.server.redirects.get(self.path)
+        if redirect:
+            status, target = redirect
+            self.send_response(status)
+            self.send_header("Location", target)
+            self.send_header("Set-Cookie", "temporary=fixture")
             self.end_headers()
             return
         if self.path == "/huge":
@@ -31,7 +38,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(512 * 1024 + 1))
             self.end_headers()
             return
-        if self.path == "/books/one":
+        if self.path == "/books/index?q=1":
+            body = b"<h1>Caf\xe9</h1><a href='two'>Next</a>"
+        elif self.path == "/books/one":
             body = (b"<title>Reading room</title><h1>First &amp; only</h1>"
                     b"<script>not visible</script><a href='two'>Follow me</a>"
                     b"<img src='/ignored' alt='Cover'>" + b"<!-- hidden -->" * 6000)
@@ -40,12 +49,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             return self.send_error(404)
         self.send_response(200)
+        if self.path == "/books/index?q=1":
+            self.send_header("Content-Type", 'text/html; Charset="ISO-8859-1"')
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
 
-def exercise(proc, server, graphics):
+def exercise(proc, server, other, graphics):
     pending = b""
 
     def expect(marker):
@@ -70,6 +81,14 @@ def exercise(proc, server, graphics):
     prompt = b"corgos:/home/corgi$ "
     expect(prompt)
     url = f"https://10.0.2.2:{server.server_port}"
+    dest = f"https://10.0.2.2:{other.server_port}"
+    server.redirects = {
+        "/start": (302, "/books/one"),
+        "/move": (301, f"{dest}/books/index#ignored"),
+        "/downgrade": (307, "http://10.0.2.2/"),
+        "/loop": (308, "/loop"),
+    }
+    other.redirects = {"/books/index": (303, "?q=1#part")}
     send(f"sniff --dump {url}/start\n")
     output = expect(prompt)
     assert b"First & only" in output and b"not visible" not in output, output
@@ -86,12 +105,36 @@ def exercise(proc, server, graphics):
     send("q")
     expect(prompt)
     assert server.requests == ["/start", "/books/one", "/huge", "/books/one", "/books/two"], server.requests
-    print("Sniff as corgi passed HTTPS, redirect, body limit, interactive link and cached Back checks")
+    send(f"sniff --dump {url}/move\n")
+    output = expect(prompt)
+    assert b"Caf?" in output and f"[1] {dest}/books/two".encode() in output, output
+    assert other.requests == ["/books/index", "/books/index?q=1"], other.requests
+    for path in ("downgrade", "loop"):
+        send(f"sniff --dump {url}/{path}\n")
+        output = expect(prompt)
+        assert b"Redirect refused" in output, output
+    assert server.requests.count("/loop") == 9, server.requests
+    print("Sniff as corgi passed HTTPS redirects across origins, downgrade and loop refusal, "
+          "Latin-1, body limit, interactive link and cached Back checks")
     if graphics:
         send("desktop --browser --smoke --frames 1\n")
         output = expect(prompt)
         assert b"[desktop-smoke] PASS" in output, output
         print("Sniff as corgi passed desktop compositor smoke test")
+
+
+@contextmanager
+def site(ctx):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.requests = []
+        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def main():
@@ -103,15 +146,10 @@ def main():
     if not args.skip_build:
         subprocess.run([sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch],
                        cwd=ROOT, check=True)
-    with tempfile.TemporaryDirectory(prefix="corgos-sniff-") as tmp, \
-            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with tempfile.TemporaryDirectory(prefix="corgos-sniff-") as tmp:
         work = Path(tmp)
-        server.requests = []
         ctx = certificates(work)
-        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with site(ctx) as server, site(ctx) as other:
             cmd = guest(args.arch, args.accel, work)
             graphics = args.arch == "x86_64"
             if graphics:
@@ -120,12 +158,9 @@ def main():
             with subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE) as proc:
                 try:
-                    exercise(proc, server, graphics)
+                    exercise(proc, server, other, graphics)
                 finally:
                     proc.kill()
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 if __name__ == "__main__":

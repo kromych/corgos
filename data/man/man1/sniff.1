@@ -4,16 +4,16 @@ NAME
     sniff - browse the text and links of an HTML page
 
 SYNOPSIS
-    sniff [--dump] [https://HOST/PATH | FILE]
+    sniff [--dump] [https://HOST/PATH | HOST | FILE]
 
 DESCRIPTION
-    Run sniff with no arguments for a start page. Press g to enter an HTTPS address, then Enter. Tab or n selects the next link, p selects the previous link and Enter follows it. Use b for Back, r to reload and q to quit. Up and Down scroll a line. Space and u scroll a page. Use t or G for the top or end. Esc cancels an address or a transfer. The last four pages stay in memory until you leave. The desktop version opens from Start or desktop --browser. Click the address bar to type or a link to follow it.
+    Run sniff with no arguments for a start page. A bare dotted host opens over HTTPS if no file of that name exists. Use ./ to require a local file. Press g to enter an HTTPS address, then Enter. Tab or n selects the next link, p selects the previous link and Enter follows it. Use b for Back, r to reload and q to quit. Up and Down scroll a line. Space and u scroll a page. Use t or G for the top or end. Esc cancels an address or a transfer. The last four pages stay in memory until you leave. The desktop version opens from Start or desktop --browser. Click the address bar to type or a link to follow it.
 
 OPTIONS
     --dump
         Print readable text and numbered link targets. Redirecting input or output also selects this mode. Local files must be regular UTF-8 files. Links cannot open files.
     Limits
-        HTTPS verifies the server using the system clock and trust store. Pages have a 30 second deadline, a 512 KiB input limit, up to 128 KiB of rendered ASCII text and 256 links. Only same-origin redirects are followed. No cookies, scripts, CSS, forms or automatic image requests.
+        HTTPS verifies the server using the system clock and trust store. Pages have a 30 second deadline, a 512 KiB input limit, up to 128 KiB of rendered ASCII text and 256 links. Sniff follows up to eight HTTPS redirects, including moves to other hosts. It verifies each destination and resolves links against the final address. It accepts UTF-8 and pages served as ISO-8859-1. No cookies, scripts, CSS, forms or automatic image requests.
 
 SEE ALSO
     desktop(1), feeds(1), more(1)

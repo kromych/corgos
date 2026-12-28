@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
-use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+use corgos_abi::posix::{ENOENT, O_RDONLY, S_IFMT, S_IFREG};
 use corgos_apps::{
     sniff::Loader,
     terminal::{frame_size, write_frame, Terminal},
@@ -14,7 +14,7 @@ use corgos_elf_posix::terminal::KeyEvent;
 use corgos_gfx::browser::{Browser, Ink, MAX_BODY};
 use libposix as posix;
 
-const HELP: &str = "usage: sniff [--dump] [https://HOST/PATH | FILE]\n\
+const HELP: &str = "usage: sniff [--dump] [https://HOST/PATH | HOST | FILE]\n\
 g Open address   Tab/p Next/previous link   Enter Follow   b Back   r Reload\n\
 Arrows Scroll   Space/u Page down/up   t/G Top/end   Esc Cancel   q Quit\n";
 
@@ -124,6 +124,14 @@ fn run(args: &[&str]) -> Result<(), &'static str> {
         [url] if url.contains("://") => {
             let mut browser = Browser::home();
             browser.navigate(url)?;
+            browser
+        }
+        [host] if host.contains('.') && host.split('.').all(|label| {
+            !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) && matches!(posix::lstat(host), Err(e) if e == -ENOENT) => {
+            let mut browser = Browser::home();
+            browser.navigate(&format!("https://{host}"))?;
             browser
         }
         [path] if !path.starts_with('-') => local(path)?,

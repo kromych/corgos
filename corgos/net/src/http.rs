@@ -45,6 +45,7 @@ pub struct ParsedUrl {
 #[derive(Debug, Clone)]
 pub struct HttpResponseMeta {
     pub status: u16,
+    pub content_type: Option<String>,
     pub content_length: Option<u64>,
     pub total_bytes: u64,
     pub final_url: String,
@@ -384,6 +385,7 @@ impl<S: HttpStream> HttpStream for AnyStream<S> {
 
 struct ParsedHeaders {
     status: u16,
+    content_type: Option<String>,
     content_length: Option<u64>,
     content_range: Option<(u64, u64)>, // (start, total)
     chunked: bool,
@@ -412,6 +414,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
         .ok_or(HttpError::BadResponse)?;
 
     let mut content_length = None;
+    let mut content_type = None;
     let mut content_range = None;
     let mut chunked = false;
     let mut location = None;
@@ -426,6 +429,8 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
                     return Err(HttpError::BadResponse);
                 }
                 content_length = Some(len);
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(String::from(val));
             } else if key.eq_ignore_ascii_case("content-range") {
                 content_range = parse_content_range(val);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
@@ -439,6 +444,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
     }
     Ok(ParsedHeaders {
         status,
+        content_type,
         content_length,
         content_range,
         chunked,
@@ -652,7 +658,38 @@ where
 {
     request_stream(
         connector, initial_url, unix_secs, trust_store, verify_mode, resume_offset,
-        extra_headers, None, false, on_headers, on_chunk,
+        extra_headers, None, Resource::Normal, on_headers, on_chunk,
+    )
+}
+
+enum Resource {
+    Normal,
+    Static,
+    Page(fn(&str, &str) -> Option<String>),
+}
+
+/// An anonymous browser GET. Validate each Location as a browser link before
+/// connecting. There is deliberately no input for cookies or custom headers.
+pub fn https_get_page<C, H, F>(
+    connector: &mut C,
+    url: &str,
+    unix_secs: u64,
+    trust_store: &TrustStore,
+    resolve: fn(&str, &str) -> Option<String>,
+    on_headers: H,
+    on_chunk: F,
+) -> Result<HttpResponseMeta, HttpError>
+where
+    C: HttpConnector,
+    H: FnMut(u16, Option<u64>, bool) -> Result<(), HttpError>,
+    F: FnMut(&[u8]) -> Result<(), HttpError>,
+{
+    if !parse_url(url)?.https {
+        return Err(HttpError::InvalidUrl);
+    }
+    request_stream(
+        connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
+        &[], None, Resource::Page(resolve), on_headers, on_chunk,
     )
 }
 
@@ -719,7 +756,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict, 0,
-        extra_headers, Some(PostBody { len: length, read: &mut read }), false, on_headers, on_chunk,
+        extra_headers, Some(PostBody { len: length, read: &mut read }), Resource::Normal, on_headers, on_chunk,
     )
 }
 
@@ -747,7 +784,7 @@ where
     }
     request_stream(
         connector, url, unix_secs, Some(trust_store), TlsVerifyMode::Strict,
-        resume.map_or(0, |(offset, _)| offset), &headers, None, true,
+        resume.map_or(0, |(offset, _)| offset), &headers, None, Resource::Static,
         |_, _, _| Ok(()), on_chunk,
     )
 }
@@ -762,7 +799,7 @@ fn request_stream<C, H, F>(
     resume_offset: u64,
     extra_headers: &[(&str, &str)],
     mut body: Option<PostBody<'_>>,
-    static_resource: bool,
+    resource: Resource,
     mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<HttpResponseMeta, HttpError>
@@ -807,7 +844,9 @@ where
             "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CorgOS/{}\r\n",
             parsed.path, host_hdr, corgos_abi::build_info::VERSION
         );
-        if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept")) {
+        if matches!(resource, Resource::Page(_)) {
+            req.push_str("Accept: text/html, text/plain\r\nAccept-Encoding: identity\r\n");
+        } else if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Accept")) {
             req.push_str("Accept: */*\r\n");
         }
         if let Some(data) = &body {
@@ -858,11 +897,14 @@ where
         let leftover = hdr_buf[hdr_end..].to_vec();
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
-            if body.is_some() || static_resource {
+            if body.is_some() || matches!(resource, Resource::Static) {
                 return Err(HttpError::HttpStatus(headers.status));
             }
             let loc = headers.location.ok_or(HttpError::BadResponse)?;
-            current_url = resolve_redirect(&parsed, &loc)?;
+            current_url = match resource {
+                Resource::Page(resolve) => resolve(&current_url, &loc).ok_or(HttpError::InvalidUrl)?,
+                _ => resolve_redirect(&parsed, &loc)?,
+            };
             let next = parse_url(&current_url)?;
             if (parsed.https && !next.https)
                 || (!extra_headers.is_empty()
@@ -893,7 +935,7 @@ where
         } else {
             headers.content_length
         };
-        if static_resource {
+        if matches!(resource, Resource::Static) {
             if headers.chunked || headers.content_length.is_none() {
                 return Err(HttpError::BadResponse);
             }
@@ -939,6 +981,7 @@ where
 
         return Ok(HttpResponseMeta {
             status: headers.status,
+            content_type: headers.content_type,
             content_length: full_size,
             total_bytes,
             final_url: current_url,

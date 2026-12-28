@@ -4,8 +4,8 @@
 use crate::{load_system_trust_store, net_client};
 use alloc::{string::String, vec::Vec};
 use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, SIGKILL, WNOHANG};
-use corgos_gfx::browser::{Browser, MAX_BODY, MAX_URL};
-use corgos_net::http::{http_get_stream_with_headers, HttpError};
+use corgos_gfx::browser::{resolve, Browser, MAX_BODY, MAX_URL};
+use corgos_net::http::{https_get_page, HttpError};
 use libcorgo::sys;
 use libposix as posix;
 
@@ -24,16 +24,12 @@ const ERRORS: &[&str] = &[
 
 fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
     let mut body = Vec::new();
-    let meta = http_get_stream_with_headers(
+    let meta = https_get_page(
         &mut net_client::Connector,
         url,
         net_client::unix_seconds().map_err(|_| 1usize)?,
-        Some(&load_system_trust_store()),
-        0,
-        &[
-            ("Accept", "text/html, text/plain"),
-            ("Accept-Encoding", "identity"),
-        ],
+        &load_system_trust_store(),
+        resolve,
         |_, len, _| {
             if len.is_some_and(|n| n > MAX_BODY as u64) {
                 return Err(HttpError::CallbackFailed);
@@ -57,8 +53,21 @@ fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
         HttpError::HttpStatus(401 | 403) => 8,
         _ => 0,
     })?;
-    if meta.final_url.len() > MAX_URL || !meta.final_url.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(7);
+    // Some sites still return Latin-1 to text browsers. Preserve non-ASCII
+    // characters until link validation and keep the same pipe size limit.
+    if meta.content_type.as_deref().is_some_and(|ty| {
+        ty.split(';').skip(1).filter_map(|p| p.split_once('=')).any(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("charset")
+                && v.trim().trim_matches('"').eq_ignore_ascii_case("iso-8859-1")
+        })
+    }) && !body.is_ascii() {
+        let size = body.len() + body.iter().filter(|b| !b.is_ascii()).count();
+        if size > MAX_BODY {
+            return Err(4);
+        }
+        let mut decoded = String::with_capacity(size);
+        decoded.extend(body.into_iter().map(char::from));
+        body = decoded.into_bytes();
     }
     Ok((meta.final_url, body))
 }

@@ -6,7 +6,8 @@ use alloc::{format, string::String};
 const MAX_TEXT: usize = 128 * 1024;
 const MAX_LINKS: usize = 256;
 
-pub(super) fn resolve(base: &str, href: &str) -> Option<String> {
+/// Resolve both links and redirect targets under the same HTTPS-only policy.
+pub fn resolve(base: &str, href: &str) -> Option<String> {
     let href = href.split('#').next()?.trim();
     if href.is_empty()
         || href.len() > MAX_URL

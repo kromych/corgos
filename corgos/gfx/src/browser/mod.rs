@@ -1,6 +1,7 @@
 //! Shared Sniff document, navigation and fixed-width layout. Fetching is
 //! handled by the application so the compositor never waits for a server.
 mod html;
+pub use html::resolve;
 
 use alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
