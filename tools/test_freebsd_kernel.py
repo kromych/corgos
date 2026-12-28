@@ -88,6 +88,14 @@ class Probe:
             raise RuntimeError(f"empty guest output {path}")
         return value
 
+    def elf_id(self, path: str, *, kernel: bool = False) -> str:
+        # File creation and linker success can still leave an all-zero mmap output.
+        output = self.check(f"xxd -p -l 20 {self.root}{path}")
+        machine = "3e00" if self.abi == "amd64" else "b700"
+        kind = "0[23]00" if kernel else "0100"  # ET_EXEC or ET_DYN vs. ET_REL
+        require(rf"^7f454c4602010109[0-9a-f]{{16}}{kind}{machine}$", output)
+        return self.object_id(path)
+
     def exercise(self, full: bool) -> None:
         machine, obj = self.machine, self.obj
         require(rf"^FreeBSD .* 14\.4-RELEASE .* {machine}$", self.execute("/usr/bin/uname -a"))
@@ -113,10 +121,11 @@ class Probe:
         # /usr/include provides the release's machine/ and x86/ include layouts.
         self.execute(f"/usr/bin/cc -O2 -ffreestanding -fno-builtin -D_KERNEL -nostdinc "
                      f"-I/usr/src/sys -I/usr/include -c {SOURCE} -o {obj}/unit.o")
-        self.object_id(f"{obj}/unit.o")
+        compiled = self.elf_id(f"{obj}/unit.o")
         self.stats("compiled one kernel translation unit")
         self.execute(f"/usr/bin/ld.lld --threads=1 -r {obj}/unit.o -o {obj}/linked.o")
-        self.object_id(f"{obj}/linked.o")
+        if self.elf_id(f"{obj}/linked.o") == compiled:
+            raise RuntimeError("linked output is identical to the compiler input")
         self.check(f"ls -l {self.root}{obj}")
         self.stats("relocatable link")
         print("PASS FreeBSD kernel configuration, object compilation and relocatable link", flush=True)
@@ -142,7 +151,7 @@ class Probe:
                     break
             else:
                 raise TimeoutError("GENERIC build exceeded --timeout")
-        self.object_id(f"/usr/obj/usr/src/{self.machine}.{self.abi}/sys/GENERIC/kernel")
+        self.elf_id(f"/usr/obj/usr/src/{self.machine}.{self.abi}/sys/GENERIC/kernel", kernel=True)
         self.stats("GENERIC kernel")
         print("PASS buildkernel GENERIC")
 

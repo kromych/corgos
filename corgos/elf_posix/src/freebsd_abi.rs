@@ -1,7 +1,7 @@
 //! FreeBSD 14 ELF64 wire formats for amd64 and arm64.
 //! See FreeBSD releng/14.4 sys/sys/{syscall,fcntl,stat,mman}.h.
 
-use crate::linux_abi::{linux_o_directory, LinuxArch, LinuxSyscall};
+use crate::linux_abi::{linux_o_directory, LinuxArch, LinuxSyscall, AT_FDCWD, AT_SYMLINK_FOLLOW};
 use alloc::{vec, vec::Vec};
 use corgos_abi::posix::*;
 
@@ -75,6 +75,11 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         }
         6 => Close,
         7 if a[2] & !3 == 0 && a[3] == 0 => Wait4,
+        9 => {
+            // FreeBSD link(2) follows the source if it is a symbolic link.
+            *a = [AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1], AT_SYMLINK_FOLLOW as u64, 0];
+            LinkAt
+        }
         10 => Unlink,
         12 => Chdir,
         13 => Fchdir,
@@ -102,6 +107,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         43 => GetEgid,
         47 => GetGid,
         54 => Ioctl,
+        57 => Symlink,
         58 => ReadLink,
         59 => ExecVe,
         60 => Umask,
@@ -205,6 +211,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         479 => Truncate,
         480 => Ftruncate,
         489 if a[3] == 0 => FaccessAt,
+        495 if a[4] as u32 & !AT_SYMLINK_FOLLOW == 0 => LinkAt,
         496 => MkdirAt,
         499 => {
             a[2] = open_flags(arch, a[2] as u32)?;
@@ -212,6 +219,7 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         }
         500 => ReadLinkAt,
         501 => RenameAt,
+        502 => SymlinkAt,
         503 => {
             a[2] = match a[2] {
                 0 => 0,

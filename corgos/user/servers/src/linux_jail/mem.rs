@@ -18,6 +18,7 @@ use corgos_abi::posix::*;
 use corgos_abi::vm::{align_up, VmPerms, PAGE_SIZE};
 use libcorgo::{sys, uprintln};
 
+const MAP_SHARED: i32 = 1;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MREMAP_MAYMOVE: u64 = 1;
@@ -128,6 +129,12 @@ pub fn handle_linux_mmap(
     let perms = prot_to_vm_perms(prot);
 
     let is_anon = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
+    // File mappings are private copies. A successful writable MAP_SHARED
+    // would silently discard linker output at munmap or exit. Reject before
+    // reserving a VA so callers can use their ordinary write fallback.
+    if !is_anon && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 {
+        return -EOPNOTSUPP as i64;
+    }
     let file_fid = if !is_anon {
         match st
             .procs

@@ -311,6 +311,15 @@ fn freebsd_numbers_never_fall_through_to_linux() {
         assert_eq!(decode(arch, 2, &mut a), Ok(LinuxSyscall::Fork));
         assert_eq!(decode(arch, 7, &mut a), Ok(LinuxSyscall::Wait4));
         assert_eq!(decode(arch, 66, &mut a), Ok(LinuxSyscall::Vfork));
+        let mut link = [123, 456, 0, 0, 0, 0];
+        assert_eq!(decode(arch, 9, &mut link), Ok(LinuxSyscall::LinkAt));
+        assert_eq!(link, [(-100i64) as u64, 123, (-100i64) as u64, 456, 0x400, 0]);
+        assert_eq!(decode(arch, 495, &mut link), Ok(LinuxSyscall::LinkAt));
+        link[4] |= 1;
+        assert_eq!(decode(arch, 495, &mut link), Ok(LinuxSyscall::Unknown(495)));
+        assert_eq!(decode(arch, 57, &mut a), Ok(LinuxSyscall::Symlink));
+        assert_eq!(decode(arch, 495, &mut a), Ok(LinuxSyscall::LinkAt));
+        assert_eq!(decode(arch, 502, &mut a), Ok(LinuxSyscall::SymlinkAt));
         a[1] = 0x100004;
         assert_eq!(decode(arch, 542, &mut a), Ok(LinuxSyscall::Pipe2));
         assert_eq!(a[1], 0o2004000);

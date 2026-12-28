@@ -1080,7 +1080,8 @@ pub fn handle_linux_path_ops(
             };
             let old_raw = st.read_remote_cstr(aspace, old_va);
             let new_raw = st.read_remote_cstr(aspace, new_va);
-            let Ok((old_host, _)) = st.resolve_linux_at(pid, old_dirfd, &old_raw, false) else {
+            let follow = sc == LinuxSyscall::LinkAt && a4 as u32 & AT_SYMLINK_FOLLOW != 0;
+            let Ok((old_host, _)) = st.resolve_linux_at(pid, old_dirfd, &old_raw, follow) else {
                 return Some(-ENOENT as i64);
             };
             let Ok((new_host, _)) = st.resolve_linux_at(pid, new_dirfd, &new_raw, false) else {

@@ -23,7 +23,7 @@ BASE = {
     "aarch64": ("arm64", "aarch64", "c456bf75ee3d0b4da0b0b527402b0a9e61497f02756b2cc5801b51e80b3f90c4"),
 }
 FILES = {
-    "bin/echo", "bin/cat", "bin/pwd", "bin/cp", "bin/ls", "bin/mkdir", "bin/sh",
+    "bin/echo", "bin/cat", "bin/pwd", "bin/cp", "bin/ln", "bin/ls", "bin/mkdir", "bin/sh",
     "usr/bin/true", "usr/bin/false", "usr/bin/nc", "usr/bin/uname", "usr/bin/make", "libexec/ld-elf.so.1",
     "lib/libc.so.7", "lib/libutil.so.9", "lib/libtinfow.so.9", "lib/libedit.so.8",
     "lib/libipsec.so.4", "lib/libsbuf.so.6", "lib/libstats.so.0", "lib/libm.so.5",
@@ -72,6 +72,9 @@ def build_archive(source: Path, dest: Path) -> None:
         with tarfile.open(source, "r|xz") as base:
             for member in base:
                 name = member.name.removeprefix("./")
+                # The arm64 archive stores the bytes of the ln/link pair under link.
+                if name == "bin/link" and member.isfile():
+                    name = "bin/ln"
                 if name not in wanted or not member.isfile():
                     continue
                 data = base.extractfile(member).read()
@@ -117,6 +120,9 @@ def exercise(g: Jail) -> None:
     g.check(prefix + "/bin/cp /etc/message /tmp/copy/data")
     expect_line(g.check(prefix + "/bin/ls -1 /tmp/copy"), "data")
     expect_line(g.check(prefix + "/bin/cat /tmp/copy/data"), MESSAGE)
+    g.check(prefix + "/bin/ln /tmp/copy/data /tmp/hard")
+    g.check(prefix + "/bin/ln -s hard /tmp/relative")
+    expect_line(g.check(prefix + "/bin/cat /tmp/relative"), MESSAGE)
     g.check("jail exec server /bin/cat /tmp/copy/data", ok=False)
     print("PASS FreeBSD startup, file and directory operations, independent roots")
     # Both nc processes are stock FreeBSD binaries, including their socket ABI.
