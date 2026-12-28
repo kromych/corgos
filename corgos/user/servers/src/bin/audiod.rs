@@ -23,12 +23,15 @@ use corgos_abi::cap::{CapId, CapKind, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::vm::{VmPerms, PAGE_SIZE};
 use corgos_audio::hda::*;
-use corgos_audio::mixer::PcmPlaybackRing;
+use corgos_audio::mixer::{PcmPlaybackRing, VirtualClock};
 use corgos_audio::protocol::*;
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP,
 };
 use libcorgo::{heap, sys, uprintln};
+
+#[path = "audiod/playback.rs"]
+mod playback;
 
 const BDL_PERIODS: usize = 4;
 const PERIOD_BYTES: usize = 4096; // 1024 stereo 16-bit frames @ 48 kHz (~21.3 ms)
@@ -85,6 +88,7 @@ struct HdaHw {
     // Output stream BDL + 4 x 4 KiB DMA period buffers
     pcm_dma_va: u64,
     last_filled_period: usize,
+    period_frames: [usize; BDL_PERIODS],
     codec_addr: u8,
     codec_vendor: u32,
     paths: Vec<HdaOutputPath>,
@@ -147,6 +151,7 @@ impl HdaHw {
             probe: Some(HdaProbeBudget::new(sys::clock_ns())),
             pcm_dma_va: 0,
             last_filled_period: BDL_PERIODS - 1,
+            period_frames: [0; BDL_PERIODS],
             codec_addr: 0,
             codec_vendor: 0,
             paths: Vec::new(),
@@ -678,6 +683,7 @@ impl HdaHw {
                     PERIOD_BYTES,
                 )
             };
+            self.period_frames[p] = ring.queued_frames().min(PERIOD_BYTES / 4);
             ring.drain_to_dma_period(dst);
             self.last_filled_period = p;
             guard += 1;
@@ -784,8 +790,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     signal_daemon_ready();
 
-    let mut last_virtual_ns = sys::clock_ns();
+    let mut virtual_clock = VirtualClock::new(sys::clock_ns());
     let mut virtual_sink_buf = [0u8; PERIOD_BYTES];
+    let mut playback = playback::Playback::default();
 
     loop {
         let mut wait_items = [
@@ -805,12 +812,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let wait_count = if irq_notif != 0 { 2 } else { 1 };
         // When audio is queued, keep a 20 ms fallback wake for virtual sink or coalesced IRQs;
         // when idle with no queued audio, block indefinitely with zero CPU usage.
-        let timeout_ns = if ring.queued_frames() > 0 {
+        let timeout_ns = if playback.active() {
+            10_000_000
+        } else if ring.queued_frames() > 0 {
             20_000_000
         } else {
             0
         };
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout_ns);
+        playback.expire(&mut ring, &mut hw);
 
         if wait_count == 2 && wait_items[1].triggered_badge != 0 {
             if let Some(ref mut h) = hw {
@@ -819,24 +829,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
             let _ = sys::irq_ack(SLOT_HW_IRQ);
         } else if let Some(ref mut h) = hw {
-            if ring.queued_frames() > 0 {
+            if playback.active() || ring.queued_frames() > 0 {
                 h.refill_completed_periods(&mut ring);
             }
-        } else if ring.queued_frames() > 0 {
-            let now = sys::clock_ns();
-            let elapsed_ns = now.saturating_sub(last_virtual_ns);
-            let due_frames = ((elapsed_ns as u128 * AUDIO_OUTPUT_RATE as u128) / 1_000_000_000) as usize;
-            if due_frames >= 256 {
-                last_virtual_ns = now;
-                let mut rem = due_frames.min(4096);
-                while rem > 0 {
-                    let take = rem.min(PERIOD_BYTES / 4);
-                    ring.drain_to_dma_period(&mut virtual_sink_buf[..take * 4]);
-                    rem -= take;
-                }
-            }
         } else {
-            last_virtual_ns = sys::clock_ns();
+            let mut rem = virtual_clock.due(sys::clock_ns());
+            while rem > 0 && (playback.active() || ring.queued_frames() > 0) {
+                let take = rem.min(PERIOD_BYTES / 4);
+                ring.drain_to_dma_period(&mut virtual_sink_buf[..take * 4]);
+                rem -= take;
+            }
         }
 
         if wait_items[0].triggered_badge != 0 {
@@ -845,6 +847,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
+                if msg.tag == corgos_abi::posix::PosixOp::AudioStream as u64 {
+                    playback.handle(&msg, reply_cap, scratch_va, &mut ring, &mut hw);
+                    continue;
+                }
                 let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
                 let mut rep = IpcMsg::default();
                 match msg.tag {
@@ -910,6 +916,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         rep.words[1] = u64::from(muted);
                     }
                     AUDIO_OP_CLEAR_QUEUE => {
+                        playback.cancel(&mut ring, &mut hw);
                         ring.clear_queue();
                         rep.words[0] = 0;
                     }
@@ -918,6 +925,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         rep.words[1] = ring.free_frames() as u64;
                     }
                     AUDIO_OP_WRITE_PCM => {
+                        playback.cancel(&mut ring, &mut hw);
                         let byte_len = (msg.words[0] as usize).min(AUDIO_MAX_IPC_BYTES);
                         let src_rate = if msg.words[1] == 0 {
                             AUDIO_OUTPUT_RATE

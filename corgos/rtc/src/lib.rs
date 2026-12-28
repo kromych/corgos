@@ -9,6 +9,7 @@ pub use native::{Decoder, Transport};
 pub type Result<T> = core::result::Result<T, &'static str>;
 mod ice;
 pub mod opus;
+pub mod playout;
 mod receiver;
 mod rtp;
 mod sdp;

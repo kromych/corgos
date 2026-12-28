@@ -2466,8 +2466,11 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     let gfx_send =
         sys::cap_derive(gfx_ep, CapRights::SEND | CapRights::GRANT | CapRights::DERIVE, 0)
             .expect("gfx send");
+    // posixd derives a badged playback relay. The raw endpoint remains
+    // restricted to host root with client_cap reducing rights to SEND.
     let audio_send =
-        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio send");
+        sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT | CapRights::DERIVE, 0)
+            .expect("audio send");
     let jail_ctrl = sys::cap_create(CapKind::JailControl, CAP_ROOT_CPU_CONTROL as u64, 0, 0)
         .expect("mint jail ctrl");
     let mut posix_deps = DaemonId::Serial0.bit()

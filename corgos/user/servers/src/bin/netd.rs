@@ -27,7 +27,8 @@ use alloc::vec::Vec;
 use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
-    nic_binding_key, validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EMFILE, ENODEV, ENOENT, ENOSYS, POLLNVAL,
+    nic_binding_key, udp_request, validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EIO, EMFILE,
+    ENODEV, ENOENT, ENOSYS, POLLERR, POLLNVAL,
     SOCK_DGRAM, SOCK_STREAM,
 };
 use corgos_abi::vm::VmPerms;
@@ -353,6 +354,39 @@ impl NetServer {
         Ok((nic_idx, inner_sid))
     }
 
+    /// Unlike a wildcard bind, an advertised UDP endpoint cannot silently
+    /// move to another NIC after a link change, even on the same subnet.
+    fn udp_endpoint(&mut self, msg: &IpcMsg) -> Result<(u32, u16), i32> {
+        udp_request(msg, sys::clock_ns())?;
+        let sid = msg.words[0] as u32;
+        if msg.tag == PosixOp::UdpBind as u64 {
+            if !matches!(self.get_sock(sid), Some(GlobalSock::Unbound { sock_type: SOCK_DGRAM })) {
+                return Err(-EINVAL);
+            }
+            let [_, ip, port, lo, hi, _] = msg.words;
+            let key = [lo, hi];
+            let ip = ip as u32;
+            let mut matches = self.nics.iter().enumerate().filter(|(_, n)| {
+                n.has_hw_link() && n.stack.has_ipv4() && u32::from_be_bytes(n.stack.local_ip()) == ip
+                    && (key == [0; 2] || nic_binding_key(n.name) == Some(key))
+            });
+            let (target, _) = matches.next().ok_or(-ENODEV)?;
+            if matches.next().is_some() || ip == u32::from_be_bytes(LOOPBACK_IP) {
+                return Err(-EINVAL);
+            }
+            let (ni, inner) = self.materialize_single(sid, target)?;
+            self.nics[ni].stack.bind(inner, ip, port as u16)?;
+        }
+        let Some(GlobalSock::Single { nic_idx, inner_sid }) = self.get_sock(sid) else {
+            return Err(-EBADF);
+        };
+        let nic = &self.nics[*nic_idx];
+        if !nic.has_hw_link() || !nic.stack.has_ipv4() {
+            return Err(-ENODEV);
+        }
+        nic.stack.udp_local_addr(*inner_sid)
+    }
+
     fn bind_socket(&mut self, gsid: u32, ip: u32, port: u16, key: [u64; 2]) -> Result<(), i32> {
         if key != [0; 2] {
             // A source address alone can match multiple interfaces. Attach
@@ -492,7 +526,12 @@ impl NetServer {
     fn poll_socket(&self, gsid: u32) -> i16 {
         match self.get_sock(gsid) {
             Some(GlobalSock::Single { nic_idx, inner_sid }) => {
-                self.nics[*nic_idx].stack.poll_revents(*inner_sid)
+                let nic = &self.nics[*nic_idx];
+                match nic.stack.udp_local_addr(*inner_sid) {
+                    Ok(_) if !nic.has_hw_link() || !nic.stack.has_ipv4() => POLLERR,
+                    Err(e) if e == -ENODEV => POLLERR,
+                    _ => nic.stack.poll_revents(*inner_sid),
+                }
             }
             Some(GlobalSock::Wildcard { inner_sids, .. }) => {
                 let mut rev = 0i16;
@@ -724,6 +763,24 @@ impl NetServer {
 
     fn handle_ipc(&mut self, msg: IpcMsg, now: u64, defer_tx_flush: bool, dirty_mask: &mut u8) -> IpcMsg {
         let mut reply = IpcMsg::default();
+        let udp = msg.tag == PosixOp::UdpTrySend as u64 || msg.tag == PosixOp::UdpTryRecv as u64;
+        if udp || msg.tag == PosixOp::UdpBind as u64 || msg.tag == PosixOp::UdpLocal as u64 {
+            match self.udp_endpoint(&msg) {
+                Ok((ip, port)) if !udp => {
+                    reply.words[1] = ip as u64;
+                    reply.words[2] = port as u64;
+                    return reply;
+                }
+                Err(e) => {
+                    for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                        let _ = sys::cap_delete(cap);
+                    }
+                    reply.words[0] = e as u64;
+                    return reply;
+                }
+                Ok(_) => {}
+            }
+        }
         match msg.tag {
             x if x == PosixOp::NetStat as u64 => {
                 let text = self.format_net_stat(msg.words[0]);
@@ -852,6 +909,9 @@ impl NetServer {
                         reply.words[1] = u32::from_be_bytes(nic.stack.local_ip()) as u64;
                         reply.words[2] = nic.stack.prefix_len() as u64;
                         reply.words[3] = peer as u64;
+                        if let Some(key) = nic_binding_key(nic.name) {
+                            reply.words[4..6].copy_from_slice(&key);
+                        }
                     }
                 }
             }
@@ -951,7 +1011,7 @@ impl NetServer {
                     };
                 }
             }
-            x if x == PosixOp::SendTo as u64 => {
+            x if x == PosixOp::SendTo as u64 || x == PosixOp::UdpTrySend as u64 => {
                 let gsid = msg.words[0] as u32;
                 let len = (msg.words[1] as usize).min(NET_SHM_MAX);
                 let dst_ip = msg.words[2] as u32;
@@ -1014,7 +1074,7 @@ impl NetServer {
                     Err(e) => (e as i64) as u64,
                 };
             }
-            x if x == PosixOp::RecvFrom as u64 => {
+            x if x == PosixOp::RecvFrom as u64 || x == PosixOp::UdpTryRecv as u64 => {
                 let gsid = msg.words[0] as u32;
                 let max_len = (msg.words[1] as usize).min(NET_SHM_MAX);
                 let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -1040,14 +1100,20 @@ impl NetServer {
                 let recv_res = match sock_info {
                     Ok((ni, is)) => {
                         *dirty_mask |= 1u8 << (ni.min(7));
-                        let r = if mapped {
-                            // SAFETY: `self.scratch_va` maps `shm_cap` RW for `pages * 4096 >= max_len`.
-                            let dst = unsafe {
-                                core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, max_len)
-                            };
-                            self.nics[ni].stack.try_recv_into_opt(is, dst, now, false)
+                        let r = if !mapped && max_len > 0 {
+                            Err(-EIO)
                         } else {
-                            self.nics[ni].stack.try_recv_into_opt(is, &mut [], now, false)
+                            let dst = if mapped {
+                                // SAFETY: `self.scratch_va` maps `shm_cap` RW for `pages * 4096 >= max_len`.
+                                unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, max_len) }
+                            } else {
+                                &mut []
+                            };
+                            if udp {
+                                self.nics[ni].stack.try_recv_datagram(is, dst)
+                            } else {
+                                self.nics[ni].stack.try_recv_into_opt(is, dst, now, false)
+                            }
                         };
                         r.map(|v| (ni, v))
                     }
@@ -2662,7 +2728,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                     break;
                 };
-                if msg.tag == PosixOp::SendTo as u64 || msg.tag == PosixOp::RecvFrom as u64 {
+                if msg.tag == PosixOp::SendTo as u64 || msg.tag == PosixOp::RecvFrom as u64
+                    || msg.tag == PosixOp::UdpTrySend as u64 || msg.tag == PosixOp::UdpTryRecv as u64
+                {
                     need_batch_poll = true;
                 }
                 let reply = srv.handle_ipc(msg, after_now, true, &mut dirty_mask);

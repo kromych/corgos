@@ -30,6 +30,36 @@ struct ShmScratch {
     va: u64,
 }
 
+/// Media operations have independent timers. Do not hold the process-wide
+/// scratch mutex over a socket wait or a playback transfer.
+struct TransferWindow<const PAGES: usize> {
+    cap: CapId,
+    va: u64,
+}
+
+impl<const PAGES: usize> TransferWindow<PAGES> {
+    fn new() -> Result<Self, i32> {
+        let cap = sys::frame_alloc(PAGES).map_err(|_| -ENOMEM)?.0;
+        let bytes = PAGES as u64 * 4096;
+        let va = heap::reserve_va_range(bytes);
+        if sys::vm_map(CAP_SELF_ASPACE, cap, va, VmPerms::READ | VmPerms::WRITE, PAGES as u64).is_err() {
+            heap::release_va_range(va, bytes);
+            let _ = sys::cap_delete(cap);
+            return Err(-ENOMEM);
+        }
+        Ok(Self { cap, va })
+    }
+}
+
+impl<const PAGES: usize> Drop for TransferWindow<PAGES> {
+    fn drop(&mut self) {
+        if sys::vm_unmap(CAP_SELF_ASPACE, self.va, PAGES as u64).is_ok() {
+            heap::release_va_range(self.va, PAGES as u64 * 4096);
+        }
+        let _ = sys::cap_delete(self.cap);
+    }
+}
+
 static SHM: Mutex<Option<ShmScratch>> = Mutex::new(None);
 
 #[inline]
@@ -544,6 +574,11 @@ pub fn camera_capture_yuy2(bus: u8, slot: u8, out: &mut [u8]) -> Result<(usize, 
 mod camera;
 pub use camera::MjpegStream;
 use camera::capture_frame;
+
+mod udp;
+pub use udp::UdpSocket;
+mod playback;
+pub use playback::{AudioStatus, AudioStream};
 
 /// Request exclusive access before using the physical screen, input or clipboard.
 pub fn require_console_display(program: &str) {

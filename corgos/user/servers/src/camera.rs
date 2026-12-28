@@ -36,15 +36,15 @@ pub fn relay(msg: &IpcMsg, has_usb: bool) -> Result<[u64; IPC_MAX_WORDS], i32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Owner {
-    pid: u32,
+pub(super) struct Owner {
+    pub(super) pid: u32,
     aspace: CapId,
     login: u32,
     uid: u32,
-    generation: u64,
+    pub(super) generation: u64,
 }
 
-fn owner(procs: &BTreeMap<u32, PosixProc>, leader: u32, tty: u8, generation: u64, pid: u32) -> Option<Owner> {
+pub(super) fn owner(procs: &BTreeMap<u32, PosixProc>, leader: u32, tty: u8, generation: u64, pid: u32) -> Option<Owner> {
     let job = foreground_camera_job(leader, tty, pid, MAX_PROCS, |current| {
         let p = procs.get(&current)?;
         let terminal = |fd: usize| match p.fds.get(fd) {
@@ -169,7 +169,7 @@ impl PosixState {
         }
     }
 
-    fn camera_owner(&self, pid: u32) -> Result<Owner, i32> {
+    pub(super) fn media_owner(&self, pid: u32) -> Result<Owner, i32> {
         let vt = self.active_vt;
         let leader = self.vt_shell_pids[vt as usize];
         let mut who = owner(&self.procs, leader, tty_for_vt(vt), 0, pid).ok_or(-EPERM)?;
@@ -206,7 +206,7 @@ impl PosixState {
     }
 
     fn camera_capture(&mut self, pid: u32, msg: &IpcMsg) -> Result<IpcMsg, i32> {
-        let caller = self.camera_owner(pid)?;
+        let caller = self.media_owner(pid)?;
         let selector = camera_selector(msg)?;
         let [_, _, poll, abort, deadline, format] = msg.words;
         let streaming = format == CAMERA_MJPEG_STREAM;
@@ -270,7 +270,7 @@ impl PosixState {
                 return Err(-EIO);
             }
             capture.token = w;
-            if self.camera_owner(pid) != Ok(caller) {
+            if self.media_owner(pid) != Ok(caller) {
                 capture.cancel();
                 return Err(-EPERM);
             }
@@ -299,7 +299,7 @@ impl PosixState {
             && (!bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]))
         {
             Err(-EIO)
-        } else if self.camera_owner(pid) != Ok(caller) {
+        } else if self.media_owner(pid) != Ok(caller) {
             Err(-EPERM)
         } else if self.write_client_bytes(msg.caps[0], bytes) != bytes.len() {
             Err(-EFAULT)

@@ -2285,3 +2285,98 @@ fn streaming_post_acknowledgements_are_complete_and_bounded() {
         assert_eq!(result, Err(HttpError::IoError));
     }
 }
+
+#[test]
+fn udp_bound_endpoint_rejects_bad_sends_and_stale_addresses() {
+    use corgos_abi::posix::{EADDRINUSE, EINVAL, EMSGSIZE, ENODEV, UDP_MAX_PAYLOAD};
+
+    let ip = u32::from_be_bytes([10, 0, 2, 15]);
+    let peer = u32::from_be_bytes([10, 0, 2, 2]);
+    let mut net = CorgosNetStack::new([2, 0, 0, 0, 0, 1], ip.to_be_bytes(), peer.to_be_bytes());
+    let first = net.create_socket(SOCK_DGRAM).unwrap();
+    net.bind(first, ip, 40000).unwrap();
+    let sid = net.create_socket(SOCK_DGRAM).unwrap();
+    assert_eq!(net.udp_local_addr(sid), Err(-EINVAL));
+    assert_eq!(net.bind(sid, ip, 40000), Err(-EADDRINUSE));
+    net.bind(sid, ip, 0).unwrap();
+    let endpoint = net.udp_local_addr(sid).unwrap();
+    assert_eq!(endpoint.0, ip);
+    assert_ne!(endpoint.1, 40000);
+    assert_ne!(endpoint.1, 0);
+    let too_large = [1; UDP_MAX_PAYLOAD + 1];
+    for socket in [sid, net.create_socket(SOCK_DGRAM).unwrap()] {
+        assert_eq!(net.send_data(socket, peer, 0, b"x", 1), Err(-EINVAL));
+        assert_eq!(net.send_data(socket, peer, 2001, &too_large, 2), Err(-EMSGSIZE));
+        if socket != sid {
+            // Failed implicit promotion must not leave a phantom binding.
+            net.bind(socket, ip, 2002).unwrap();
+        }
+    }
+    net.set_static_ipv4([10, 0, 2, 16], 24, Some(peer.to_be_bytes()));
+    assert_eq!(net.udp_local_addr(sid), Err(-ENODEV));
+    assert_eq!(net.try_recv_datagram(sid, &mut [0; 64]), Err(-ENODEV));
+}
+
+#[test]
+fn udp_bursts_report_pressure_drop_whole_datagrams_and_recover() {
+    use corgos_abi::posix::{EAGAIN, EMSGSIZE, POLLIN, POLLOUT, UDP_MAX_PAYLOAD};
+
+    let ip = u32::from_be_bytes([10, 0, 2, 15]);
+    let peer = u32::from_be_bytes([10, 0, 2, 2]);
+    let mut net = CorgosNetStack::new([2, 0, 0, 0, 0, 1], ip.to_be_bytes(), peer.to_be_bytes());
+    let mut rx = CorgosNetStack::new([2, 0, 0, 0, 0, 2], peer.to_be_bytes(), ip.to_be_bytes());
+    let mut now = 1_000_000;
+    let sid = net.create_socket(SOCK_DGRAM).unwrap();
+    let rid = rx.create_socket(SOCK_DGRAM).unwrap();
+    net.bind(sid, ip, 0).unwrap();
+    rx.bind(rid, peer, 0).unwrap();
+    let (_, port) = rx.udp_local_addr(rid).unwrap();
+    let (_, source) = net.udp_local_addr(sid).unwrap();
+    let mut dst = [0u8; UDP_MAX_PAYLOAD];
+    net.send_data(sid, peer, port, &[7; UDP_MAX_PAYLOAD], now).unwrap();
+    pump_wire(&mut net, &mut rx, &mut now, 6);
+    assert_eq!(rx.try_recv_datagram(rid, &mut dst), Ok(Some((UDP_MAX_PAYLOAD, ip, source))));
+    assert_eq!(dst, [7; UDP_MAX_PAYLOAD]);
+
+    // Test both metadata and byte limits before pumping the device.
+    for (len, slots) in [(1, 16), (1024, 8)] {
+        for seq in 0..slots {
+            let packet = [seq; 1024];
+            net.send_data_opt(sid, peer, port, &packet[..len], now, false).unwrap();
+        }
+        assert_eq!(net.poll_revents(sid) & POLLOUT, 0);
+        assert_eq!(net.send_data_opt(sid, peer, port, b"x", now, false), Err(-EAGAIN));
+        pump_wire(&mut net, &mut rx, &mut now, 3);
+        assert_ne!(net.poll_revents(sid) & POLLOUT, 0);
+        assert_ne!(rx.poll_revents(rid) & POLLIN, 0);
+        // Overflow RX by four packets while the original queue remains full.
+        for _ in 0..4 {
+            net.send_data(sid, peer, port, b"drop", now).unwrap();
+        }
+        pump_wire(&mut net, &mut rx, &mut now, 3);
+        for seq in 0..slots {
+            assert_eq!(rx.try_recv_datagram(rid, &mut dst), Ok(Some((len, ip, source))));
+            assert_eq!(&dst[..len], &[seq; 1024][..len]);
+        }
+        assert_eq!(rx.try_recv_datagram(rid, &mut dst), Ok(None));
+        assert_eq!(rx.poll_revents(rid) & POLLIN, 0);
+    }
+
+    for packet in [&b"too long"[..], b"next", b"legacy", b""] {
+        net.send_data(sid, peer, port, packet, now).unwrap();
+    }
+    pump_wire(&mut net, &mut rx, &mut now, 3);
+    let mut tiny = [0; 4];
+    assert_eq!(rx.try_recv_datagram(rid, &mut tiny), Err(-EMSGSIZE));
+    assert_eq!(tiny, [0; 4]);
+    assert_eq!(rx.try_recv_datagram(rid, &mut tiny), Ok(Some((4, ip, source))));
+    assert_eq!(&tiny, b"next");
+    assert_eq!(rx.try_recv_into(rid, &mut tiny, now), Ok(Some((4, ip, source))));
+    assert_eq!(&tiny, b"lega");
+    assert_eq!(rx.try_recv_datagram(rid, &mut []), Ok(Some((0, ip, source))));
+    assert_eq!(rx.try_recv_datagram(rid, &mut dst), Ok(None));
+    rx.close_socket(rid, now);
+    let replacement = rx.create_socket(SOCK_DGRAM).unwrap();
+    rx.bind(replacement, peer, port).unwrap();
+    assert_eq!(rx.try_recv_datagram(replacement, &mut dst), Ok(None));
+}

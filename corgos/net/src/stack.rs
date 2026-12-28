@@ -23,7 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{
     validate_hostname, EADDRINUSE, EAGAIN, EBADF, ECONNREFUSED, EINVAL, ENOENT, ENOTCONN, POLLHUP,
-    ETIMEDOUT, POLLERR, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
+    EMSGSIZE, ENODEV, ETIMEDOUT, POLLERR, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM, UDP_MAX_PAYLOAD,
 };
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken};
@@ -748,6 +748,17 @@ impl CorgosNetStack {
         p
     }
 
+    fn alloc_udp_port(&mut self) -> Result<u16, i32> {
+        // At most one distinct port per managed socket can be occupied.
+        for _ in 0..=self.managed.len().min(20_000) {
+            let port = self.alloc_port();
+            if !self.managed.iter().flatten().any(|s| s.sock_type == SOCK_DGRAM && s.local_port == port) {
+                return Ok(port);
+            }
+        }
+        Err(-EADDRINUSE)
+    }
+
     fn is_loopback_ip(&self, ip: u32) -> bool {
         ip == 0 || ip == u32::from_be_bytes(LOOPBACK_IP)
     }
@@ -1127,21 +1138,20 @@ impl CorgosNetStack {
         if self.sock_ref(sid)?.local_port != 0 {
             return Err(-EINVAL);
         }
-        let port = if port == 0 { self.alloc_port() } else { port };
+        let stype = self.sock_ref(sid)?.sock_type;
+        let port = match (port, stype) {
+            (0, SOCK_DGRAM) => self.alloc_udp_port()?,
+            (0, _) => self.alloc_port(),
+            _ => port,
+        };
         for s in self.managed.iter().flatten() {
-            if s.id != sid && s.local_port == port && s.local_port != 0 && s.sock_type == self.sock_ref(sid)?.sock_type {
+            if s.id != sid && s.local_port == port && s.sock_type == stype {
                 return Err(-EADDRINUSE);
             }
         }
         let is_ext = !self.is_loopback_ip(ip);
-        let stype = self.sock_ref(sid)?.sock_type;
-
         if is_ext && stype == SOCK_DGRAM {
-            let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
-            let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
-            let mut sock = udp::Socket::new(rx, tx);
-            sock.bind(IpListenEndpoint { addr: None, port })
-                .map_err(|_| -EADDRINUSE)?;
+            let sock = Self::udp_socket(port)?;
             let h = self.sockets.add(sock);
             let s = self.sock_mut(sid)?;
             s.local_ip = ip;
@@ -1441,6 +1451,37 @@ impl CorgosNetStack {
         self.sock_ref(sid).map_or((0, 0), |s| (s.peer_ip, s.peer_port))
     }
 
+    fn udp_socket(port: u16) -> Result<udp::Socket<'static>, i32> {
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
+        let mut sock = udp::Socket::new(buffer(), buffer());
+        sock.bind(IpListenEndpoint { addr: None, port }).map_err(|_| -EADDRINUSE)?;
+        Ok(sock)
+    }
+
+    fn udp_send(sock: &mut udp::Socket<'_>, ip: u32, port: u16, data: &[u8]) -> Result<(), i32> {
+        if data.len() > UDP_MAX_PAYLOAD {
+            return Err(-EMSGSIZE);
+        }
+        let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(ip.to_be_bytes())), port);
+        sock.send_slice(data, ep).map_err(|err| match err {
+            udp::SendError::BufferFull => -EAGAIN,
+            udp::SendError::Unaddressable => -EINVAL,
+        })
+    }
+
+    /// Only a socket explicitly bound to this NIC's current IP is eligible.
+    /// Do not report a replacement DHCP address as the original binding.
+    pub fn udp_local_addr(&self, sid: u32) -> Result<(u32, u16), i32> {
+        let s = self.sock_ref(sid)?;
+        if !matches!(s.backend, SockBackend::SmolUdp(_)) || s.local_port == 0 || s.local_ip == 0 {
+            return Err(-EINVAL);
+        }
+        if s.local_ip != u32::from_be_bytes(self.local_ip) {
+            return Err(-ENODEV);
+        }
+        Ok((s.local_ip, s.local_port))
+    }
+
     pub fn send_data(
         &mut self,
         sid: u32,
@@ -1471,8 +1512,7 @@ impl CorgosNetStack {
             )
         };
         if src_port == 0 && stype == SOCK_DGRAM {
-            src_port = self.alloc_port();
-            self.sock_mut(sid)?.local_port = src_port;
+            src_port = self.alloc_udp_port()?;
         }
 
         match self.sock_ref(sid)?.backend {
@@ -1508,6 +1548,7 @@ impl CorgosNetStack {
             }
             SockBackend::LoopUdp { .. } => {
                 if self.is_loopback_ip(eff_ip) || eff_ip == u32::from_be_bytes(self.local_ip) {
+                    self.sock_mut(sid)?.local_port = src_port;
                     let target_id = self
                         .managed
                         .iter()
@@ -1529,31 +1570,22 @@ impl CorgosNetStack {
                     return Ok((data.len(), None));
                 }
                 // Promote loopback UDP socket to an external `smoltcp` UDP socket on first external send.
-                let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
-                let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 8192]);
-                let mut sock = udp::Socket::new(rx, tx);
-                let _ = sock.bind(IpListenEndpoint { addr: None, port: src_port });
-                let ep = IpEndpoint::new(
-                    IpAddress::Ipv4(Ipv4Address::from_octets(eff_ip.to_be_bytes())),
-                    eff_port,
-                );
-                let _ = sock.send_slice(data, ep);
+                let mut sock = Self::udp_socket(src_port)?;
+                Self::udp_send(&mut sock, eff_ip, eff_port, data)?;
                 let h = self.sockets.add(sock);
-                self.sock_mut(sid)?.backend = SockBackend::SmolUdp(h);
-                self.poll(now_ns);
+                let s = self.sock_mut(sid)?;
+                s.local_port = src_port;
+                s.backend = SockBackend::SmolUdp(h);
+                if poll_now {
+                    self.poll(now_ns);
+                }
                 Ok((data.len(), None))
             }
             SockBackend::SmolUdp(h) => {
-                let ep = IpEndpoint::new(
-                    IpAddress::Ipv4(Ipv4Address::from_octets(eff_ip.to_be_bytes())),
-                    eff_port,
-                );
-                self.sockets
-                    .get_mut::<udp::Socket>(h)
-                    .send_slice(data, ep)
-                    .map_err(|_| -EAGAIN)?;
-                self.poll(now_ns);
-                let _ = stype;
+                Self::udp_send(self.sockets.get_mut::<udp::Socket>(h), eff_ip, eff_port, data)?;
+                if poll_now {
+                    self.poll(now_ns);
+                }
                 Ok((data.len(), None))
             }
         }
@@ -1593,6 +1625,18 @@ impl CorgosNetStack {
         dst: &mut [u8],
         now_ns: u64,
         poll_now: bool,
+    ) -> Result<Option<(usize, u32, u16)>, i32> {
+        self.recv_into(sid, dst, now_ns, poll_now, false)
+    }
+
+    /// A partial RTP or control packet must never be presented as a complete datagram.
+    pub fn try_recv_datagram(&mut self, sid: u32, dst: &mut [u8]) -> Result<Option<(usize, u32, u16)>, i32> {
+        self.udp_local_addr(sid)?;
+        self.recv_into(sid, dst, 0, false, true)
+    }
+
+    fn recv_into(
+        &mut self, sid: u32, dst: &mut [u8], now_ns: u64, poll_now: bool, reject_truncated: bool,
     ) -> Result<Option<(usize, u32, u16)>, i32> {
         let max_len = dst.len();
         let (peer_ip, peer_port) = {
@@ -1646,6 +1690,9 @@ impl CorgosNetStack {
             let sock = self.sockets.get_mut::<udp::Socket>(smol_h.1);
             if sock.can_recv() {
                 if let Ok((data, meta)) = sock.recv() {
+                    if reject_truncated && data.len() > max_len {
+                        return Err(-EMSGSIZE);
+                    }
                     let n = data.len().min(max_len);
                     dst[..n].copy_from_slice(&data[..n]);
                     let sip = match meta.endpoint.addr {
@@ -1779,6 +1826,9 @@ impl CorgosNetStack {
                 let sock = self.sockets.get::<udp::Socket>(h);
                 if sock.can_recv() {
                     ev |= POLLIN;
+                }
+                if !sock.can_send() || sock.send_queue() >= sock.payload_send_capacity() {
+                    ev &= !POLLOUT;
                 }
             }
         }

@@ -19,6 +19,7 @@ pub struct PcmPlaybackRing {
     volume_pct: u32,
     muted: bool,
     last_sample: [i16; 2],
+    playing: bool,
     pub frames_played: u64,
     pub underruns: u64,
 }
@@ -32,6 +33,7 @@ impl PcmPlaybackRing {
             volume_pct: DEFAULT_VOLUME_PCT,
             muted: false,
             last_sample: [0, 0],
+            playing: false,
             frames_played: 0,
             underruns: 0,
         }
@@ -80,6 +82,14 @@ impl PcmPlaybackRing {
     /// Discard all queued frames immediately without clicks (decaying `last_sample` on next period).
     pub fn clear_queue(&mut self) {
         self.head = self.tail;
+        self.playing = false;
+    }
+
+    /// A revoked stream must leave neither queued samples nor a fade
+    /// from its last frame in the next user's playback.
+    pub fn revoke(&mut self) {
+        self.clear_queue();
+        self.last_sample = [0, 0];
     }
 
     pub fn queued_frames(&self) -> usize {
@@ -167,7 +177,6 @@ impl PcmPlaybackRing {
         let frames = dst_bytes.len() / 4;
         let vol = self.effective_volume_pct().min(100) as i32;
         let mut had_underrun = false;
-        let mut played_any = false;
 
         for i in 0..frames {
             let sample = if self.head != self.tail {
@@ -177,12 +186,13 @@ impl PcmPlaybackRing {
                 let r = ((raw[1] as i32) * vol) / 100;
                 let s = [l as i16, r as i16];
                 self.last_sample = s;
-                played_any = true;
+                self.playing = true;
                 self.frames_played = self.frames_played.wrapping_add(1);
                 s
             } else {
-                if played_any {
+                if self.playing {
                     had_underrun = true;
+                    self.playing = false;
                 }
                 // Exponential decay to zero avoids pops when audio stops or underruns.
                 self.last_sample[0] /= 2;
@@ -205,9 +215,57 @@ impl Default for PcmPlaybackRing {
     }
 }
 
+/// Track fractional frames between virtual-sink wakeups. Rounding each
+/// short wake independently would let the media clock drift over time.
+pub struct VirtualClock {
+    last_ns: u64,
+    fraction: u64,
+}
+
+impl VirtualClock {
+    pub fn new(now_ns: u64) -> Self {
+        Self { last_ns: now_ns, fraction: 0 }
+    }
+
+    pub fn due(&mut self, now_ns: u64) -> usize {
+        let delta = now_ns.saturating_sub(self.last_ns);
+        self.last_ns = self.last_ns.max(now_ns);
+        let units = delta as u128 * AUDIO_OUTPUT_RATE as u128 + self.fraction as u128;
+        self.fraction = (units % 1_000_000_000) as u64;
+        ((units / 1_000_000_000) as usize).min(MIXER_RING_FRAMES)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_preserves_fraction_and_bounds_stalls() {
+        let mut clock = VirtualClock::new(0);
+        let frames: usize = (1..=10_000).map(|i| clock.due(i * 100_001)).sum();
+        assert_eq!(frames, 48_000);
+        assert_eq!(clock.due(0), 0);
+        assert_eq!(clock.due(u64::MAX), MIXER_RING_FRAMES);
+    }
+
+    #[test]
+    fn exact_period_underrun_counts_once_and_revoke_silences_tail() {
+        let mut ring = PcmPlaybackRing::new();
+        let mut dma = [0; 4];
+        ring.push_pcm_bytes(&[0xff, 0x7f, 0xff, 0x7f], 48_000, 2);
+        ring.drain_to_dma_period(&mut dma);
+        assert_eq!(ring.underruns, 0);
+        ring.drain_to_dma_period(&mut dma);
+        ring.drain_to_dma_period(&mut dma);
+        assert_eq!(ring.underruns, 1);
+        ring.push_pcm_bytes(&[0xff; 64], 48_000, 2);
+        ring.revoke();
+        ring.drain_to_dma_period(&mut dma);
+        assert_eq!(dma, [0; 4]);
+        assert_eq!(ring.frames_played, 1);
+        assert_eq!(ring.queued_frames(), 0);
+    }
 
     #[test]
     fn test_default_volume_is_10_percent_and_scales_cleanly() {
