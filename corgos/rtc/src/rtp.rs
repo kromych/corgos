@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 pub struct Packet<'a> {
     pub timestamp: u32,
-    seq: u16,
+    pub seq: u16,
     marker: bool,
     pub payload: &'a [u8],
 }

@@ -21,6 +21,7 @@ pub struct Offer<'a> {
     pub remote: Remote,
     pub media: Vec<Section<'a>>,
     pub video: Option<Stream>,
+    pub audio: Option<Stream>,
 }
 pub struct Local {
     pub addr: (u32, u16),
@@ -72,20 +73,20 @@ fn fingerprint(s: &str) -> Result<[u8; 32]> {
     Ok(data)
 }
 
-fn stream(section: &str, track: &Track) -> Result<Stream> {
+fn stream(section: &str, track: &Track, encoding: &str) -> Result<Stream> {
     let msid = unique(section, "a=msid:")?;
     let (stream, id) = msid.split_once(' ').ok_or(BAD)?;
     if stream.split('|').next() != Some(&track.participant) || id != track.sid {
-        return Err("LiveKit video does not match participant");
+        return Err("LiveKit stream does not match participant");
     }
     let line = section
         .lines()
         .filter_map(|l| l.strip_prefix("a=rtpmap:"))
         .find_map(|s| {
             let (n, codec) = s.split_once(' ')?;
-            codec.eq_ignore_ascii_case("VP8/90000").then_some(n)
+            codec.eq_ignore_ascii_case(encoding).then_some(n)
         })
-        .ok_or("no VP8 codec in video offer")?;
+        .ok_or("no supported codec in LiveKit offer")?;
     let pt = line.parse::<u8>().map_err(|_| BAD)?;
     if !(96..=127).contains(&pt)
         || !section
@@ -111,7 +112,7 @@ fn stream(section: &str, track: &Track) -> Result<Stream> {
     Ok(Stream { pt, ssrc })
 }
 impl<'a> Offer<'a> {
-    pub fn parse(s: &'a str, track: Option<&Track>) -> Result<Self> {
+    pub fn parse(s: &'a str, track: Option<&Track>, sound: Option<&Track>) -> Result<Self> {
         if s.len() > 65536
             || !s.starts_with("v=0\r\n")
             || !s.lines().any(|l| l == "a=ice-lite")
@@ -126,6 +127,7 @@ impl<'a> Offer<'a> {
         };
         let mut media: Vec<Section> = Vec::new();
         let mut video = None;
+        let mut audio = None;
         let mut bundle = unique(s, "a=group:BUNDLE ")?.split_ascii_whitespace();
         for section in s.split("\r\nm=").skip(1) {
             let mid = unique(section, "a=mid:")?;
@@ -150,8 +152,21 @@ impl<'a> Offer<'a> {
                     None
                 }
                 ("video", "UDP/TLS/RTP/SAVPF") if video.is_none() => {
-                    let selected = stream(section, track.ok_or("unsolicited LiveKit video")?)?;
+                    let selected = stream(
+                        section,
+                        track.ok_or("unsolicited LiveKit video")?,
+                        "VP8/90000",
+                    )?;
                     video = Some(selected);
+                    Some(selected.pt)
+                }
+                ("audio", "UDP/TLS/RTP/SAVPF") if audio.is_none() => {
+                    let selected = stream(
+                        section,
+                        sound.ok_or("unsolicited LiveKit audio")?,
+                        "opus/48000/2",
+                    )?;
+                    audio = Some(selected);
                     Some(selected.pt)
                 }
                 _ => return Err(BAD),
@@ -165,6 +180,7 @@ impl<'a> Offer<'a> {
             remote,
             media,
             video,
+            audio,
         })
     }
 }
@@ -215,7 +231,11 @@ impl Local {
                 self.addr.1
             );
             if let Some(pt) = m.pt {
-                let _=write!(s,"a=recvonly\r\na=rtcp-mux\r\na=rtpmap:{pt} VP8/90000\r\na=rtcp-fb:{pt} nack pli\r\n");
+                if m.kind == "audio" {
+                    let _=write!(s,"a=recvonly\r\na=rtcp-mux\r\na=rtpmap:{pt} opus/48000/2\r\na=fmtp:{pt} minptime=10;useinbandfec=1\r\n");
+                } else {
+                    let _=write!(s,"a=recvonly\r\na=rtcp-mux\r\na=rtpmap:{pt} VP8/90000\r\na=rtcp-fb:{pt} nack pli\r\n");
+                }
             } else {
                 s.push_str("a=sctp-port:5000\r\na=max-message-size:65535\r\n");
             }

@@ -94,9 +94,80 @@ impl Drop for Decoder {
     }
 }
 
+extern "C" {
+    fn rtc_voice_new() -> *mut c_void;
+    fn rtc_voice_free(encoder: *mut c_void);
+    fn rtc_voice_encode(
+        encoder: *mut c_void,
+        pcm: *const i16,
+        packet: *mut u8,
+        capacity: i32,
+    ) -> i32;
+}
+
+/// One outgoing voice stream. Only explicit callers provide microphone samples.
+pub struct Encoder(NonNull<c_void>);
+
+impl Encoder {
+    pub fn new() -> Result<Self> {
+        // SAFETY: A non-null return is a uniquely owned mono encoder.
+        NonNull::new(unsafe { rtc_voice_new() })
+            .map(Self)
+            .ok_or("Opus encoder allocation failed")
+    }
+
+    /// Encode 20 ms of mono PCM at 48 kHz. No RTP header is written.
+    pub fn encode(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize> {
+        if pcm.len() != 960 || packet.len() < 256 {
+            return Err("invalid Opus voice block");
+        }
+        let capacity = packet.len().min(1200);
+        // SAFETY: Exactly 960 mono samples and capacity writable packet bytes
+        // are available. This encoder is exclusively borrowed for the call.
+        let n = unsafe {
+            rtc_voice_encode(
+                self.0.as_ptr(),
+                pcm.as_ptr(),
+                packet.as_mut_ptr(),
+                capacity as i32,
+            )
+        };
+        if !(1..=capacity as i32).contains(&n) {
+            return Err("Opus encode failed");
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: The only owner is releasing the live encoder once.
+        unsafe { rtc_voice_free(self.0.as_ptr()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mono_voice_round_trip_has_bounded_packets() {
+        let mut encode = Encoder::new().unwrap();
+        let mut decode = Decoder::new().unwrap();
+        let mut pulse = [0i16; 960];
+        pulse[200] = 24000;
+        pulse[500] = -24000;
+        let mut packet = [0; 1201];
+        let mut pcm = [0; 1920];
+        assert!(encode.encode(&pulse[..959], &mut packet).is_err());
+        assert!(encode.encode(&pulse, &mut packet[..8]).is_err());
+        for _ in 0..4 {
+            let n = encode.encode(&pulse, &mut packet).unwrap();
+            assert!((1..=1200).contains(&n));
+            assert_eq!(decode.decode(&packet[..n], &mut pcm), Ok(960));
+            assert!(pcm.iter().any(|v| v.unsigned_abs() > 64));
+        }
+    }
 
     // Encoded from 960 mono samples, zero except +23000 and -23000 at
     // offsets 160 and 480. libopus 1.6.1, VOIP, 12 kbit/s.

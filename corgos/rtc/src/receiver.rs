@@ -27,6 +27,8 @@ pub struct Receiver {
     start: u64,
     next_dtls: u64,
     video: Option<Stream>,
+    audio: Option<Stream>,
+    pub sound: Option<crate::playout::Buffer>,
     decoder: Decoder,
     frames: rtp::Frames,
     pub decoded: u32,
@@ -34,6 +36,7 @@ pub struct Receiver {
     pub last_size: Option<(usize, usize)>,
     pub pixels: Vec<u32>,
     report_at: u64,
+    timeline: crate::sync::Timeline,
 }
 struct Link {
     remote: Remote,
@@ -60,6 +63,8 @@ impl Receiver {
             start: now,
             next_dtls: 0,
             video: None,
+            audio: None,
+            sound: None,
             decoder: Decoder::new()?,
             frames: rtp::Frames::default(),
             decoded: 0,
@@ -67,6 +72,7 @@ impl Receiver {
             last_size: None,
             pixels: Vec::new(),
             report_at: 0,
+            timeline: Default::default(),
         })
     }
     pub fn selected(&self) -> Option<&str> {
@@ -111,7 +117,7 @@ impl Receiver {
         out.signal(&ws::frame(op, data, mask)?)
     }
     fn offer(&mut self, sdp: &str, now: u64) -> Result<String> {
-        let offer = Offer::parse(sdp, self.signal.track.as_ref())?;
+        let offer = Offer::parse(sdp, self.signal.track.as_ref(), self.signal.audio.as_ref())?;
         for line in sdp.lines().filter_map(|l| l.strip_prefix("a=candidate:")) {
             self.port = self
                 .port
@@ -121,6 +127,13 @@ impl Receiver {
             return Err("video track changed");
         }
         self.video = offer.video;
+        if self.audio != offer.audio {
+            self.sound = offer
+                .audio
+                .map(|_| crate::playout::Buffer::with_delay(80))
+                .transpose()?;
+            self.audio = offer.audio;
+        }
         if let Some(link) = &self.secure {
             if link.remote != offer.remote {
                 return Err("LiveKit transport changed");
@@ -175,6 +188,10 @@ impl Receiver {
                     b.fill(0);
                     core::hint::black_box(&b);
                     result?;
+                    if self.signal.audio.is_none() {
+                        self.sound = None;
+                        self.audio = None;
+                    }
                 }
             }
         }
@@ -247,15 +264,17 @@ impl Receiver {
                     .handshake(ms, data, |p| out.media(src.0, src.1, p))?;
             }
             128..=191 if link.dtls.ready() => {
-                let Some(stream) = self.video else {
-                    return Ok(false);
-                };
+                let audio = self.audio.is_some_and(|stream| rtp::matches(data, stream));
                 let control = (192..=223).contains(&data[1]);
                 if control {
-                    if data.get(4..8) != Some(&stream.ssrc.to_be_bytes()) {
+                    if ![self.video, self.audio]
+                        .into_iter()
+                        .flatten()
+                        .any(|st| data.get(4..8) == Some(&st.ssrc.to_be_bytes()))
+                    {
                         return Ok(false);
                     }
-                } else if !rtp::matches(data, stream) {
+                } else if !audio && !self.video.is_some_and(|st| rtp::matches(data, st)) {
                     return Ok(false);
                 }
                 let Some(n) = link.dtls.open(control, data) else {
@@ -263,11 +282,25 @@ impl Receiver {
                     return Ok(false);
                 };
                 if control {
+                    let sound = self
+                        .audio
+                        .is_some_and(|stream| data[4..8] == stream.ssrc.to_be_bytes());
+                    self.timeline.report(&data[..n], sound, ms);
+                    return Ok(false);
+                }
+                if audio {
+                    if let (Some(sound), Some(pkt)) =
+                        (&mut self.sound, rtp::Packet::parse(&data[..n]))
+                    {
+                        sound.push(pkt.seq, pkt.timestamp, pkt.payload, ms);
+                    }
                     return Ok(false);
                 }
                 if let Some(frame) = self.frames.push(&data[..n], ms) {
                     match self.decoder.decode(frame, &mut self.pixels) {
                         Ok(Some(size)) => {
+                            self.timeline.picture =
+                                u32::from_be_bytes(data[4..8].try_into().unwrap());
                             self.last_size = Some(size);
                             self.decoded = self.decoded.saturating_add(1);
                             return Ok(true);
@@ -280,6 +313,17 @@ impl Receiver {
             _ => {}
         }
         Ok(false)
+    }
+
+    /// Advance presentation against the audio clock once both sender reports
+    /// have arrived. During startup prefer immediate video to an empty screen.
+    pub fn video_delay(&self, queued_frames: usize, ms: u64) -> u64 {
+        self.sound
+            .as_ref()
+            .and_then(|s| s.next_timestamp())
+            .and_then(|t| self.timeline.delay(t, queued_frames as u32, ms))
+            .unwrap_or(0)
+            .clamp(0, 60) as u64
     }
 
     pub fn leave(&self, out: &mut impl Output) -> Result<()> {

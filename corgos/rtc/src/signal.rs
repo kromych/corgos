@@ -142,6 +142,7 @@ pub struct Track {
 #[derive(Default)]
 pub struct Signal {
     pub track: Option<Track>,
+    pub audio: Option<Track>,
     pub joined: bool,
     pub unrecognized: bool,
     ping_at: u64,
@@ -152,16 +153,25 @@ pub struct Signal {
     version: u64,
 }
 
-fn video(peer: &Fields<'_>) -> Result<Option<Track>> {
+fn publication(peer: &Fields<'_>, audio: bool) -> Result<Option<Track>> {
     for track in peer.children(4) {
         let t = track?;
-        if t.number(2)? != 1 || t.number(9)? != 1 || t.number(4)? != 0 {
+        if t.number(2)? != u64::from(!audio)
+            || t.number(9)? != if audio { 2 } else { 1 }
+            || t.number(4)? != 0
+        {
             continue;
         }
         if t.number(16)? != 0 {
             return Err("encrypted track needs verified Matrix media keys");
         }
-        if !t.text(11)?.eq_ignore_ascii_case("video/vp8") {
+        let mime = t.text(11)?;
+        let supported = if audio {
+            mime.eq_ignore_ascii_case("audio/opus") || mime.eq_ignore_ascii_case("audio/red")
+        } else {
+            mime.eq_ignore_ascii_case("video/vp8")
+        };
+        if !supported {
             continue;
         }
         return Ok(Some(Track {
@@ -197,8 +207,21 @@ impl Signal {
                     if version < self.version {
                         continue;
                     }
-                    if gone || video(&peer)?.as_ref() != Some(current) {
+                    if gone || publication(&peer, false)?.as_ref() != Some(current) {
                         return Err("participant left or video changed");
+                    }
+                    let audio = publication(&peer, true)?;
+                    if self.audio.is_some() && audio != self.audio {
+                        // An old SSRC is never rebound to a new publication.
+                        self.audio = None;
+                    } else if self.audio.is_none() && audio.is_some() {
+                        let mut sub = Message::default();
+                        if let Some(t) = &audio {
+                            sub.bytes(1, t.sid.as_bytes());
+                        }
+                        sub.number(2, 1);
+                        self.audio = audio;
+                        send = Some(sub.envelope(6));
                     }
                     self.version = version;
                 }
@@ -211,9 +234,13 @@ impl Signal {
                 self.unrecognized = true;
                 continue;
             }
-            if let Some(track) = video(&peer)? {
+            if let Some(track) = publication(&peer, false)? {
                 let mut sub = Message::default();
                 sub.bytes(1, track.sid.as_bytes());
+                self.audio = publication(&peer, true)?;
+                if let Some(t) = &self.audio {
+                    sub.bytes(1, t.sid.as_bytes());
+                }
                 sub.number(2, 1);
                 self.version = peer.number(10)?;
                 self.track = Some(track);
@@ -285,13 +312,15 @@ impl Signal {
             9 | 15 | 17 | 21 => {
                 let f = fields()?;
                 let track = f.text(if *kind == 15 { 2 } else { 1 })?;
-                if self.track.as_ref().is_some_and(|t| t.sid == track)
-                    && match *kind {
-                        15 => f.number(3)? != 1,
-                        17 => true,
-                        _ => f.number(2)? != 0,
-                    }
-                {
+                let revoked = match *kind {
+                    15 => f.number(3)? != 1,
+                    17 => true,
+                    _ => f.number(2)? != 0,
+                };
+                if revoked && self.audio.as_ref().is_some_and(|t| t.sid == track) {
+                    self.audio = None;
+                }
+                if revoked && self.track.as_ref().is_some_and(|t| t.sid == track) {
                     return Err(DENIED);
                 }
                 Ok(Action::None)

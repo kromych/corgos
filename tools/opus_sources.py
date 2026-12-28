@@ -1,10 +1,10 @@
-"""Offline source bundle and common flags for the portable Opus decoder."""
+"""Offline source bundle and common flags for the portable Opus codec."""
 from hashlib import sha256
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "opus-1.6.1"
-DIGEST = "1202eea7fda48dcb690d06c4956b55f6bd1e8f2e0978653cbb35ed6c498a2cdd"
+DIGEST = "b11f38c9c71b62167521d144c4586182994afe6925f8c27628b312739110e083"
 
 
 def verify():

@@ -38,6 +38,7 @@ pub struct Buffer {
     decoder: Decoder,
     packets: VecDeque<Packet>,
     start: u64,
+    delay: u64,
     cursor: Option<Cursor>,
     pcm: Vec<i16>,
     offset: usize,
@@ -47,7 +48,12 @@ pub struct Buffer {
 
 impl Buffer {
     pub fn new() -> Result<Self> {
+        Self::with_delay(START_MS)
+    }
+
+    pub fn with_delay(delay: u64) -> Result<Self> {
         Ok(Self {
+            delay: delay.clamp(START_MS, 80),
             decoder: Decoder::new()?,
             packets: VecDeque::with_capacity(MAX_PACKETS),
             start: 0,
@@ -94,7 +100,7 @@ impl Buffer {
             return false;
         }
         if self.cursor.is_none() && self.packets.is_empty() {
-            self.start = now_ms.saturating_add(START_MS);
+            self.start = now_ms.saturating_add(self.delay);
         }
         let mut index = self
             .packets
@@ -132,9 +138,9 @@ impl Buffer {
         let mut due = self.start.saturating_mul(FRAMES_PER_MS);
         if let Some(cursor) = &self.cursor {
             due = cursor.due;
-            // Keep up to 40 ms available for the sink. For a missing
+            // Keep the requested lead available for the sink. For a missing
             // packet leave all but the final 5 ms open for reordering.
-            if now.saturating_add(START_MS * FRAMES_PER_MS) < due {
+            if now.saturating_add(self.delay * FRAMES_PER_MS) < due {
                 return None;
             }
             let gap = front.timestamp.wrapping_sub(cursor.timestamp);
@@ -205,6 +211,19 @@ mod tests {
     use super::*;
 
     const SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
+
+    #[test]
+    fn deeper_jitter_buffer_reserves_a_bounded_startup_window() {
+        let mut b = Buffer::with_delay(u64::MAX).unwrap();
+        for i in 0..4 {
+            b.push(i, u32::from(i) * 960, SILENCE, u64::from(i) * 20);
+        }
+        assert!(b.pop(79).is_none());
+        for _ in 0..4 {
+            assert_eq!(b.pop(80).unwrap().len(), BLOCK);
+        }
+        assert!(b.pop(80).is_none());
+    }
 
     #[test]
     fn reorders_and_rejects_duplicates_across_both_wraps() {

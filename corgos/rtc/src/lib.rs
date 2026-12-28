@@ -13,6 +13,7 @@ pub mod playout;
 mod receiver;
 mod rtp;
 mod sdp;
+mod sync;
 pub mod signal;
 pub mod ws;
 pub use receiver::{Datagram, Output, Receiver};

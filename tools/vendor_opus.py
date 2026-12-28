@@ -1,36 +1,27 @@
-"""Rebuild the pinned decoder-only Opus bundle. This is the only network step."""
+"""Rebuild the pinned fixed-point Opus bundle. This is the only network step."""
 from hashlib import sha256
 from pathlib import Path
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 
-from opus_sources import NAME, ROOT, flags
+from opus_sources import NAME, flags
 from vendor_rtc import ARCHIVES, DEST, bundle
 
 URL = f"https://ftp.osuosl.org/pub/xiph/releases/opus/{NAME}.tar.gz"
 SHA256 = "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
 
-# Shared decoding and bitstream helpers. No encoder, neural models or SIMD.
-SOURCES = {
-    "src": "opus opus_decoder extensions",
-    "celt": """bands celt celt_decoder cwrs entcode entdec entenc kiss_fft
-               laplace mathops mdct modes pitch celt_lpc quant_bands rate vq""",
-    "silk": """CNG code_signs init_decoder decode_core decode_frame decode_parameters
-               decode_indices decode_pulses decoder_set_fs dec_API gain_quant
-               NLSF_decode PLC shell_coder tables_gain tables_LTP tables_NLSF_CB_NB_MB
-               tables_NLSF_CB_WB tables_other tables_pitch_lag tables_pulses_per_block
-               NLSF_unpack stereo_MS_to_LR bwexpander_32 bwexpander decode_pitch
-               inner_prod_aligned lin2log log2lin LPC_analysis_filter LPC_inv_pred_gain
-               table_LSF_cos NLSF2A NLSF_stabilize pitch_est_tables resampler
-               resampler_private_AR2 resampler_private_down_FIR resampler_private_IIR_FIR
-               resampler_private_up2_HQ resampler_rom sort sum_sqr_shift
-               stereo_decode_pred LPC_fit""",
-}
-
 
 def package(base: Path):
-    sources = [Path(folder) / (name + ".c") for folder, names in SOURCES.items() for name in names.split()]
+    # Select only the portable fixed-point blocks from the pinned upstream
+    # makefiles. No neural models, multistream, projection or SIMD dispatch.
+    sources = ["src/opus.c", "src/opus_encoder.c", "src/opus_decoder.c", "src/extensions.c",
+               "src/repacketizer.c"]
+    for part, section in [("celt", "CELT_SOURCES"), ("silk", "SILK_SOURCES"),
+                          ("silk", "SILK_SOURCES_FIXED")]:
+        text = (base / (part + "_sources.mk")).read_text()
+        block = text.split(section + " = ", 1)[1].split("\n\n", 1)[0]
+        sources.extend(token for token in block.split() if token.endswith(".c"))
     # Use relative names for reproducibility across workspaces.
     deps = subprocess.check_output(["clang", "-MM", *flags(Path(".")), *sources], cwd=base, text=True)
     files = [base / token for token in deps.split() if token.endswith((".h", ".c"))]
