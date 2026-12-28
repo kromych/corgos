@@ -401,6 +401,31 @@ impl Fs for Local {
         result
     }
 
+    fn checkout_during<T>(
+        &self,
+        files: &[corgos_git::CheckoutFile<'_>],
+        next: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, corgos_git::CheckoutStamps)> {
+        // The parent retains the mount anchor and the only checkout index.
+        // A complete tail fits one normal sync group. Flush the final file
+        // before reporting success, even when the next request failed.
+        let write = |worker: Option<&dyn corgos_git::PackProducer>| {
+            for (i, f) in files.iter().enumerate() {
+                if let Some(w) = worker {
+                    w.advance(i)?;
+                }
+                self.create_file(&f.path, &f.data, f.executable, i + 1 == files.len())?;
+            }
+            Ok(())
+        };
+        let value = pipeline::write_during(files.len(), write, next, || {
+            if let Some(progress) = self.clone_progress() {
+                progress.write_status(b"Writing verified files during fetch...\n");
+            }
+        })?;
+        Ok((value, vec![None; files.len()]))
+    }
+
     fn checkout_files<T>(
         &self,
         anchor: &str,

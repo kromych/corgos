@@ -1,6 +1,6 @@
-//! Keep receiving in a forked child while the owner indexes the pack.
-//! Only completed file offsets and progress cross the shared page. The
-//! child never publishes objects, renames the lock, or starts another job.
+//! One child writes either incoming pack bytes or verified regular files.
+//! Only progress counters and the final status cross the shared page.
+//! The child never publishes refs, renames a lock, or starts another job.
 use super::shared::{cancel_child, Page};
 use alloc::{boxed::Box, string::ToString};
 use core::{
@@ -202,6 +202,45 @@ impl Drop for Scanner {
 }
 
 pub(super) fn split() -> Option<PackSplit> {
+    spawn_worker(stream_seconds("git-upload-pack") + 5, 2)
+}
+
+/// A verified batch can use the same producer lifecycle and error
+/// reporting as an incoming pack. Here the progress counter counts files.
+/// A child writes regular files only and never touches the transport.
+pub(super) fn write_during<T>(
+    count: usize,
+    write: impl FnOnce(Option<&dyn PackProducer>) -> Result<()>,
+    next: impl FnOnce() -> Result<T>,
+    started: impl FnOnce(),
+) -> Result<T> {
+    // Do not spend the last process slot on a small write. The next
+    // response may itself want a receiver or delta workers.
+    let split = if count >= 16 { spawn_worker(120, 4) } else { None };
+    match split {
+        Some(PackSplit::Receiving(worker)) => {
+            let result = write(Some(&*worker));
+            worker.finish(count, result)
+        }
+        Some(PackSplit::Scanning(worker)) => {
+            started();
+            let result = next();
+            // Reap on both success and error, so no more files can appear
+            // after the owner reports a failed transfer.
+            match worker.available(usize::MAX) {
+                Ok((n, true)) if n == count => result,
+                Err(e) if !matches!(e, Error::Io | Error::IoDuring(_)) => Err(e),
+                _ => Err(Error::IoDuring("writing verified checkout files")),
+            }
+        }
+        None => {
+            write(None)?;
+            next()
+        }
+    }
+}
+
+fn spawn_worker(seconds: u64, slots: u32) -> Option<PackSplit> {
     let info = sys::sysinfo().ok()?;
     let limits = posix::get_user_limits(posix::getuid()).ok()?;
     // A tight memory cap should go to the index and decoder, not to
@@ -209,7 +248,7 @@ pub(super) fn split() -> Option<PackSplit> {
     const HEADROOM: u64 = 192 << 20;
     if info.online_cpus < 2
         || info.free_ram_bytes < HEADROOM
-        || limits.max_procs == 1
+        || (limits.max_procs != 0 && limits.max_procs < slots)
         || (limits.max_mem_bytes != 0 && limits.max_mem_bytes < HEADROOM)
     {
         return None;
@@ -225,9 +264,7 @@ pub(super) fn split() -> Option<PackSplit> {
         argument: AtomicU64::new(0),
         message: [const { AtomicU8::new(0) }; 192],
     })?;
-    // The existing SSH and HTTPS deadlines already include the portion
-    // received before the fork. This outer bound also covers a stuck child.
-    let deadline = sys::clock_ns().saturating_add((stream_seconds("git-upload-pack") + 5) * SECOND);
+    let deadline = sys::clock_ns().saturating_add(seconds * SECOND);
     match posix::fork() {
         0 => Some(PackSplit::Receiving(Box::new(Receiver {
             parent,

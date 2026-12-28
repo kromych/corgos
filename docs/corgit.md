@@ -222,7 +222,7 @@ On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also
 
 A working clone can reuse up to 8,192 blobs decoded while indexing and resolving deltas. The cache holds up to 8 MiB of file data on CorgOS or 32 MiB on macOS and Linux. CorgOS keeps the blobs decoded in the parent process. A full clone verifies the pack and its object graph before writing the working tree.
 
-With `--filter=blob:none`, Corgit verifies the checkout tree once and requests missing blobs in batches grouped by checkout path. Each batch can go to disk as soon as its pack passes verification. On macOS and Linux, a worker can write up to 256 trailing regular files of one batch, up to 4 MiB, while the next pack arrives. If a later batch fails, an incomplete directory may contain files from earlier verified batches. Corgit publishes the checkout index and refs only after all batches succeed.
+With `--filter=blob:none`, Corgit verifies the checkout tree once and requests missing blobs in batches grouped by checkout path. Each batch can go to disk as soon as its pack passes verification. While the next pack arrives, a worker can write the last regular files of a verified batch. The limit is 128 files on CorgOS and 256 files on macOS and Linux, up to 4 MiB. CorgOS falls back to serial writes for small groups or if a worker is unavailable. If a later batch fails, an incomplete directory may contain files from earlier verified batches. Corgit publishes the checkout index and refs only after all batches succeed.
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
@@ -241,12 +241,15 @@ The interoperability tests use Git in disposable local repositories. The shared 
 python3 tools/test_corgit_host.py --ssh --large
 python3 tools/test_corgit.py -a x86_64
 python3 tools/test_corgit.py -a x86_64 --workers
+python3 tools/test_corgit.py -a x86_64 --checkout
 python3 tools/test_corgit_ssh.py -a x86_64 --large
 ```
 
 The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
 
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
+
+The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree and file contents on both sides of the worker boundary, then repeats with a 128 MiB memory limit to verify the serial path.
 
 ### Cloning CorgOS
 

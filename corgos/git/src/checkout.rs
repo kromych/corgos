@@ -253,11 +253,11 @@ impl<F: Fs> Repository<'_, F> {
                     // The writer may overlap only a suffix of regular files
                     // from the previous pack with the next fetch. Stop at
                     // every link or submodule and before publishing the index.
-                    let defer = if HOST && remaining.len() > 0 {
+                    let defer = if remaining.len() > 0 {
                         paths
                             .clone()
                             .rev()
-                            .take(256)
+                            .take(if HOST { 256 } else { 128 })
                             .take_while(|(_, mode, _)| matches!(mode, 0o100644 | 0o100755))
                             .count()
                     } else {
@@ -282,11 +282,17 @@ impl<F: Fs> Repository<'_, F> {
                             self.create_link(dest, rel, &path, data, &files)?;
                         } else {
                             let executable = mode == 0o100755;
-                            if done > cutoff && tail.bytes + data.len() <= 4 << 20 {
+                            let mut saved = Vec::new();
+                            if done > cutoff
+                                && tail.bytes + data.len() <= 4 << 20
+                                && saved.try_reserve_exact(data.len()).is_ok()
+                                && tail.files.try_reserve(1).is_ok()
+                            {
+                                saved.extend_from_slice(data);
                                 tail.bytes += data.len();
                                 tail.files.push(CheckoutFile {
                                     path,
-                                    data: data.to_vec(),
+                                    data: saved,
                                     executable,
                                     rel,
                                 });
