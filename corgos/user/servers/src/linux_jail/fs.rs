@@ -2,7 +2,7 @@
 //!
 //! Resolves guest paths within the process's jail root via `resolve_in_jail_with_symlinks_opt`,
 //! overlays synthetic `/proc/*`, `/etc/resolv.conf`, and `/dev/*` entries, and forwards
-//! backing storage operations to `vfsd` in chunks up to `IPC_SHM_MAX` (64 KiB).
+//! backing storage operations to `vfsd` in chunks up to `IPC_SHM_MAX` (256 KiB).
 //!
 //! Limitations: `epoll`, `eventfd`, `chown`, `fallocate`, and `flock` are minimal stubs.
 //! Extended attributes return
@@ -197,32 +197,50 @@ fn synthetic_readlink(st: &PosixState, pid: u32, virt_path: &str) -> Option<Stri
     }
 }
 
+fn read_regular(
+    st: &mut PosixState,
+    aspace: CapId,
+    fid: u32,
+    explicit: Option<usize>,
+    dst: u64,
+    len: usize,
+) -> i64 {
+    let Some(file) = st.open_files.get(&fid) else { return -EBADF as i64 };
+    let mut cursor = file.offset;
+    // Use positional reads so a failed guest copy never advances the shared
+    // description past data the caller actually received.
+    let n = super::file_read::transfer(&mut cursor, explicit, dst, len, IPC_SHM_MAX, |off, va, want| {
+        let bytes = st.vfs_file_read(fid, Some(off), want)?;
+        match sys::vm_write(aspace, va, &bytes) {
+            Ok(n) if n == bytes.len() => Ok(n),
+            _ => Err(-EFAULT),
+        }
+    });
+    if explicit.is_none() && n > 0 {
+        if let Some(file) = st.open_files.get_mut(&fid) {
+            file.offset = cursor;
+        }
+    }
+    n
+}
+
 pub fn handle_linux_read(
     st: &mut PosixState,
     pid: u32,
     aspace: CapId,
     fd: usize,
     dst_va: u64,
-    max_len: usize,
+    requested: usize,
     reply_cap: CapId,
 ) -> Option<i64> {
-    let max_len = max_len.min(IPC_SHM_MAX);
+    let max_len = requested.min(IPC_SHM_MAX);
     let kind = st
         .procs
         .get(&pid)
         .and_then(|p| p.fds.get(fd))
         .and_then(|s| s.clone());
     match kind {
-        Some(FdKind::VfsFile(fid)) => match st.vfs_file_read(fid, None, max_len) {
-            Ok(bytes) => {
-                if !bytes.is_empty() && sys::vm_write(aspace, dst_va, &bytes).is_err() {
-                    Some(-EFAULT as i64)
-                } else {
-                    Some(bytes.len() as i64)
-                }
-            }
-            Err(e) => Some(e as i64),
-        },
+        Some(FdKind::VfsFile(fid)) => Some(read_regular(st, aspace, fid, None, dst_va, requested)),
         Some(FdKind::VirtualFile { content, offset }) => {
             let take = content.len().saturating_sub(offset).min(max_len);
             if take > 0 && sys::vm_write(aspace, dst_va, &content[offset..offset + take]).is_err() {
@@ -481,7 +499,11 @@ pub(super) fn handle_linux_readv(
         {
             break;
         }
-        let n = handle_linux_read(st, pid, aspace, fd, va, len, reply_cap)?;
+        let remaining = super::file_read::MAX_BYTES - total as usize;
+        if remaining == 0 {
+            break;
+        }
+        let n = handle_linux_read(st, pid, aspace, fd, va, len.min(remaining), reply_cap)?;
         if n <= 0 {
             return Some(if total > 0 { total } else { n });
         }
@@ -548,18 +570,7 @@ pub fn handle_linux_io_and_fds(
                 .and_then(|p| p.fds.get(fd))
                 .and_then(|s| s.clone());
             match kind {
-                Some(FdKind::VfsFile(fid)) => {
-                    match st.vfs_file_read(fid, Some(off as usize), max_len) {
-                        Ok(bytes) => {
-                            if !bytes.is_empty() && sys::vm_write(aspace, a1, &bytes).is_err() {
-                                Some(-EFAULT as i64)
-                            } else {
-                                Some(bytes.len() as i64)
-                            }
-                        }
-                        Err(e) => Some(e as i64),
-                    }
-                }
+                Some(FdKind::VfsFile(fid)) => Some(read_regular(st, aspace, fid, Some(off as usize), a1, a2 as usize)),
                 Some(FdKind::VirtualFile { content, .. }) => {
                     let o = off as usize;
                     let take = content.len().saturating_sub(o).min(max_len);

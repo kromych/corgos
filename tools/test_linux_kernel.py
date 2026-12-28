@@ -48,7 +48,29 @@ SMOKE_C = """\
 #include <sys/uio.h>
 #include <unistd.h>
 
+// fixdep reads the pinned bpf.h in one call, crossing a 256 KiB VFS window.
+static int regular_file(void) {
+    static char header[290938], again[sizeof header + 1];
+    int fd = open("/src/include/uapi/linux/bpf.h", O_RDONLY);
+    if (fd < 0 || read(fd, header, sizeof header) != sizeof header || read(fd, again, 1) != 0)
+        return 6;
+    if (pread(fd, again, sizeof again, 0) != sizeof header || memcmp(header, again, sizeof header)
+        || lseek(fd, 0, SEEK_CUR) != sizeof header || lseek(fd, 0, SEEK_SET) != 0)
+        return 7;
+    memset(again, 0, sizeof again);
+    size_t split = 262145;
+    struct iovec chunks[] = {{again, split}, {again + split, sizeof again - split}};
+    if (readv(fd, chunks, 2) != sizeof header || memcmp(header, again, sizeof header)
+        || lseek(fd, 0, SEEK_CUR) != sizeof header)
+        return 8;
+    close(fd);
+    return 0;
+}
+
 int main(void) {
+    int status = regular_file();
+    if (status)
+        return status;
     int p[2];
     char buf[6];
     struct iovec iov[] = {{NULL, 0}, {buf, 2}, {buf + 2, 4}};
