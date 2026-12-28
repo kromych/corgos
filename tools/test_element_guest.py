@@ -11,6 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from playwright.async_api import expect
+from element_call import capture, protected
 from element_call.browser import browser, join
 from element_call.peer import Peer
 from element_call.report import LAB, LIVEKIT, execute, report
@@ -28,6 +29,7 @@ class Console:
         self.proc = proc
         self.pending = b""
         self.cells = bytearray()
+        self.recent = bytearray()
 
     async def expect(self, marker, timeout=35):
         async with asyncio.timeout(timeout):
@@ -36,8 +38,11 @@ class Console:
                     raise RuntimeError("guest command failed")
                 data = await self.proc.stdout.read(32768)
                 check(data, "guest disconnected")
-                if marker == b"Left Matrix call" and len(self.cells) < (512 << 10):
-                    self.cells.extend(data)
+                if marker == b"Left Matrix call":
+                    if len(self.cells) < (512 << 10):
+                        self.cells.extend(data)
+                    self.recent.extend(data)
+                    del self.recent[:-65536]
                 self.pending = (self.pending + data)[-65536:]
         result, _, self.pending = self.pending.partition(marker)
         return result
@@ -71,6 +76,8 @@ class Console:
         self.send(b"y")
         await self.expect(b"Joining Matrix room call...")
         await self.expect(b"Requesting LiveKit grant...")
+
+    async def connected(self, lab, peer):
         await self.expect(b"Matrix video   Camera off   Mic muted   [Q] Hang up")
         peer.verify(1, peer.user, peer.device)
         lab.mark("Verified the guest grant and room")
@@ -84,7 +91,7 @@ class Console:
 async def boot(lab, peer, args):
     # Bootstrap an owner-only file on the temporary disk. Keep credentials out
     # of argv, the shell history, console, QEMU command line and build trees.
-    cmd = guest(args.arch, args.accel, lab.root)
+    cmd = guest(args.arch, args.accel, lab.root, synthetic_input=getattr(args, "mic", False))
     fs = lab.root / "target" / f"rootfs-{args.arch}"
     token = fs / "etc/matrix.token"
     token.write_text(peer.token + "\n")
@@ -115,7 +122,8 @@ async def renew(peer):
             if new != old:
                 duration = new["expires"] - old["expires"]
                 check(
-                    15000 < duration < 45000 and new == dict(old, expires=new["expires"]), "unexpected renewal"
+                    15000 < duration < 45000 and new == dict(old, expires=new["expires"]),
+                    "unexpected renewal",
                 )
                 return
 
@@ -129,7 +137,8 @@ async def chart(frame, console, lab):
     async with asyncio.timeout(16):
         while phase < 3:
             await asyncio.sleep(0.08)
-            matches = await videos.evaluate_all("""(videos, phase) => {
+            matches = await videos.evaluate_all(
+                """(videos, phase) => {
                 const ctx = document.createElement("canvas").getContext("2d");
                 return videos.some(v => {
                     if (v.readyState < 2 || v.paused || !v.videoWidth) return false;
@@ -137,7 +146,9 @@ async def chart(frame, console, lab):
                     const c = ctx.getImageData(1, 1, 1, 1).data;
                     return c[phase] > 175 && c[(phase+1)%3] < 60 && c[(phase+2)%3] < 60;
                 });
-            }""", phase)
+            }""",
+                phase,
+            )
             if matches:
                 phase += 1
     lab.mark("Element rendered the guest RGB chart")
@@ -147,32 +158,75 @@ async def chart(frame, console, lab):
 async def exercise(args):
     async with backend(LAB, LIVEKIT, guest=True) as lab:
         peer = Peer(lab)
-        element = await peer.prepare()
+        element = await peer.prepare(args.protected)
         async with boot(lab, peer, args) as console, browser(lab) as page:
+            if args.protected:
+                await protected.enroll(console, lab, peer, PROMPT)
+                protected.watch(page, lab, peer)
             frame = await join(page, lab, *element, peer.room)
             await peer.membership()
-            await console.confirm(lab, peer)
+            if args.protected:
+                await protected.join(console, lab, peer, PROMPT)
+            else:
+                await console.confirm(lab, peer)
+            await console.connected(lab, peer)
             observer = frame.get_by_text("Observer", exact=True)
             await expect(observer).to_be_visible(timeout=10000)
             lab.mark("Element displays corgi's observer")
-            drain = asyncio.create_task(console.expect(b"Left Matrix call", 60))
-            try:
+            if args.protected and (args.chart or args.mic):
+                # The local key is sent before it becomes available for
+                # publishing. Earlier keypresses are intentionally ignored.
+                prefix = await console.expect(b"[T] Chart", 12)
+                console.cells = bytearray(prefix + b"[T] Chart" + console.pending)
+                lab.mark("Guest has verified sending keys")
+            drain = asyncio.create_task(console.expect(b"Left Matrix call", 115))
+
+            async def exercise_media():
+                media = {}
                 if args.chart:
-                    await asyncio.gather(renew(peer), chart(frame, console, lab))
-                else:
-                    await renew(peer)
+                    await chart(frame, console, lab)
+                if args.mic:
+                    await asyncio.sleep(0.6)
+                    packets, samples = await capture.controls(page, lab, console)
+                    media.update(audio_packets=packets, audio_samples=samples)
+                if args.rotate:
+                    # One initial encrypted delivery and a new one at 60 s.
+                    # Let the second key activate before testing new pixels.
+                    async with asyncio.timeout(90):
+                        while lab.outgoing_deliveries < 2:
+                            await asyncio.sleep(0.5)
+                    await asyncio.sleep(4)
+                    await chart(frame, console, lab)
+                    lab.mark("Element rendered new chart frames after guest key rotation")
+                    media["rotated"] = True
+                return media
+
+            try:
+                _, extra = await asyncio.gather(renew(peer), exercise_media())
                 lab.mark("Guest renewed membership")
                 console.send(b"q")
                 output = await drain
                 stats = re.search(
-                    rb"Matrix call ended  decoded=(\d+) displayed=(\d+) dropped=(\d+) duplicates=(\d+)", output
+                    rb"Matrix call ended  decoded=(\d+) displayed=(\d+) dropped=(\d+) duplicates=(\d+)",
+                    output,
                 )
                 check(stats and int(stats[1]) >= int(stats[2]) >= 10, "insufficient video decoded")
+                if args.protected:
+                    protected.validate(lab, console.cells, args.chart, args.mic)
                 ids = numbers(console.cells)
                 media = {"codec": "video/VP8", "frame_ids": ids, "ice_candidates": lab.guest.candidates}
+                media.update(extra)
+                if args.mic:
+                    voice = re.search(rb"voice_blocks=(\d+)", output)
+                    check(voice and int(voice[1]) > 0, "no guest voice blocks")
+                    media["voice_blocks"] = int(voice[1])
                 media["returned_chart"] = args.chart
+                media["protected"] = args.protected
                 media.update(zip(["decoded", "displayed", "dropped", "duplicates"], map(int, stats.groups())))
                 await console.expect(PROMPT)
+                if args.mic:
+                    console.send(b"sudo cat /proc/audio\n")
+                    check(b"microphone: closed" in await console.expect(PROMPT), "microphone remains open")
             finally:
                 drain.cancel()
                 await asyncio.gather(drain, return_exceptions=True)
@@ -183,7 +237,11 @@ async def exercise(args):
                 while await peer.left() != {peer.user, peer.element}:
                     await asyncio.sleep(0.25)
             lab.mark("Host confirmed both leaves")
-            return report(lab, media, args.arch)
+            result = report(lab, media, args.arch)
+            if args.protected:
+                result["room"] = "private v12 Megolm policy, room-state membership, encrypted media keys"
+                result["viewer"] += "-secure"
+            return result
 
 
 if __name__ == "__main__":
@@ -191,8 +249,19 @@ if __name__ == "__main__":
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument(
+        "--secure", dest="protected", action="store_true", help="enroll, verify and require encrypted media"
+    )
+    parser.add_argument(
+        "--mic", action="store_true", help="test camera denial and synthetic HDA consent in a secure call"
+    )
+    parser.add_argument(
+        "--rotate", action="store_true", help="test the secure return chart again after the 60 s key rotation"
+    )
     parser.add_argument("--chart", action="store_true", help="verify returning guest video in Element")
     args = parser.parse_args()
+    args.protected = args.protected or args.rotate or args.mic
+    args.chart = args.chart or args.rotate
     if not args.skip_build:
         subprocess.run(
             [sys.executable, "-Bu", "run.py", "--build-only", "-r", "-a", args.arch], cwd=ROOT, check=True

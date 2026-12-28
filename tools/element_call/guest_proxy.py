@@ -12,6 +12,7 @@ import ssl
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 from livekit.protocol.rtc import SignalResponse
+from livekit.protocol.models import TrackType
 
 HOST = "127.0.0.1"
 GATEWAY = "10.0.2.2"
@@ -22,6 +23,9 @@ class GuestProxy:
         self.upstream = f"ws://{HOST}:{sfu_port}/rtc"
         self.candidates = 0
         self.messages = 0
+        self.received_encryption = set()
+        self.offered_encryption = set()
+        self.offered_audio = set()
 
     def candidate(self, line):
         if not line.startswith(("candidate:", "a=candidate:")):
@@ -37,6 +41,18 @@ class GuestProxy:
         message = SignalResponse.FromString(data)
         self.messages += 1
         kind = message.WhichOneof("message")
+        if kind in ("join", "update"):
+            participants = message.join.other_participants if kind == "join" else message.update.participants
+            for participant in participants:
+                for track in participant.tracks:
+                    if track.type == TrackType.VIDEO:
+                        self.received_encryption.add(track.encryption)
+        if kind == "track_published":
+            track = message.track_published.track
+            if track.type == TrackType.VIDEO:
+                self.offered_encryption.add(track.encryption)
+            elif track.type == TrackType.AUDIO:
+                self.offered_audio.add(track.encryption)
         if kind == "trickle" and message.trickle.candidateInit:
             init = json.loads(message.trickle.candidateInit)
             if init.get("candidate"):

@@ -68,7 +68,8 @@ class Peer:
     async def matrix(self, method, path, data=None):
         return await self.lab.request(method, self.api + path, self.token, data)
 
-    async def prepare(self):
+    async def prepare(self, encrypted=False):
+        self.encrypted = encrypted
         self.element, password = await self.lab.register("element")
         self.user, peer_pw = await self.lab.register("observer")
         login = await self.matrix(
@@ -92,6 +93,15 @@ class Peer:
                 "/createRoom",
                 {
                     "name": NAME,
+                    "initial_state": [
+                        {
+                            "type": "m.room.encryption",
+                            "state_key": "",
+                            "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+                        }
+                    ]
+                    if encrypted
+                    else [],
                     "preset": "private_chat",
                     "invite": [self.element],
                     "creation_content": {"m.federate": False},
@@ -108,7 +118,8 @@ class Peer:
         self.key = self.state + "/" + MEMBER + "/" + quote(state_key(self.user, self.device), safe="")
         self.member = self.user + ":" + self.device
         self.local = identity(self.user, self.member)
-        self.lab.mark("Disposable private unencrypted room created")
+        policy = "encrypted" if encrypted else "unencrypted"
+        self.lab.mark(f"Disposable private {policy} room created")
         return "element", password, NAME
 
     def verify(self, index, user, device):
@@ -123,7 +134,8 @@ class Peer:
         async with asyncio.timeout(24):
             while True:
                 events = await self.matrix("GET", self.state)
-                check(all(e["type"] != "m.room.encryption" for e in events), "encrypted room unsupported")
+                policy = [e["content"]["algorithm"] for e in events if e["type"] == "m.room.encryption"]
+                check(policy == (["m.megolm.v1.aes-sha2"] if self.encrypted else []), "wrong room policy")
                 for event in events:
                     if (
                         event["type"] == MEMBER
@@ -138,6 +150,7 @@ class Peer:
                             == membership(self.element, device, self.room, self.lab.livekit, self.lab.service),
                             "unexpected membership",
                         )
+                        self.remote_device = device
                         self.remote = self.verify(0, self.element, device)
                         self.lab.mark("Matched Element room state to its signed participant and room")
                         return

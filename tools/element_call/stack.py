@@ -179,6 +179,7 @@ class Lab:
         self.grants = []
         self.routes = []
         self.stable = False
+        self.outgoing_deliveries = 0
 
     def mark(self, step):
         print(step, flush=True)
@@ -289,6 +290,13 @@ class Lab:
                         "unexpected SFU permissions",
                     )
                     self.grants.append((await req.json(), claims["sub"], claims["video"]["room"]))
+            if req.method == "PUT" and "/sendToDevice/m.room.encrypted/" in req.path and resp.status == 200:
+                to_element = (await req.json())["messages"].get("@element:" + self.name, {})
+                if (
+                    len(to_element) == 1
+                    and next(iter(to_element.values())).get("algorithm") == "m.olm.v1.curve25519-aes-sha2"
+                ):
+                    self.outgoing_deliveries += 1
             if req.method == "POST" and auth:
                 self.routes.append([req.path, resp.status])
             send = {

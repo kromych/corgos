@@ -45,15 +45,17 @@ def verify():
         sys.exit("Element Web runtime files differ from the pinned fixture")
 
 
-def report(lab, media, viewer="host"):
+def report(lab, media, viewer="host", *, grants=2):
     check(lab.chromium == PINS["chromium"], "unexpected Chromium build")
-    check(lab.widgets == {PINS["element_call"]}, "unexpected Element Call bundle")
+    if grants or lab.widgets:
+        check(lab.widgets == {PINS["element_call"]}, "unexpected Element Call bundle")
+    check(len(lab.grants) == grants, "unexpected number of grants")
     check(lab.stable, "missing stable RTC discovery")
     delegate = GRANT.replace("get_token", "delegate_delayed_leave")
-    check(
-        sorted(lab.routes) == sorted([(GRANT, 200), (GRANT, 200), (delegate, 200)]),
-        "unexpected authorization exchanges",
-    )
+    # Only the browser delegates its leave. A declined call authorizes
+    # at most the browser, and no participant when Element declines.
+    routes = [(GRANT, 200)] * grants + ([(delegate, 200)] if grants else [])
+    check(sorted(lab.routes) == sorted(routes), "unexpected authorization exchanges")
     return {
         "manifest": PINS,
         "viewer": viewer,

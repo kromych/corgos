@@ -65,7 +65,7 @@ async def browser(lab):
             await engine.close()
 
 
-async def join(page, lab, username, password, name, room):
+async def enter_room(page, lab, username, password, name, room):
     await page.goto(lab.app + "/#/welcome")
     await page.get_by_role("link", name="Sign in").click()
     await page.get_by_role("textbox", name="Username").fill(username)
@@ -80,6 +80,9 @@ async def join(page, lab, username, password, name, room):
     await page.get_by_role("button", name="Accept").click()
     await page.get_by_role("main").get_by_role("heading", name=name).wait_for()
     lab.mark("Element accepted the room invitation")
+
+
+async def dial(page, lab):
     await page.get_by_role("button", name="Video call").click()
     await page.get_by_text("Element Call", exact=True).last.click()
     iframe = page.locator('iframe[title="Element Call"]')
@@ -89,3 +92,8 @@ async def join(page, lab, username, password, name, room):
     check(lab.widgets == {"0.30.2"}, "unexpected Element Call bundle")
     lab.mark("Element started the call")
     return frame
+
+
+async def join(page, lab, username, password, name, room):
+    await enter_room(page, lab, username, password, name, room)
+    return await dial(page, lab)
