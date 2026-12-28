@@ -365,7 +365,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                         target_pid: target,
                         options,
                         reply_cap,
-                        linux_status_out: None,
+                        guest_output: None,
                     });
                     deferred = true;
                 }

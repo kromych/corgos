@@ -57,6 +57,8 @@ python3 tools/test_freebsd_kernel.py --no-build --buildkernel
 python3 tools/test_linux_kernel.py --fixture target/kernel-fixtures/linux --stage kernel
 ```
 
-The FreeBSD build sets `TIME_ENV=env` and measures elapsed time from the harness. A successful configuration, helper or relocatable object alone does not establish a bootable kernel. Check for the final kernel artifact and a successful exit. Use `free -v`, `uptime`, `iostat` and repeated opens of `/proc/jails` alongside the build.
+The FreeBSD build uses the release's `llvm-nm` to read symbols without Casper. It sets `TIME_ENV=env` and measures elapsed time from the harness. Check for the final kernel ELF file and a successful exit. Configuration, helper programs and relocatable objects are intermediate results. Use `free -v`, `uptime`, `iostat` and repeated opens of `/proc/jails` alongside the build.
+
+For Linux and FreeBSD `wait4`, the scheduler measures CPU time at timer ticks and context switches. The result includes earlier images of the same process and its reaped children. CorgOS reports that total in `ru_utime`. It has no separate kernel time measurement, so `ru_stime` and unmeasured resource fields are zero. Use `jail inspect` for peak jail memory and process counts.
 
 The guest ABIs implement a subset of FreeBSD 14.4 and Linux. FreeBSD signal delivery and process creation remain partial. Tools that need Casper services, including the tested FreeBSD `wc` and `head`, need additional support. The guest kernel being built is a compilation target. CorgOS remains the running kernel.

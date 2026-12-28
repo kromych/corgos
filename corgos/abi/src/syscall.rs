@@ -77,6 +77,7 @@ pub const CAP_COPY_REMOVE: u64 = 2;
 
 pub const INSPECT_OP_FAULT_REGS: u64 = 0;
 pub const INSPECT_OP_VM_REGIONS: u64 = 1;
+pub const INSPECT_OP_JAIL_CPU_NS: u64 = 2;
 
 pub const CRASH_OP_READ_PREV: u64 = 0;
 pub const CRASH_OP_RECORD: u64 = 1;

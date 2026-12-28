@@ -301,6 +301,32 @@ fn freebsd_errno_and_metadata_use_native_field_sizes() {
 }
 
 #[test]
+fn guest_wait4_accepts_rusage_and_checks_both_copyouts() {
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut args = [42, 0x100, 0, 0x200, 0, 0];
+        assert_eq!(decode(arch, 7, &mut args), Ok(LinuxSyscall::Wait4));
+        args[2] = 4;
+        assert_eq!(decode(arch, 7, &mut args), Ok(LinuxSyscall::Unknown(7)));
+    }
+    let mut copied = Vec::new();
+    assert!(copy_wait_result(0x100, 0x200, 0x700, 12_345_678_999, |a, bytes| {
+        copied.push((a, bytes.to_vec()));
+        true
+    }));
+    assert_eq!(copied.len(), 2);
+    assert_eq!(copied[0], (0x100, vec![0, 7, 0, 0]));
+    let (addr, ru) = &copied[1];
+    assert_eq!((*addr, ru.len()), (0x200, 144));
+    assert_eq!(ru[..8], 12_i64.to_le_bytes());
+    assert_eq!(ru[8..16], 345_678_i64.to_le_bytes());
+    assert!(ru[16..].iter().all(|&b| b == 0));
+    assert!(copy_wait_result(0, 0, 0, 0, |_, _| panic!("null pointer")));
+    assert!(!copy_wait_result(1, 2, 0, 0, |a, _| a != 1));
+    assert!(!copy_wait_result(0, 2, 0, 0, |a, _| a != 2));
+}
+
+#[test]
 fn freebsd_rfork_rejects_rfspawn_for_libc_vfork_fallback() {
     use corgos_abi::posix::EINVAL;
     use corgos_elf_posix::freebsd_abi::decode;

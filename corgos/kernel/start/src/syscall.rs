@@ -1298,6 +1298,7 @@ fn sys_aspace_inspect(aspace_id: u64, cap: CapId, op: u64, out_va: u64, max_item
     sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL)?;
     let target = sched::get_current_cap(cap, CapKind::AddressSpace, CapRights::READ)?;
     match op {
+        INSPECT_OP_JAIL_CPU_NS => sched::aspace_jail_cpu_ns(target.object_id),
         INSPECT_OP_FAULT_REGS => {
             let snap = sched::inspect_aspace_regs(target.object_id)?;
             copy_struct_to_user(aspace_id, out_va, &snap)?;
