@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/matrix/vodozemac", "vendor/matrix/base64", "vendor/matrix/matrix-pickle"]
 members = [
   "corgos/abi",
   "corgos/audio",
@@ -11,6 +12,7 @@ members = [
   "corgos/gfx",
   "corgos/git",
   "corgos/kernel/start",
+  "corgos/matrix_device",
   "corgos/net",
   "corgos/nvme",
   "corgos/pkg",

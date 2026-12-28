@@ -62,7 +62,13 @@ pub(super) struct Client<'a> {
     pub auth: &'a str,
 }
 
-fn send(server: &str, method: &str, path: &str, auth: Option<&str>, body: &str) -> Result<Value> {
+pub(super) fn send(
+    server: &str,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> Result<Value> {
     let (host, port) = text::server(server, 443)?;
     if !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) || path.len() > 4096 {
         return Err(HTTP);
@@ -94,7 +100,7 @@ fn send(server: &str, method: &str, path: &str, auth: Option<&str>, body: &str) 
     matrix::reply(&mut tls)
 }
 
-fn secret(doc: &mut Value, key: &str) -> Result<Secret> {
+pub(super) fn secret(doc: &mut Value, key: &str) -> Result<Secret> {
     match doc.get_mut(key).map(Value::take) {
         Some(Value::String(s)) => Ok(Secret(s)),
         _ => Err(TOKEN),

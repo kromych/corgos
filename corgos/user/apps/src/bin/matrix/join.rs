@@ -17,6 +17,9 @@ use worker::Worker;
 mod client;
 #[path = "control.rs"]
 mod control;
+#[cfg(feature = "matrix-device")]
+#[path = "device.rs"]
+pub mod device;
 #[path = "worker.rs"]
 mod worker;
 

@@ -25,6 +25,7 @@ def build(arch: str, example: str = "snoutbench") -> Path:
         flags = f'--sysroot {run.USER_X64_SYSROOT} -C target-cpu=x86-64-v3 --cfg chacha20_backend="avx2"'
     else:
         flags = f"--sysroot {run.USER_ARM_SYSROOT} -C target-cpu=neoverse-v1 -C target-feature=-sve"
+    flags += ' --cfg getrandom_backend="custom"'
     flags += (" -C force-frame-pointers=yes -C relocation-model=pic -C link-arg=-pie"
               f" -C link-arg=--no-dynamic-linker -C link-arg=-T{ROOT / 'build/user.lds'}")
     run.run_cargo(["--release", "--target", target, "-p", "corgos_apps", "--example", example], flags)

@@ -3,7 +3,7 @@
 use super::*;
 use calls::Status;
 
-fn key(ms: i32) -> Result<Option<u8>> {
+pub(super) fn key(ms: i32) -> Result<Option<u8>> {
     foreground()?;
     let mut fds = [PollFd {
         fd: 0,
@@ -30,7 +30,7 @@ fn key(ms: i32) -> Result<Option<u8>> {
     }
 }
 
-fn keyboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn keyboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     foreground()?;
     if posix::set_tty_mode(0, false, false) != 0 {
         return Err(CONSOLE);
@@ -43,7 +43,7 @@ fn keyboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     result
 }
 
-fn clear_input() -> Result<()> {
+pub(super) fn clear_input() -> Result<()> {
     if key(0)?.is_some() {
         return Err("clear pending input and try again");
     }

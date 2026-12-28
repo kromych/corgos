@@ -24,6 +24,14 @@ git add Cargo.lock vendor/crates
 
 Commit manifest changes and any additional notices with the corresponding update. To confirm that a checkout needs no registry cache, run the gate with `CARGO_HOME` set to an empty directory and the Rust toolchain already installed.
 
+## Matrix devices
+
+The optional `matrix-device` feature uses [vodozemac 0.11.2](matrix/vodozemac/) and [matrix-pickle 0.2.3](matrix/matrix-pickle/) under [Apache-2.0](matrix/vodozemac/LICENSE). The same terms cover the matrix-pickle-derive 0.2.3 proc macro. [base64 0.23.1](matrix/base64/) offers [MIT](matrix/base64/LICENSE-MIT) and [Apache-2.0](matrix/base64/LICENSE-APACHE). The registry package r-efi 7.2.0 also offers the Apache-2.0 option.
+
+Run `python3 tools/vendor_matrix.py` to reproduce these three library subsets. Pass `--cache DIR` to use local crate archives. The script checks the archive SHA-256 values, omits upstream programs and test fixtures, applies [the freestanding build patch](../tools/matrix-no-std.patch) and checks the resulting source digest. The patch uses core, alloc, no_std_io2 and a keyed hash table. It seeds rand's StdRng through getrandom, backed by the kernel random source on CorgOS. The device library uses the upstream Olm and signing APIs.
+
+The registry refresh also removes test vectors and benchmarks containing key fixtures from ed25519, ed25519-dalek, hpke and x25519-dalek. Verify both trees with `python3 tools/check_vendor.py`. Run `cargo test --frozen -p corgos_matrix_device` after any change.
+
 ## Network firmware
 
 The x86-64 images carry unmodified files from [linux-firmware 20251021](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/20251021). See its [WHENCE](https://gitlab.com/kernel-firmware/linux-firmware/-/blob/20251021/WHENCE) for the mapping between devices, versions and licenses. The separate terms below apply to these files.
