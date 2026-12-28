@@ -43,6 +43,36 @@ impl Frame {
         }
         Ok(())
     }
+
+    /// Bound lengths and time before placing an image on either video transport.
+    pub fn header(self, seq: u32, last: u32, len: usize) -> Result<[u8; 16]> {
+        if self.len != len {
+            return Err(INVALID);
+        }
+        self.validate(last)?;
+        let mut h = [0; 16];
+        h[..4].copy_from_slice(&seq.to_be_bytes());
+        h[4..8].copy_from_slice(&self.elapsed_ms.to_be_bytes());
+        h[8..10].copy_from_slice(&self.width.to_be_bytes());
+        h[10..12].copy_from_slice(&self.height.to_be_bytes());
+        h[12..].copy_from_slice(&(self.len as u32).to_be_bytes());
+        Ok(h)
+    }
+
+    /// Check the entire fixed header before accepting any JPEG data.
+    pub fn from_header(h: &[u8; 16], seq: u32, last: u32) -> Result<Self> {
+        if h[..4] != seq.to_be_bytes() {
+            return Err(INVALID);
+        }
+        let frame = Frame {
+            elapsed_ms: u32::from_be_bytes(h[4..8].try_into().unwrap()),
+            width: u16::from_be_bytes(h[8..10].try_into().unwrap()),
+            height: u16::from_be_bytes(h[10..12].try_into().unwrap()),
+            len: u32::from_be_bytes(h[12..].try_into().unwrap()) as usize,
+        };
+        frame.validate(last)?;
+        Ok(frame)
+    }
 }
 
 pub struct Call<W> {
@@ -326,16 +356,7 @@ impl<W: Wire> Call<W> {
     }
 
     fn write_frame(&mut self, frame: Frame, jpeg: &[u8]) -> Result<()> {
-        if frame.len != jpeg.len() {
-            return Err(INVALID);
-        }
-        frame.validate(self.last)?;
-        let mut h = [0; 16];
-        h[..4].copy_from_slice(&self.seq.to_be_bytes());
-        h[4..8].copy_from_slice(&frame.elapsed_ms.to_be_bytes());
-        h[8..10].copy_from_slice(&frame.width.to_be_bytes());
-        h[10..12].copy_from_slice(&frame.height.to_be_bytes());
-        h[12..].copy_from_slice(&(frame.len as u32).to_be_bytes());
+        let h = frame.header(self.seq, self.last, jpeg.len())?;
         // Put the header in the first image record too. A separate tiny
         // TCP segment can otherwise wait for a delayed ACK on every turn.
         let (head, rest) = jpeg.split_at(jpeg.len().min(RECORD - h.len()));
@@ -390,16 +411,7 @@ impl<W: Wire> Call<W> {
     fn read_frame(&mut self, buf: &mut [u8]) -> Result<Frame> {
         let mut h = [0; 16];
         self.read_exact(&mut h)?;
-        if h[..4] != self.seq.to_be_bytes() {
-            return Err(INVALID);
-        }
-        let frame = Frame {
-            elapsed_ms: u32::from_be_bytes(h[4..8].try_into().unwrap()),
-            width: u16::from_be_bytes(h[8..10].try_into().unwrap()),
-            height: u16::from_be_bytes(h[10..12].try_into().unwrap()),
-            len: u32::from_be_bytes(h[12..].try_into().unwrap()) as usize,
-        };
-        frame.validate(self.received_ms)?;
+        let frame = Frame::from_header(&h, self.seq, self.received_ms)?;
         self.read_exact(buf.get_mut(..frame.len).ok_or(INVALID)?)?;
         if self.pos != self.plain.len() {
             return Err(INVALID);

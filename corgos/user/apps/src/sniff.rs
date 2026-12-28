@@ -4,8 +4,8 @@
 use crate::{load_system_trust_store, net_client};
 use alloc::{string::String, vec::Vec};
 use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, SIGKILL, WNOHANG};
-use corgos_gfx::browser::{Browser, MAX_BODY, MAX_URL};
-use corgos_net::http::{http_get_stream_with_headers, HttpError};
+use corgos_gfx::browser::{resolve, Browser, MAX_BODY, MAX_URL};
+use corgos_net::http::{https_get_page, HttpError, PageOptions};
 use libcorgo::sys;
 use libposix as posix;
 
@@ -15,25 +15,21 @@ const ERRORS: &[&str] = &[
     "Set the system clock before browsing",
     "Could not connect to site",
     "TLS verification or handshake failed",
-    "Page exceeds 512 KiB",
+    "Page exceeds 2 MiB",
     "Expected UTF-8 text",
     "Page not found",
     "Redirect refused or invalid URL",
     "Access denied",
 ];
 
-fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
+fn get(url: &str, mobile: bool) -> Result<(String, Vec<u8>), usize> {
     let mut body = Vec::new();
-    let meta = http_get_stream_with_headers(
+    let meta = https_get_page(
         &mut net_client::Connector,
         url,
         net_client::unix_seconds().map_err(|_| 1usize)?,
-        Some(&load_system_trust_store()),
-        0,
-        &[
-            ("Accept", "text/html, text/plain"),
-            ("Accept-Encoding", "identity"),
-        ],
+        &load_system_trust_store(),
+        PageOptions { resolve, mobile },
         |_, len, _| {
             if len.is_some_and(|n| n > MAX_BODY as u64) {
                 return Err(HttpError::CallbackFailed);
@@ -57,18 +53,31 @@ fn get(url: &str) -> Result<(String, Vec<u8>), usize> {
         HttpError::HttpStatus(401 | 403) => 8,
         _ => 0,
     })?;
-    if meta.final_url.len() > MAX_URL || !meta.final_url.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(7);
+    // Some sites still return Latin-1 to text browsers. Preserve non-ASCII
+    // characters until link validation and keep the same pipe size limit.
+    if meta.content_type.as_deref().is_some_and(|ty| {
+        ty.split(';').skip(1).filter_map(|p| p.split_once('=')).any(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("charset")
+                && v.trim().trim_matches('"').eq_ignore_ascii_case("iso-8859-1")
+        })
+    }) && !body.is_ascii() {
+        let size = body.len() + body.iter().filter(|b| !b.is_ascii()).count();
+        if size > MAX_BODY {
+            return Err(4);
+        }
+        let mut decoded = String::with_capacity(size);
+        decoded.extend(body.into_iter().map(char::from));
+        body = decoded.into_bytes();
     }
     Ok((meta.final_url, body))
 }
 
-fn worker(fd: i32, url: &str) -> ! {
-    let result = match get(url) {
+fn worker(fd: i32, url: &str, mobile: bool) -> ! {
+    let result = match get(url, mobile) {
         Ok((url, body)) => {
             let ok = [url.as_bytes(), b"\n", &body]
                 .into_iter()
-                .all(|data| posix::write(fd, data) == data.len() as isize);
+                .all(|data| crate::blocking_io::write_all(fd, data).is_ok());
             i32::from(!ok)
         }
         Err(index) => index as i32 + 1,
@@ -81,17 +90,18 @@ struct Fetch {
     pid: i32,
     fd: i32,
     url: String,
+    mobile: bool,
     deadline: u64,
     data: Vec<u8>,
 }
 
 impl Fetch {
-    fn start(url: &str) -> Result<Self, &'static str> {
+    fn start(url: &str, mobile: bool) -> Result<Self, &'static str> {
         let (read, write) = posix::pipe().map_err(|_| "Cannot open page pipe")?;
         let pid = posix::fork();
         if pid == 0 {
             posix::close(read);
-            worker(write, url);
+            worker(write, url, mobile);
         }
         posix::close(write);
         if pid < 0 {
@@ -102,6 +112,7 @@ impl Fetch {
             pid,
             fd: read,
             url: url.into(),
+            mobile,
             deadline: sys::clock_ns().saturating_add(30_000_000_000),
             data: Vec::new(),
         })
@@ -181,7 +192,7 @@ impl Loader {
         if self
             .0
             .as_ref()
-            .is_some_and(|job| Some(job.url.as_str()) != browser.pending())
+            .is_some_and(|job| Some(job.url.as_str()) != browser.pending() || job.mobile != browser.mobile())
         {
             self.0 = None;
         }
@@ -189,7 +200,7 @@ impl Loader {
             return false;
         };
         if self.0.is_none() {
-            match Fetch::start(url) {
+            match Fetch::start(url, browser.mobile()) {
                 Ok(job) => self.0 = Some(job),
                 Err(e) => {
                     browser.complete(Err(e));

@@ -118,7 +118,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     let raw = opts.max_frames.is_none() && posix::isatty(0);
-    if raw {
+    if raw && opts.idle {
+        // The seat may have locked between the shell's timeout and exec.
+        // Do not overwrite the saved console or start drawing in that case.
+        if posix::set_idle_tty_mode(0) != 0 {
+            posix::exit(1);
+        }
+        if wait_for_input(0, true) {
+            let _ = posix::set_tty_mode(0, true, true);
+            posix::exit(0);
+        }
+    } else if raw {
         let _ = posix::set_tty_mode(0, false, false);
     }
     if write_frame(b"\x1b[?25l\x1b[2J\x1b[H") && animate(&opts) {

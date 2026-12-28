@@ -146,6 +146,25 @@ impl<F: Fs> Repository<'_, F> {
         self.update_config(&old, &next)
     }
 
+    /// Only this exact filter promises that missing tree leaves are blobs.
+    /// Never follow remote aliases, includes, redirects or SSH URLs here.
+    pub(crate) fn promisor_url(&self) -> Result<Option<String>> {
+        let Some(bytes) = self.optional("config", LIMIT)? else {
+            return Ok(None);
+        };
+        let raw = text(&bytes)?;
+        let origin = "[remote \"origin\"]";
+        if get(raw, origin, "promisor")?.as_deref() != Some("true")
+            || get(raw, origin, "partialclonefilter")?.as_deref() != Some("blob:none")
+        {
+            return Ok(None);
+        }
+        self.configured_bare()?;
+        let url = get(raw, origin, "url")?.ok_or(BAD)?;
+        advertise::discovery_url(&url)?;
+        Ok(Some(url))
+    }
+
     pub(crate) fn remote_url(&self, name: &str) -> Result<Option<String>> {
         remote_name(name)?;
         let raw = self.config()?;

@@ -10,6 +10,8 @@ mod json;
 mod lines;
 #[path = "../../user/apps/src/bin/matrix/protocol.rs"]
 mod matrix;
+#[path = "../../user/apps/src/bin/matrix/rtc.rs"]
+mod rtc;
 #[path = "../../user/apps/src/bin/social/text.rs"]
 mod text;
 
@@ -322,3 +324,6 @@ fn matrix_receipt_is_bounded_and_rejects_redirects() {
     }
     assert!(matrix::receipt(&mut Reply(&[b'a'; 16385])).is_err());
 }
+
+#[path = "social/rtc.rs"]
+mod rtc_tests;

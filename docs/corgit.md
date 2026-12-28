@@ -155,9 +155,22 @@ Use `remote add NAME URL` to register another repository and `remote -v` to insp
 
 `branch -a` lists local and remote-tracking branches. `branch -r` lists only remote-tracking branches. Both read the local repository. To see the server's current refs, run `ls-remote URL`.
 
+### Clone with submodules
+
+A plain clone leaves submodule directories empty. Use `--recurse` or `--recurse-submodules` to populate them. For example, CorgOS records the URL `https://github.com/kromych/edk2-uefi` in [`.gitmodules`](../.gitmodules). The parent tree pins the commit to check out in `edk2-uefi`.
+
+```sh
+corgit clone --recurse https://github.com/kromych/corgos.git corgos-full
+corgit -C corgos-full/edk2-uefi rev-parse HEAD
+```
+
+Each submodule gets a detached HEAD at its pinned commit. Corgit reads each committed `.gitmodules` file and follows up to 128 submodules in total, at most eight levels deep. Recursion requires a working tree and excludes `--auth-file`. The options `--depth`, `--filter=blob:none` and `--packed` apply only to the top-level repository. If a child fails, the parent and earlier children can remain on disk.
+
+Relative URLs such as `../lib.git` resolve from the parent repository URL. HTTPS children must stay on the same host and port. SSH children must keep the same user, host and port or use anonymous HTTPS on the same host. Only a local source can name another local repository. Recurse from local sources you trust, since they can also name absolute paths and HTTPS URLs.
+
 ### Smaller HTTPS clones
 
-Use `--depth N` for recent history on the default branch. Corgit records the shallow boundary in the Git directory. History walks and parent expressions stop there even if older objects are available locally.
+Use `--depth N` for recent history on the default branch. Corgit records the shallow boundary in the Git directory. History walks and parent expressions stop there even if older objects are available locally. Even a depth-one Linux pack exceeds the ordinary 64 MiB file limit on CorgOS. Check [the file size limit](#full-history-from-a-local-mirror) first.
 
 ```sh
 corgit clone --depth 1 https://github.com/torvalds/linux.git linux
@@ -165,9 +178,26 @@ corgit clone --bare --filter=blob:none https://github.com/torvalds/linux.git his
 corgit clone --depth 10 --filter=blob:none https://github.com/kromych/corgos.git recent
 ```
 
-Use `--filter=blob:none` to omit historical file contents. A working clone requests missing blobs for the initial checkout in groups of up to 8,192 IDs. A bare clone skips that step. Corgit writes Git promisor metadata. It cannot yet fetch older file contents on demand or deepen a shallow clone. Choose a full clone for offline access to every revision.
+Use `--filter=blob:none` to omit historical file contents. A working clone requests missing blobs for the initial checkout in groups of up to 8,192 IDs. A bare clone skips that step. Corgit records the server as a Git promisor remote.
+
+`show REV:PATH` and `cat-file` retrieve missing file contents from the recorded HTTPS origin. `checkout` and `switch` group the missing files they need into requests and verify the responses before replacing any paths. Downloaded blobs stay available offline. These reads use anonymous HTTPS only. They never send an authorization file or start SSH. Choose a full clone for private repositories that require authentication on every read or for offline access to all revisions.
+
+```sh
+corgit -C recent show HEAD~1:Readme.md
+corgit -C recent cat-file -s HEAD~1:Readme.md
+corgit -C recent checkout --detach HEAD~1
+```
 
 Both options require an HTTPS server advertising the corresponding Git protocol v2 features. If the server lacks support, Corgit stops before downloading the history.
+
+To move a shallow boundary back by five generations, run `fetch --deepen 5`. To retrieve all remaining history, run `fetch --unshallow`. These operations leave the current branch and worktree in place. In a filtered repository they retain `blob:none`, so older file contents still download on demand.
+
+```sh
+corgit -C recent fetch --deepen 5 origin main
+corgit -C recent fetch --unshallow origin main
+```
+
+Use an explicit HTTPS URL with `--auth-file` when deepening. Corgit checks the newly exposed parent links and validates the replacement boundaries before changing `.git/shallow`. An interrupted transfer leaves the previous boundaries intact. A failed command can leave verified objects on disk for the next attempt.
 
 To publish a new branch and record its upstream, use `push -u NAME BRANCH`. Subsequent `fetch`, `pull` and `push` commands can use that upstream.
 
@@ -189,6 +219,8 @@ Use `ssh://[USER@]HOST[:PORT]/PATH` for an absolute path or `[USER@]HOST:PATH` f
 
 CorgOS reads an unencrypted OpenSSH P-256 key from `~/.ssh/id_ecdsa` and a separate host key file from `~/.ssh/corgit_known_hosts`. Here `~` means the account's home directory. Use mode `0700` on the directory and `0600` or `0400` on both files. Verify the server's public key independently before adding a line of the form `HOST ecdsa-sha2-nistp256 BASE64`. For a custom port use `[HOST]:PORT` in that line. Only exact, unambiguous pins are accepted. There is no password prompt or automatic enrollment.
 
+On CorgOS, an SSH clone, fetch or push can continue through [SSH key re-exchange](https://www.rfc-editor.org/rfc/rfc4253.html#section-9). The client responds to a server request or starts an exchange after 1 GiB of combined traffic or one hour with an open channel. It verifies the same pinned host key each time and resumes the existing Git service without a second login. An exchange has a 30-second deadline. The 15-second socket wait and the overall transfer deadline still apply.
+
 The host uses OpenSSH with strict host key checking and batch authentication. Set `CORGIT_SSH_CONFIG` to a trusted OpenSSH configuration file to select different identity and known-host files. Neither implementation forwards the SSH agent to the server.
 
 ```sh
@@ -206,23 +238,31 @@ Corgit requests Git protocol v2 for HTTPS discovery and cloning. Ordinary clones
 
 For a full clone, servers can offer static packs through `packfile-uris`. Corgit requests these packs only for clones without an authorization file. It accepts fixed-length HTTPS downloads from the same origin and sends no credentials with those requests. The static downloads and their retries share one hour from the first request. If a transfer breaks after making progress, a strong ETag allows up to two retries with `Range` and `If-Range` during the same command. The server must return the exact remaining range with the original identity. Corgit checks each advertised pack ID, then validates links across the combined packs before writing refs. An ordinary upload-pack POST cannot resume this way.
 
-For an incremental fetch, Corgit can offer one previous commit with `have`. A shallow repository declares its shallow boundaries along with that offer. It uses a tracking ref for the requested branch or a matching earlier fetch from the same URL and branch. It does not list the user's private local branches to the server. If the server acknowledges that commit, every omitted object referenced by the incoming graph must be reachable from it. An unacknowledged transfer must supply the complete requested graph. The client does not request thin packs.
+For a v0 incremental fetch, Corgit can offer one previous commit with `have`. A shallow repository declares its shallow boundaries along with that offer. It uses a tracking ref for the requested branch or a matching earlier fetch from the same URL and branch. It does not list the user's private local branches to the server. If the server acknowledges that commit, every omitted object referenced by the incoming graph must be reachable from it. An unacknowledged transfer must supply the complete requested graph. The client does not request thin packs.
 
 Push compresses individual objects without deltas, omits advertised tips and reuses unchanged paths in a known base tree. A large initial push can exceed the size of a native Git pack. Corgit prepares a large request in `.git/objects/pack/corgit-outgoing.lock` before transmission. Allow enough quota for that whole file. A push can visit up to 100,000 objects and process up to 512 MiB of decoded content including comparison directories. These limits apply even if the compressed request would be much smaller. A successful push to a named remote also updates the local tracking branch. If another writer prevents that last update, the server may already have the new commit. Fetch again to check the result. The tracking branch and `FETCH_HEAD` use separate locks and renames. An interrupted fetch can leave the tracking branch ahead of `FETCH_HEAD`.
 
-Advertisements are limited to 2 MiB and 16,384 refs. Clone and fetch stream large packs to disk. A repository can hold up to 64 packs containing 32 GiB of data and 33,554,432 objects in total. Each decoded object can use up to 32 MiB. Indexing needs additional memory proportional to the number of records. Check available space and `ulimit -a` before a large clone. See the [storage limits](../corgos/git/Readme.md#bounds-and-exclusions).
+Advertisements are limited to 2 MiB and 16,384 refs. Clone and fetch stream large packs to disk. A repository can hold up to 64 packs containing 32 GiB of data and 33,554,432 objects in total. Each decoded object can use up to 64 MiB, enough for the raw pflash images in the CorgOS firmware submodule. Indexing needs additional memory proportional to the number of records. Check available space and `ulimit -a` before a large clone. See the [storage limits](../corgos/git/Readme.md#bounds-and-exclusions).
 
 On a terminal, Corgit prints `Cloning linux...` as soon as it starts a clone of `linux.git`. It shows the repository name without the server or parent directories. A network clone shows ref discovery and the wait for the pack before any pack bytes arrive. The host client counts seconds during both waits. CorgOS shows the wait time for HTTPS pack data.
 
 On CorgOS, macOS and Linux, Corgit can start indexing a large pack while it arrives. It reads only pages the receiver has finished writing and waits for the transfer to finish before accepting the pack checksum. For packs with at least 4,096 objects and two independent offset-delta trees, workers can resolve several trees at once. Packs containing reference deltas use a serial pass.
 
-On CorgOS, the receiver runs in a child process on multicore machines with at least 192 MiB of free RAM and a user memory limit of at least 192 MiB or no limit. After reception, Corgit can start two or three delta workers. It budgets 128 MiB for the parent and 224 MiB per worker against both free memory and the user limit. If it cannot start enough workers, it continues serially. The parent alone updates the index. Checkout runs serially on CorgOS.
+On CorgOS, the receiver runs in a child process on multicore machines with at least 192 MiB of free RAM and a user memory limit of at least 192 MiB or no limit. After reception, Corgit can start two or three delta workers. It budgets 128 MiB for the parent and 288 MiB per worker against both free memory and the user limit. If it cannot start enough workers, it continues serially. The parent alone updates the index.
 
-On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also use four threads to decode blobs while the main thread creates paths in order.
+On macOS and Linux, up to four threads resolve deltas. A fresh checkout can also use four threads to decode blobs it still needs.
+
+A working clone can reuse up to 8,192 blobs decoded while indexing and resolving deltas. The cache holds up to 8 MiB of file data. CorgOS keeps the blobs decoded in the parent process. A full clone verifies the pack and its object graph before writing the working tree.
+
+With `--filter=blob:none`, Corgit verifies the checkout tree once. It groups up to 8,192 paths per request and asks for each missing blob once. After a pack passes verification, a worker can read and write the regular files at the end of the batch while the next pack arrives. If a batch contains only regular files from verified tip packs, all of them can overlap the next transfer. The main process handles directories, symbolic links and submodules. CorgOS writes serially for small groups or if a worker is unavailable.
+
+If a checkout write fails, Corgit stops the next fetch before sending it or when the next response bytes arrive. A blocked network read still uses the transport timeout. Corgit waits for the writer to exit and reports its filesystem error. A failed clone may leave files from earlier verified batches. Corgit publishes the index and refs only after all batches succeed.
 
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
-The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. CorgOS SSH cannot renegotiate keys during a long session. If the server requires rekeying, use HTTPS for large transfers. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
+Every successful clone writes one `Clone stats` line to standard error, even when redirected. It totals elapsed time, files, refs and submodules across the whole clone. The network count covers compressed pack payloads and excludes protocol overhead. The written count covers logical bytes written to the Git directory (usually `.git`) and the working tree. The checkout figure is the working tree's share of that total. These counts do not measure physical disk I/O.
+
+The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
 
 ## Build and test on the host
 
@@ -237,12 +277,18 @@ The interoperability tests use Git in disposable local repositories. The shared 
 python3 tools/test_corgit_host.py --ssh --large
 python3 tools/test_corgit.py -a x86_64
 python3 tools/test_corgit.py -a x86_64 --workers
+python3 tools/test_corgit.py -a x86_64 --checkout
+python3 tools/test_corgit.py -a aarch64 --accel --partial
 python3 tools/test_corgit_ssh.py -a x86_64 --large
 ```
 
-The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
+The SSH guest test sets the OpenSSH `RekeyLimit` to 256 KiB for the default clone and 2 MiB for the larger transfers. It compares the cloned blob with Git. The `--large` host test pushes 72 MiB of new blobs, fetches the update and clones the result over each selected transport. Run `python3 tools/test_corgit.py -a aarch64 --accel --large` for HTTPS or `python3 tools/test_corgit_ssh.py -a aarch64 --accel --large` for SSH in an ARM64 guest. Both exercise uploads, downloads and reopening a packed object as `corgi`. The HTTPS fixture also checks a compressible 64 MiB file at the decoded object limit. These disposable guests use a 128 MiB per-file limit. The installed default stays at 64 MiB.
 
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
+
+The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree, a file larger than 4 MiB and the checkout byte count including repeated blobs, then repeats with a 128 MiB memory limit to verify the serial path. A third clone hits a 1 MiB file size limit in the writer. It must report the limit and leave no worker, partial file, staging lock, index or published ref.
+
+The `--partial` test starts with one commit, deepens the clone and then retrieves the remaining history. It checks the requested blob IDs, offline reuse and branch switches. A simulated HTTP 503 leaves the original checkout intact. The test also checks that automatic requests never reuse an authorization header.
 
 ### Cloning CorgOS
 
@@ -266,9 +312,22 @@ Across three runs per build, tracked status took 43.04–45.98 seconds before an
 
 In an earlier ARM64 QEMU run with hardware acceleration, `corgi` cloned `54e9631` over loopback HTTPS in 414 seconds. The checkout and 15,370 loose objects used about 286 MiB and 24,529 inodes on ext2. After a guest sync and QEMU shutdown, a host check of the disk image matched 7,057 file hashes and modes, one submodule reference and all 7,058 index entries. Native Git reported a clean checkout and passed `git fsck --strict`.
 
-A host build of Corgit at `3826dde` cloned a single-branch native Git pack of CorgOS at `52749b1` in 146 seconds. The checkout contained 7,057 files and one submodule reference. Native Git verified the blob IDs, modes and index, reported clean diffs and passed `git fsck --strict`. The submodule needs a separate checkout. Allow space for both the 163 MiB worktree and the loose objects.
+A host build of Corgit at `3826dde` cloned a single-branch native Git pack of CorgOS at `52749b1` in 146 seconds. The checkout contained 7,057 files and one submodule reference. Native Git verified the blob IDs, modes and index, reported clean diffs and passed `git fsck --strict`. That run left the submodule directory empty. Allow space for both the 163 MiB worktree and the loose objects.
 
 A separate host clone over HTTPS saw 32 advertised refs and checked out the public CorgOS repository in 145 seconds at `6ab1f87`. Native Git checked HEAD, status and object integrity. On both the XPS 9370 and the ThinkPad X1, the ordinary `corgi` account obtained the same HEAD over HTTPS using the system trust store.
+
+### Filtered Linux checkout
+
+On an XPS 9370 running Fedora, a loopback HTTPS peer replayed the same Git v2 responses for Linux `a10a019dd4`. Each release build ran `clone --depth=1 --filter=blob:none` twice into fresh directories on tmpfs. The baseline ran first and last. Each clone received 282.9 MiB of pack data. The timings exclude server pack generation, internet latency, SSD writes and verification after exit.
+
+| Corgit | Elapsed per run | Mean CPU time | Mean peak RSS | Highest RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `eee0d6b` | 10.22 s, 9.81 s | 14.83 s | 275.5 MiB | 277.6 MiB |
+| Streaming checkout (change in `9dc39bf`) | 8.53 s, 8.24 s | 16.41 s | 275.7 MiB | 289.0 MiB |
+
+Overlapping checkout with the next fetch cut mean elapsed time by 16.3% and used 10.6% more CPU time. All four runs passed checks of the refs, index, modes and contents of 96,039 paths including 102 symbolic links, plus `git fsck --strict`. On macOS, three runs per build took 54.8–93.7 seconds before and 47.0–88.7 seconds after. Host load varied too much to establish a speedup there.
+
+The accelerated ARM64 CorgOS guest passed the `--checkout` test as `corgi` with a 768 MiB user memory limit for parallel checkout and 128 MiB for serial checkout. Both runs reported 4.1 MiB checked out across 8,193 paths. The 1 MiB file limit test confirmed cleanup and left the index and refs unpublished.
 
 ### Two parallel Linux checkouts
 
@@ -329,6 +388,10 @@ Times cover each command through exit. After each pair the test called `sync` an
 
 During pack copying, Corgit accounted for 72.7% of busy samples in a 16-second `perf stacks` run at 497 Hz. The hottest Corgit offsets mapped to the SHA-1 compression loop. For a temporary executable, match the sampled offsets against that exact ELF file. The installed `/bin/corgit` can have different symbols. During file creation, `vfsd` accounted for 41.1% and `posixd` for 23.4% of busy samples in another 16-second run. The hottest kernel stacks updated shared page reference counts during IPC.
 
+The same 9370 ran two local `clone --packed` commands on v0.2.5 with a newer Linux master at `a79543c10b20`. Each clone reused a 6,553,224,033-byte pack and its 423,967,392-byte index. The clones took 491.7 and 513.4 seconds and together used 17,128 MiB and 209,556 inodes. Both copies matched the source HEAD, index and four sampled files. This exercises local copying and checkout. It skips network reception and pack indexing.
+
+Checking out `v7.3-rc3` took 342.7 and 304.5 seconds. Both trees reached `fd73f4a66598` with matching indexes and sample hashes. Switching back took 311.7 and 296.6 seconds and restored both copies to the source hashes. These switches were much slower than the earlier run, which started at a different revision. During the tag checkout, `vfsd` accounted for 54.1% of busy samples and Corgit for 34.6%. A comparison at identical revisions is needed to separate the cost of the larger change from changes in the software.
+
 ### Host performance
 
 Use the same local repository and revision for both readers. The benchmark lists blobs in tree order and checks the length and SHA-256 digest of both complete streams. It then alternates the two clients with their output redirected to the null device.
@@ -386,4 +449,4 @@ The CorgOS VFS serializes rename operations. Ext2 stages the directory, inode an
 
 ## Next steps toward self-hosting
 
-Measure index construction on CorgOS with a full Linux pack. Track peak memory, writes and flushes alongside elapsed time. Other open work includes SSH key re-exchange and conflict resolution for symlinks and file/directory changes.
+Measure index construction on CorgOS with a full Linux pack. Track peak memory, writes and flushes alongside elapsed time. Conflict resolution for symlinks and file/directory changes is still open.

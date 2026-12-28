@@ -31,6 +31,10 @@ The loader reads all files from the volume that launched it. The builder checks 
 
 The keyboard menu keeps no state. For one unattended trial, the builder prints an optional command to run as host root on the test machine, `efivar set CorgosLiveTrial --hex XXXXXXXX`, using B's eight-digit CRC from `live.ini`. Verify the image and stick first. Read the variable back with `efivar get CorgosLiveTrial -g corgos`. Cancel a pending request with `efivar delete CorgosLiveTrial -g corgos`. A RAM USB loader with one-shot support consumes this CorgOS vendor variable before opening either slot. It automatically selects B only after confirming deletion and matching the CRC. A mismatched request leaves the keyboard menu available. A failed trial leaves A as the next default.
 
+The v0.2.5 trial updated the stick while the X1 was running from RAM. The update checked AC power, the USB identity and size, both GPT copies, the original EFI partition and the unused USB root. It wrote only changed regions of the unmounted 48 MiB EFI partition, flushed the device, then verified the full EFI partition and rechecked both GPTs and the USB root. An interrupted write can damage both slots. Keep a verified recovery image off the stick.
+
+Slot B booted `1d842d2` and consumed the trial request. Slot A stayed at `b757842` as the default. The internal Windows SSD remained read-only. RTL8153 Ethernet and Intel 8265 Wi-Fi each obtained a DHCP lease after the Wi-Fi profile was restored in RAM. The camera enumerated, and the CPU and scatter tests passed on the RAM root.
+
 RAM USB skips boot-log collection and ESP crash archival. CorgOS can still use its own UEFI crash and reboot variables. [UEFI BootNext](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html) selects a firmware boot entry once. Both slots use the same entry, so there is no need to modify BootNext, BootOrder, Windows BCD or the internal ESP.
 
 ## Physical boot record

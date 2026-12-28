@@ -631,6 +631,9 @@ pub enum PosixOp {
     /// Positional file read. A separate opcode keeps old servers from
     /// interpreting the request as Read and advancing the shared offset.
     Pread = 125,
+    /// Query the caller's connected socket, words[0] = fd. On success
+    /// reply[1..4] carries the interface IPv4, prefix length and peer IPv4.
+    SocketIpv4 = 126,
 }
 
 /// Decode a single positional read into the caller's shared memory.

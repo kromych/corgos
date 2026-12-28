@@ -44,6 +44,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::PosixOp;
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::{AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_TOGGLE_MUTE};
+use corgos_elf_posix::console_lock::IdleWatch;
 use corgos_servers::input_ring::{InputShmRing, VtKey, VtKeys};
 use corgos_servers::{
     emergency_sync_and_reboot, read_boot_config, signal_daemon_ready, ServerBootConfig,
@@ -1694,7 +1695,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let nonblock = msg.words[1] != 0;
                     let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
                     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                    if nonblock && mux.vts[vt].ready_rx.is_empty() {
+                    let watch = IdleWatch::decode(&msg);
+                    if nonblock && (mux.vts[vt].ready_rx.is_empty() || mux.lock.interrupted(vt, watch)) {
                         if shm_cap != 0 {
                             let _ = sys::cap_delete(shm_cap);
                         }
@@ -1724,11 +1726,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                     let mut reply = IpcMsg::default();
                     reply.words[0] = 0;
+                    reply.words[1] = mux.lock.generation(vt);
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::Poll as u64 {
                     let vt = (msg.words[0] as usize).min(NUM_VTS - 1);
                     let mut revents = corgos_abi::posix::POLLOUT as u64;
-                    if mux.lock.locked(vt) {
+                    let watch = IdleWatch::decode(&msg);
+                    if mux.lock.interrupted(vt, watch) {
                         revents |= corgos_abi::posix::POLLPRI as u64;
                     } else if !mux.vts[vt].ready_rx.is_empty() {
                         revents |= corgos_abi::posix::POLLIN as u64;

@@ -193,7 +193,7 @@ Log in on the active local console and run `desktop` in the foreground as your o
 
 SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
 
-The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. CPU performance counters and audio playback require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
@@ -213,11 +213,15 @@ The automatic saver runs for five seconds at up to five frames per second, then 
 
 Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
+Open [Snout Camera](docs/snout.md#desktop-camera) from Start or run `desktop --snout`. The camera starts off. Press **P** to preview and **S** to save the displayed JPEG privately in your home directory. Press **Esc** or switch windows to stop the camera.
+
 Run [`snout --list`](docs/snout.md) to inspect USB camera modes without starting a stream. At the active local console, use `snout --capture photo.jpg` to save a private still from a compatible USB 2.0 MJPEG camera. Open the photo with `view photo.jpg`. For a small uncompressed YUY2 stream, use `snout --capture photo.png` and `view photo.png`.
 
 Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. Press **S** to save the displayed frame and exit or **Q** to quit without saving. The preview requests at most two frames per second for one minute. The camera light can blink between frames.
 
 For a [two-way video call on a LAN](docs/snout.md#video-calls-on-a-lan), run `snout --identity snout.key` on each CorgOS console. Exchange the displayed fingerprints over a trusted channel. Start `--answer` on one console and `--call` on the other. Both people confirm locally before TLS 1.3 authenticates both devices and the cameras start. Snout targets 30 fps and shows the measured rate. Press **Q** to hang up or the call ends after one minute. For one-way snapshots use `--receive` and `--send`.
+
+For [unencrypted two-way video](docs/snout.md#unencrypted-calls-on-one-subnet) on a trusted subnet, select **LAN** in Snout Camera or use `snout --lan-call` and `snout --lan-answer`. Enter the other machine’s IPv4 address and the same port at both ends. Both users confirm on the console. **UNENCRYPTED** stays visible during the call. Others on the network could view or alter the video.
 
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
 
@@ -260,6 +264,8 @@ Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect
 
 The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
+Corgit, `ssh` and `sshd` rotate session keys after 1 GiB of combined traffic or one hour with an open channel. A peer can request an earlier exchange. The shell or transfer continues on the same channel. The client checks the original host key again on every exchange.
+
 System time synchronizes over SNTP with `ntpdate`. Time zones are configured in `/etc/timezone` using IANA names or `/etc/localtime` TZif binary files. Query or update the timezone with `date` or detect location and timezone with `geoip`.
 
 ```sh
@@ -283,7 +289,9 @@ sniff --dump saved.html | more
 
 Press `g` to enter an address. Use `Tab` or `p` to select the next or previous link and `Enter` to follow it. On the desktop you can also click links and scroll with the wheel. Press `Space` for the next page, `b` to go back, `Esc` to cancel a transfer and `q` to close. The last four pages stay in memory.
 
-Sniff verifies HTTPS certificates and follows redirects within the same origin. It reads up to 512 KiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data. A page that needs JavaScript may show little text. See `man sniff` for more controls.
+Try `sniff google.com` or enter a full HTTPS address. A matching local file takes precedence over a bare hostname. Sniff follows up to eight HTTPS redirects, verifies each destination and opens relative links from the final page. Use `sniff --mobile phoronix.com` or press **m** in either view to request a mobile page. Some sites return the same HTML in both modes. Sniff reads up to 2 MiB per page, displays up to 128 KiB of ASCII text and keeps up to 256 links. It skips scripts and styles, reads image descriptions and sends no cookies or form data.
+
+Sniff removes links to common ad networks and links marked as sponsored. Their labels remain as plain text. Press **a** to switch views without another request, or use `sniff --show-ads` to keep all links. A page that needs JavaScript may show little text. See `man sniff` for more controls.
 
 ### Feeds, Chat, and Mail
 
@@ -298,11 +306,14 @@ feeds --token /home/alice/x.token x 123456
 irc irc.example.org alice '#corgos'
 matrix chat.example.org --token /home/alice/matrix.token rooms
 matrix chat.example.org --token /home/alice/matrix.token read '!room:example.org'
+matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.org'
 ```
 
 `feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. `vfsd` checks ownership, links, mode and size on the file it reads. The clients take the file path on the command line and refuse redirects.
 
 IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. It has no end-to-end encryption support. Encrypted events appear as placeholders.
+
+Use `calls` or [`snout --matrix-calls`](docs/snout.md#matrix-room-calls) to inspect an unencrypted room’s MatrixRTC call. The snapshot lists participants and reports LiveKit availability. Matrix media and encrypted calls are still unsupported.
 
 `mail` prompts for the password on a terminal. It uses IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465, both over implicit TLS. Use printable ASCII credentials. Append `:PORT` to override either port. Use `list` to find the IMAP UID, then `read` to display the plain text without marking the message as seen. The complete raw message, including MIME encoding and headers, must fit in 256 KiB. `send` submits a UTF-8 text file up to 256 KiB to one recipient. HTML, attachments, STARTTLS and OAuth are unsupported.
 
@@ -334,6 +345,10 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
 
 Corgit can index a pack as it arrives and resolve independent deltas on several CPUs. For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
+
+Use [`clone --recurse`](docs/corgit.md#clone-with-submodules) to check out pinned submodules such as CorgOS's `edk2-uefi`. Each successful clone reports the total time, network pack bytes, logical writes, checkout size and counts of files, refs and submodules.
+
+In a filtered clone, Corgit can write verified files while the next batch downloads. It reuses data decoded during indexing and keeps the checkout index private until all batches succeed. Later, `show`, `cat-file`, `checkout` and `switch` can retrieve missing files from an anonymous HTTPS origin. Use `fetch --deepen 5` to add five generations of history or `fetch --unshallow` to retrieve the remaining history.
 
 The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
 
@@ -400,7 +415,9 @@ On every boot, including after a panic or an unclean shutdown, `vfsd` checks the
 | `e2fsck -n /tmp/data.img` | Check an offline ext2 image |
 | `e2fsck --root /tmp/os.img` | Include the CorgOS root permission checks |
 
-The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result. The startup budget is 16,384 metadata reads and three seconds, checked between batches of reads. A blocked device request can exceed that time.
+The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result.
+
+The startup check reads up to 98,304 metadata blocks and checks a ten-second deadline between batches. A blocked device request can exceed that time. The checker can examine up to 393,216 allocated user inodes, 524,288 directory entries and 8 MiB of names. Large source checkouts can reach these limits. An incomplete report identifies the limit and shows how far the check got.
 
 Startup continues after the check. If the checker finds structural damage or cannot read metadata, the root stays read-only until remount. Look for `ro` in `/proc/mounts` and the reason in `/proc/e2fsck`. Permission findings, warnings and an expired scan budget alone leave the root writable. CorgOS does not repair the filesystem or replay a journal. Check a backup of the unmounted volume from Linux before attempting repairs.
 
@@ -663,7 +680,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.5"
+revision = "v0.2.6"
 log_device = com1
 log_level = info
 wait_for_start = false

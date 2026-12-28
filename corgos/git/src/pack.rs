@@ -62,13 +62,13 @@ pub(crate) struct Pack {
 
 impl Packs {
     pub(crate) fn load<F: Fs>(repo: &Repository<'_, F>, fresh: bool) -> Result<Self> {
-        let mut packs = Vec::new();
         let dir = join(&repo.dir, "objects/pack");
         let names = match repo.fs.kind(&dir)? {
             None => Vec::new(),
             Some(Entry::Directory) => repo.fs.list(&dir)?,
             _ => return Err(Error::Invalid("pack directory")),
         };
+        let mut packs = Vec::new();
         let mut bytes_left = MAX_PACK_BYTES;
         let mut objects_left = MAX_OBJECTS;
         let mut large = Vec::new();
@@ -117,6 +117,27 @@ impl Packs {
             disk: RefCell::new(large),
             fresh,
         })
+    }
+
+    // A verified tip response contains every ID requested in this batch.
+    // Open just that pair and share the verified offsets with its readers.
+    pub(crate) fn tip(
+        repo: &Repository<'_, impl Fs>,
+        hash: Oid,
+        offsets: &Arc<BTreeMap<Oid, u64>>,
+    ) -> Result<Self> {
+        let mut pack = Self::tip_reader(repo, hash)?;
+        pack.tip = offsets.clone();
+        Ok(Self::Indexed {
+            memory: Arc::default(),
+            disk: RefCell::new(alloc::vec![pack]),
+            fresh: true,
+        })
+    }
+
+    pub(crate) fn tip_reader(repo: &Repository<'_, impl Fs>, hash: Oid) -> Result<disk::DiskPack> {
+        let stem = format!("objects/pack/pack-{hash}");
+        disk::DiskPack::open(repo, hash, &format!("{stem}.idx"), &format!("{stem}.pack"))
     }
 
     pub(crate) fn fork(&self) -> Option<Self> {
@@ -404,8 +425,8 @@ impl<'a> Cursor<'a> {
     fn size(&mut self, mut b: u8, mut bits: usize) -> Result<usize> {
         let mut size = b as usize & ((1 << bits) - 1);
         while b & 0x80 != 0 {
-            // The exact 32 MiB bound sets bit 25 in the fifth header byte.
-            if bits > 25 {
+            // The fifth header byte starts at bit 25 for packed sizes.
+            if bits > MAX_OBJECT.ilog2() as usize {
                 return Err(Error::TooLarge);
             }
             b = self.byte()?;
@@ -495,11 +516,13 @@ mod tests {
     fn packed_stream_sizes_and_boundaries_are_exact() {
         use miniz_oxide::deflate::compress_to_vec_zlib;
 
-        assert_eq!(Cursor(&[128, 128, 128, 1]).size(0xb0, 4), Ok(MAX_OBJECT));
+        assert_eq!(Cursor(&[128, 128, 128, 2]).size(0xb0, 4), Ok(MAX_OBJECT));
         assert_eq!(
-            Cursor(&[128, 128, 128, 1]).size(0xb1, 4),
+            Cursor(&[128, 128, 128, 2]).size(0xb1, 4),
             Err(Error::TooLarge)
         );
+        assert_eq!(Cursor(&[128, 128, 32]).size(0x80, 7), Ok(MAX_OBJECT));
+        assert_eq!(Cursor(&[128, 128, 32]).size(0x81, 7), Err(Error::TooLarge));
         let raw = alloc::vec![7; 65_536];
         let mut first = compress_to_vec_zlib(&raw, 1);
         let second = compress_to_vec_zlib(&[], 1);

@@ -119,8 +119,13 @@ fn usage() {
     pprintln!("       snout --identity KEYFILE");
     pprintln!("       snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN");
+    pprintln!("       snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT");
+    pprintln!("LAN flags are UNENCRYPTED and unauthenticated. Same subnet only.");
     pprintln!("       snout --receive PORT KEYFILE PEER_PIN");
     pprintln!("       snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN");
+    pprintln!("       snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID");
+    pprintln!("       snout --matrix-calls --file SYNC_FILE ROOM_ID");
+    pprintln!("Matrix discovery only. No camera access, media or call membership.");
     pprintln!("Preview for up to 60 seconds. S saves and exits. Q quits without saving.");
     pprintln!("For two-way video use --answer and --call. Q hangs up.");
     pprintln!("Always verify the other device's SHA-256 fingerprint first.");
@@ -152,11 +157,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         [opt] if opt == "--preview" => capture(camera, None, true),
         [opt, path] if opt == "--preview" => capture(camera, Some(path), true),
         [opt, path] if opt == "--identity" && camera == (0, 0) => lan::identity(path),
+        [opt, host, token, file, room] if camera == (0, 0) && opt == "--matrix-calls" && token == "--token" => {
+            posix::execve("/bin/matrix", &["matrix", host, "--token", file, "calls", room]);
+            Err("cannot start the Matrix client")
+        }
+        [opt, flag, file, room] if camera == (0, 0) && opt == "--matrix-calls" && flag == "--file" => {
+            posix::execve("/bin/matrix", &["matrix", "--file", file, "calls", room]);
+            Err("cannot start the Matrix client")
+        }
         [opt, port, path, pin] if opt == "--receive" && camera == (0, 0) => {
             lan::run(camera, lan::Mode::Receive, port, path, pin)
         }
         [opt, addr, path, pin] if opt == "--send" => {
             lan::run(camera, lan::Mode::Send, addr, path, pin)
+        }
+        [opt, addr] if matches!(opt.as_str(), "--lan-call" | "--lan-answer") => {
+            lan::unencrypted(camera, opt == "--lan-answer", addr)
         }
         [opt, addr, path, pin] if opt == "--call" => {
             lan::run(camera, lan::Mode::Call, addr, path, pin)

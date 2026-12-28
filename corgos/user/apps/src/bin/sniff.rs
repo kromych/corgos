@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
-use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
+use corgos_abi::posix::{ENOENT, O_RDONLY, S_IFMT, S_IFREG};
 use corgos_apps::{
     sniff::Loader,
     terminal::{frame_size, write_frame, Terminal},
@@ -14,14 +14,16 @@ use corgos_elf_posix::terminal::KeyEvent;
 use corgos_gfx::browser::{Browser, Ink, MAX_BODY};
 use libposix as posix;
 
-const HELP: &str = "usage: sniff [--dump] [https://HOST/PATH | FILE]\n\
+const HELP: &str = "usage: sniff [--dump] [--mobile] [--show-ads] [https://HOST/PATH | HOST | FILE]\n\
+--show-ads Include ad links. Press a to toggle without reloading.\n\
+--mobile Request a mobile page. Press m to toggle and reload.\n\
 g Open address   Tab/p Next/previous link   Enter Follow   b Back   r Reload\n\
 Arrows Scroll   Space/u Page down/up   t/G Top/end   Esc Cancel   q Quit\n";
 
 fn local(path: &str) -> Result<Browser, &'static str> {
     let st = posix::lstat(path).map_err(|_| "Cannot find file")?;
     if st.st_mode & S_IFMT != S_IFREG || !(0..=MAX_BODY as i64).contains(&st.st_size) {
-        return Err("Expected a regular HTML file up to 512 KiB");
+        return Err("Expected a regular HTML file up to 2 MiB");
     }
     let fd = posix::open(path, O_RDONLY, 0);
     if fd < 0 {
@@ -45,8 +47,9 @@ fn local(path: &str) -> Result<Browser, &'static str> {
 
 fn frame(browser: &Browser, height: usize, width: usize) -> String {
     let (line, count) = browser.position();
+    let mode = if browser.mobile() { "Mobile  " } else { "" };
     let mut out = format!(
-        "\x1b[1;36mSniff  {line}/{count}  {}\x1b[0m\n",
+        "\x1b[1;36mSniff  {mode}{line}/{count}  {}\x1b[0m\n",
         browser.title()
     );
     if let Some(edit) = browser.address() {
@@ -118,17 +121,37 @@ fn run(args: &[&str]) -> Result<(), &'static str> {
         write_frame(HELP.as_bytes());
         return Ok(());
     }
-    let dump = args.first() == Some(&"--dump");
-    let mut browser = match &args[usize::from(dump)..] {
+    let (mut dump, mut mobile, mut show_ads) = (false, false, false);
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        match *arg {
+            "--dump" if !dump => dump = true,
+            "--mobile" if !mobile => mobile = true,
+            "--show-ads" if !show_ads => show_ads = true,
+            _ => break,
+        }
+        rest = tail;
+    }
+    let mut browser = match rest {
         [] => Browser::home(),
         [url] if url.contains("://") => {
             let mut browser = Browser::home();
             browser.navigate(url)?;
             browser
         }
+        [host] if host.contains('.') && host.split('.').all(|label| {
+            !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) && matches!(posix::lstat(host), Err(e) if e == -ENOENT) => {
+            let mut browser = Browser::home();
+            browser.navigate(&format!("https://{host}"))?;
+            browser
+        }
         [path] if !path.starts_with('-') => local(path)?,
         _ => return Err(HELP),
     };
+    browser.set_mobile(mobile);
+    browser.show_ads(show_ads);
     if !dump && posix::isatty(0) && posix::isatty(1) {
         interactive(browser);
         return Ok(());

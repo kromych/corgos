@@ -292,6 +292,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut tilde_pending = false;
 
     loop {
+        if let Err(reason) = sess.poll_rekey(sys::clock_ns()) {
+            pprintln!("ssh: {reason}");
+            exit_code = 255;
+            break;
+        }
         if !flush_tx(sock, &mut sess) {
             break;
         }
@@ -310,7 +315,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 revents: 0,
             },
             PollFd {
-                fd: if sess.is_session_active() && !stdin_eof {
+                fd: if sess.send_capacity() > 0 && !stdin_eof {
                     0
                 } else {
                     -1
@@ -361,8 +366,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
-        if (pfds[1].revents & (POLLIN | POLLHUP)) != 0 && sess.is_session_active() && !stdin_eof {
-            let n = posix::read(0, &mut stdin_buf);
+        if (pfds[1].revents & (POLLIN | POLLHUP)) != 0 && sess.send_capacity() > 0 && !stdin_eof {
+            let limit = sess.send_capacity().min(stdin_buf.len());
+            let n = posix::read(0, &mut stdin_buf[..limit]);
             if n > 0 {
                 let mut forward = Vec::with_capacity(n as usize);
                 let mut escape_quit = false;

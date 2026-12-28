@@ -15,6 +15,7 @@ import time
 
 from fixture_tls import certificates
 from test_corgit_static import StaticHandler, prepare_static
+import test_corgit_partial as partial
 import test_corgit_workers as workers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +57,8 @@ class Handler(StaticHandler):
         command = ["git", service, "--stateless-rpc"]
         env = self.server.env
         if match[1] == "v2":
+            if hasattr(self.server, "v2_auth"):
+                self.server.v2_auth.append("Authorization" in self.headers)
             if self.headers.get("Git-Protocol") != "version=2":
                 return self.send_error(400)
             env = dict(env, GIT_PROTOCOL="version=2")
@@ -78,6 +81,9 @@ class Handler(StaticHandler):
             body = self.rfile.read(n)
             if match[1] == "v2" and b"command=fetch\n" in body:
                 self.server.v2_fetches.append(body)
+                missing = getattr(self.server, "missing_blob", None)
+                if missing and b"want " + missing + b"\n" in body:
+                    return self.send_error(503)
             response = b""
             kind = "result"
         response += subprocess.check_output(command + ["."], env=env,
@@ -129,7 +135,8 @@ class Handler(StaticHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
-def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
+def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, checkout=False,
+            partial_clone=False):
     from test_https8 import run
 
     repo = work / "fixture"
@@ -145,6 +152,33 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
     server.env = env
     server.v2_fetches = []
     root = work / "target" / f"rootfs-{arch}"
+    if partial_clone:
+        server.v2_auth = []
+        samples = partial.prepare(repo, git)
+        return "partial", samples["tip"], samples
+    if checkout:
+        git("init", "-q", "-b", "main")
+        # A complete path batch followed by one different object. Repeated
+        # IDs exercise deduplication without producing a large test pack.
+        rows = bytearray()
+        for name, payload, names in (
+            ("shared", b"shared data\n", [f"d{i // 128:02}/f{i:04}" for i in range(8192) if i != 8065]),
+            # The pack fits a 1 MiB limit. The decoded file exceeds even
+            # the old 4 MiB staging buffer and must still run on the worker.
+            ("expanded", bytes((4 << 20) + (64 << 10)), ["d63/f8065"]),
+            ("last", b"last file\n", ["last"]),
+        ):
+            (repo / name).write_bytes(payload)
+            oid = git("hash-object", "-w", name).strip().decode()
+            for path in names:
+                rows.extend(f"100644 {oid}\t{path}\n".encode())
+        subprocess.run(["git", "update-index", "--index-info"], env=env, cwd=repo,
+                       input=bytes(rows), check=True)
+        git("commit", "-qm", "Two checkout batches")
+        run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=512)
+        return "checkout", git("rev-parse", "HEAD").strip(), {
+            "tree": git("write-tree").strip(), "expanded": git("hash-object", "expanded").strip(),
+        }
     if parallel:
         server.workers = workers.prepare(repo, env)
         return None, server.workers[0], server.workers
@@ -156,7 +190,12 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
             name = f"block-{i}"
             (repo / name).write_bytes(os.urandom(8 * 1024 * 1024))
             git("add", name)
-        git("commit", "-qm", "Nine incompressible blobs")
+        # Exercise the exact decoded-object limit used by the firmware
+        # submodule without another 64 MiB of network traffic.
+        with (repo / "block-pflash").open("wb") as flash:
+            flash.truncate(64 << 20)
+        git("add", "block-pflash")
+        git("commit", "-qm", "Nine incompressible blobs and one 64 MiB pflash image")
         git("repack", "-ad")
         assert next((repo / ".git/objects/pack").glob("*.pack")).stat().st_size > 64 * 1024 ** 2
         run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=1024)
@@ -208,6 +247,17 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False):
     for item in (repo / ".git/objects/pack").iterdir():
         if item.suffix in (".idx", ".pack"):
             (dest / "objects/pack" / item.name).write_bytes(item.read_bytes())
+    # The source is a sibling of fixture.git. Pin the first commit while
+    # the referenced repository advertises the second as its default.
+    parent = root / "usr/share/parent"
+    parent.mkdir()
+    git("-C", parent, "init", "-q", "--template=", "-b", "main")
+    (parent / ".gitmodules").write_text(
+        '[submodule "fixture"]\npath = libs/dep\nurl = ../fixture.git\n')
+    git("-C", parent, "add", ".gitmodules")
+    git("-C", parent, "update-index", "--add", "--cacheinfo",
+        "160000", git("rev-parse", "HEAD^").decode().strip(), "libs/dep")
+    git("-C", parent, "commit", "-qm", "pin first")
     run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=64)
     return git("ls-remote", ".").splitlines(), git("rev-parse", "HEAD").strip(), None
 
@@ -310,7 +360,7 @@ def check_stack_map(command):
     raise AssertionError(("no resolved Corgit frame", snapshot[-24:]))
 
 
-def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, static_blob=None):
+def exercise(proc, server, expected, head, samples, linux_disk=None, large=False, static_blob=None):
     pending = b""
 
     def expect(marker, timeout=120):
@@ -332,7 +382,48 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
     expect(b"tty1 login: ")
     command("corgi", b"Password: ")
     command("")
-    url = f"https://10.0.2.2:{port}"
+    url = f"https://10.0.2.2:{server.server_port}"
+    if expected == "partial":
+        return partial.check(command, url, samples, server)
+    if expected == "checkout":
+        for name, memory in (("overlap", 768), ("serial", 128)):
+            assert b"RAISED" in command(f"sudo ulimit -U corgi -m {memory} && echo RAISED")
+            lines = command(f"corgit clone --depth=1 --filter=blob:none {url}/v2.git {name} && echo DONE",
+                            timeout=600)
+            assert b"DONE" in lines, lines[-8:]
+            assert any(b"Writing verified files during fetch" in line for line in lines) == (name == "overlap")
+            # A long checkout should keep its own counts advancing, both
+            # while waiting for the child and in the low-memory serial path.
+            counts = [int(n) for n in re.findall(rb"Checking out files  (\d+)/8193", b"\n".join(lines))]
+            if any(re.search(rb"Checking out files  (?:[2-9]|\d{2,})\.\ds", line) for line in lines):
+                assert any(0 < n < 8192 for n in counts), lines[-8:]
+                assert counts == sorted(counts), counts
+            # The repeated 12-byte blob counts once per path. Together
+            # with the larger file this takes the displayed total to 4.1 MiB.
+            assert b"(4.1 MiB checked out), 8193 files" in b"\n".join(lines), lines[-8:]
+            assert head in command(f"corgit -C {name} rev-parse HEAD")
+            assert samples["tree"] in command(f"corgit -C {name} write-tree", timeout=300)
+            # Confirm data around the worker boundary and the final file.
+            for path in ("d00/f0000", "d62/f8063", "d63/f8064", "d63/f8191"):
+                assert b"shared data" in command(f"cat {name}/{path}")
+            assert samples["expanded"] in command(f"corgit hash-object {name}/d63/f8065")
+            assert b"last file" in command(f"cat {name}/last")
+            print(f"Verified {name} checkout and Git tree across 8193 paths, "
+                  f"{len(counts)} progress updates", flush=True)
+        assert b"CHANGED" in command("sudo ulimit -U corgi -m 768 -f 1 && echo CHANGED")
+        lines = command(f"corgit clone --depth=1 --filter=blob:none {url}/v2.git capped || echo FAILED",
+                        timeout=600)
+        assert b"FAILED" in lines and b"1 MiB file size limit" in b"\n".join(lines), lines[-12:]
+        assert b"Writing verified files during fetch" in b"\n".join(lines)
+        assert b"shared data" in command("cat capped/d63/f8064")
+        for path in ("d63/f8065", "d63/f8066", "last", ".git/HEAD", ".git/index",
+                     ".git/refs/heads/main", ".git/objects/pack/corgit-incoming.lock"):
+            assert b"LEAK" not in command(f"ls capped/{path} && echo LEAK"), path
+        processes = command("sudo ps")
+        assert any(b"PPID" in line for line in processes), processes
+        assert not any(b"/bin/corgit" in line for line in processes), processes
+        print("Verified checkout worker file limit, cleanup and unpublished index and refs", flush=True)
+        return
     if expected is None:
         return workers.check(command, url, samples)
     lines = command(f"corgit ls-remote {url}/src.git")
@@ -382,6 +473,7 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
         print(f"Verified HEAD and {len(samples)} files in {time.monotonic() - start:.1f} seconds")
         if large:
             assert b"8388608" in command("corgit -C repo cat-file -s HEAD:block-8")
+            assert b"67108864" in command("corgit -C repo cat-file -s HEAD:block-pflash")
             command("echo 'Authorization: Bearer fixture' > token && chmod 600 token")
             lines = command(f"corgit --auth-file token -C repo push {url}/sink.git main", timeout=600)
             assert head + b" -> refs/heads/main" in lines, lines
@@ -421,6 +513,9 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
     check_stack_map(command)
     lines = command(f"corgit clone --depth 1 --filter=blob:none {url}/v2.git thin && cat thin/file")
     assert b"second" in lines, lines
+    stats = [line for line in lines if b"Clone stats: " in line]
+    assert len(stats) == 1 and b" network (packs)" in stats[0] and b" 0 B network" not in stats[0], lines
+    assert b" written (7 B checked out)" in stats[0], lines
     assert head in command("cat thin/.git/shallow")
     lines = command("corgit -C thin rev-list HEAD")
     assert [line for line in lines if re.fullmatch(b"[a-f0-9]{40}", line)] == [head], lines
@@ -430,6 +525,13 @@ def exercise(proc, port, expected, head, samples, linux_disk=None, large=False, 
     lines = command(f"corgit clone {url}/static.git resumed && corgit -C resumed hash-object file")
     assert static_blob in lines, lines
     print("CorgOS Git v2 static pack checkout matches the original after an interrupted GET")
+
+    lines = command("corgit clone --recurse /usr/share/parent nested && cat nested/libs/dep/file")
+    assert b"first" in lines, lines
+    stats = [line for line in lines if b"Clone stats: " in line]
+    assert len(stats) == 1 and b" 0 B network" in stats[0] and b" 2 files" in stats[0], lines
+    assert b" 1 submodule" in stats[0], lines
+    print("Verified pinned submodule and aggregate HTTPS and local clone statistics as corgi")
 
     lines = command("corgit clone /usr/share/fixture.git checkout && cat checkout/file")
     assert b"second" in lines, lines
@@ -602,6 +704,10 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--workers", action="store_true",
                         help="Compare concurrent native indexing and its fallback to native Git")
+    source.add_argument("--partial", action="store_true",
+                        help="Deepen and unshallow a filtered clone and retrieve historical blobs")
+    source.add_argument("--checkout", action="store_true",
+                        help="Check native writes overlapping a filtered fetch and the serial fallback")
     source.add_argument("--large", action="store_true",
                         help="Check the 64 MiB file limit, then clone, check and push a 72 MiB HTTPS fixture")
     source.add_argument("--self-clone", action="store_true",
@@ -618,9 +724,10 @@ def main():
         context = certificates(work)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         cmd = guest(args.arch, args.accel, work)
-        if args.self_clone or args.linux_pair or args.large or args.workers:
+        if args.self_clone or args.linux_pair or args.large or args.workers or args.checkout:
             cmd[cmd.index("-m") + 1] = "3072M"
-        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair, args.large, args.workers)
+        expected, head, samples = fixture(work, args.arch, server, args.self_clone, args.linux_pair,
+                                          args.large, args.workers, args.checkout, args.partial)
         static_blob = prepare_static(server, "10.0.2.2") if not samples else None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -628,7 +735,10 @@ def main():
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
                 try:
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
-                    exercise(proc, server.server_port, expected, head, samples, disk, args.large, static_blob)
+                    exercise(proc, server, expected, head, samples, disk, args.large, static_blob)
+                    if args.checkout:
+                        # A fast writer failure can cancel before the last request starts.
+                        assert len(server.v2_fetches) in (8, 9)
                     if not samples:
                         assert server.offsets == [0, len(server.static[1]) // 2], server.offsets
                         initial, blobs = server.v2_fetches

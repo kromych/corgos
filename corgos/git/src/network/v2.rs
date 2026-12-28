@@ -1,5 +1,5 @@
-//! Stateless Git v2 discovery and single-round clones. Incremental transfers
-//! still use v0, whose explicit ACK identifies the accepted graph boundary.
+//! Stateless Git v2 discovery, clones, promised blobs and deepening.
+//! Ordinary incremental transfers use v0 with an explicit ACK.
 mod response;
 
 use super::{
@@ -47,6 +47,13 @@ fn oid(raw: &str) -> Result<Oid> {
         return Err(BAD);
     }
     Ok(id)
+}
+
+pub(super) fn discover(peer: &mut impl Transport, url: &str) -> Result<Features> {
+    peer.protocol_v2(true);
+    let bytes = super::discover(peer, url, UPLOAD, None);
+    peer.protocol_v2(false);
+    capabilities(&bytes?)?.ok_or(Error::Unsupported("fetch requires Git protocol v2"))
 }
 
 pub(super) fn capabilities(mut bytes: &[u8]) -> Result<Option<Features>> {
@@ -209,7 +216,7 @@ pub(super) fn list(
 /// by the existing checked importer. This wrapper never offers a local base.
 pub(super) struct Reply<'a, T> {
     peer: &'a mut T,
-    selection: &'a Selection,
+    selection: &'a Selection<'a>,
     uris: bool,
     sideband_all: bool,
 }
@@ -240,7 +247,13 @@ impl<'a, T: Transport> Reply<'a, T> {
             packet(&mut request, "packfile-uris https\n")?;
         }
         if let Some(depth) = self.selection.depth {
+            for id in &self.selection.declared {
+                packet(&mut request, &format!("shallow {id}\n"))?;
+            }
             packet(&mut request, &format!("deepen {depth}\n"))?;
+            if !self.selection.declared.is_empty() && depth != i32::MAX as u32 {
+                packet(&mut request, "deepen-relative\n")?;
+            }
         }
         if self.selection.blobs_omitted {
             packet(&mut request, "filter blob:none\n")?;
@@ -286,14 +299,26 @@ impl<T: Transport> Transport for Reply<'_, T> {
         let wire_limit = limit
             .saturating_add(limit / 16)
             .saturating_add(MAX_ADVERTISEMENT);
+        // Stop at the next transport callback even if the server only
+        // sends progress packets. The checkout owner joins the writer
+        // before reporting its underlying filesystem error.
+        let check_writer = || {
+            if self.selection.writer_failed.is_some_and(|failed| failed()) {
+                return Err(Error::IoDuring("writing verified checkout files"));
+            }
+            Ok(())
+        };
+        check_writer()?;
         self.peer.protocol_v2(true);
         let result = self
             .peer
             .exchange_stream(url, service, request, wire_limit, &mut |bytes| {
+                check_writer()?;
                 decoder.push(bytes, &mut output)
             });
         self.peer.protocol_v2(false);
         result?;
+        check_writer()?;
         decoder.finish()
     }
 

@@ -13,7 +13,9 @@ extern crate std;
 
 pub mod advertise;
 mod batch;
+mod checkout;
 mod cli;
+mod clone;
 mod color;
 mod commit;
 mod config;
@@ -37,6 +39,7 @@ mod refs;
 mod repository;
 mod revision;
 mod staging;
+mod submodule;
 mod transfer;
 mod tree;
 mod worktree;
@@ -45,6 +48,7 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
 
 pub use batch::BatchReader;
+pub use checkout::{CheckoutBatch, CheckoutResult};
 pub use cli::USAGE;
 use color::Colors;
 pub use dispatch::{execute, execute_with_color, run};
@@ -216,6 +220,11 @@ pub trait PackProducer {
 }
 
 pub trait PackConsumer {
+    /// A nonblocking failure hint. Even a forked sibling may check this
+    /// flag, so only the owner may reap the child via available().
+    fn failed(&self) -> bool {
+        false
+    }
     /// Wait for the target byte count or a final result. The flag means
     /// the transfer has finished successfully. Failure returns an error.
     fn available(&self, target: usize) -> Result<(usize, bool)>;
@@ -228,6 +237,11 @@ pub trait Fs {
     /// Present only for an interactive clone. Never mix progress into stdout.
     fn clone_progress(&self) -> Option<&dyn Progress> {
         None
+    }
+
+    /// A single plain line on stderr, even if live terminal updates are off.
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        self.clone_progress()
     }
 
     /// Optional ordered reader for buffered batches on large file-backed packs.
@@ -329,6 +343,22 @@ pub trait Fs {
         self.checkout_files(anchor, |create| {
             populate(&mut |path, data, exec| create(path, data, exec).map(|()| None))
         })
+    }
+    /// Write the verified tail of a filtered checkout and run the next
+    /// transfer. An adapter may overlap these operations but must finish
+    /// all accepted writes, including on transfer failure. The transfer
+    /// polls the supplied writer failure flag between network reads. The
+    /// owner always joins the writer and returns its specific error.
+    fn checkout_during<'a, T>(
+        &self,
+        batch: &CheckoutBatch<'a, '_>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
+    ) -> Result<(T, CheckoutResult<'a>)>
+    where
+        Self: Sized,
+    {
+        let result = batch.write_serial(self)?;
+        Ok((next(&|| false)?, result))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.

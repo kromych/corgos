@@ -201,8 +201,11 @@ pub(super) fn scan<D: BlockDevice>(
     };
     let mut refs = Vec::new();
     let mut dirs = vec![0u16; fs.groups.len()];
-    let mut table = [0; BLOCK_SIZE];
-    let mut loaded = None;
+    // Batch adjacent populated inode-table blocks without probing an
+    // unallocated page or crossing a group. Keep the buffer off the stack.
+    let mut table = scan_buffer()?;
+    let mut loaded = 0..0;
+    let per_block = (BLOCK_SIZE / usize::from(fs.sb.inode_size)) as u32;
     for ino in 1..=fs.sb.inodes_count {
         if !maps.inode(ino) {
             continue;
@@ -216,11 +219,22 @@ pub(super) fn scan<D: BlockDevice>(
         let index = (ino - 1) % fs.sb.inodes_per_group;
         let offset = index as usize * fs.sb.inode_size as usize;
         let block = fs.groups[group].inode_table + (offset / BLOCK_SIZE) as u32;
-        if loaded != Some(block) {
-            walker.report.read(fs, block, &mut table)?;
-            loaded = Some(block);
+        if !loaded.contains(&block) {
+            let end = (group as u32 + 1) * fs.sb.inodes_per_group + 1;
+            let mut next = ino - index % per_block + per_block;
+            let mut count = 1;
+            while count < SCAN_BATCH && next < end {
+                if !(next..(next + per_block).min(end)).any(|n| maps.inode(n)) {
+                    break;
+                }
+                count += 1;
+                next += per_block;
+            }
+            walker.report.read_run(fs, block, &mut table[..count])?;
+            loaded = block..block + count as u32;
         }
-        let raw = &table[offset % BLOCK_SIZE..];
+        let page = &table[(block - loaded.start) as usize];
+        let raw = &page[offset % BLOCK_SIZE..];
         let inode = ExtFs::<D>::decode_inode(ino, raw);
         if !reserved {
             walker.report.inodes += 1;

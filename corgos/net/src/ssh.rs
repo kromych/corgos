@@ -8,11 +8,13 @@
 //! - Auth:         `publickey` (ECDSA P-256) and `password` (constant-time `subtle` compare)
 //! - Channels:     `session` (`pty-req`, `env`, `exec`, `shell`, `subsystem`, `window-adjust`, `data`, `eof`, `close`)
 //!
-//! Limitations: supports a single `session` channel per connection; does not implement key
-//! re-exchange (`rekey`), port forwarding, or Ed25519/RSA host/user keys.
+//! Supports key re-exchange and a single `session` channel per connection.
+//! No port forwarding or Ed25519/RSA host/user keys.
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod kex;
+use kex::{Exchange, Role};
 use crate::poly1305;
 use crate::tls::{fill_random, verify_ecdsa_p256_sha256_rs, P256TlsSigningKey};
 use alloc::collections::VecDeque;
@@ -405,31 +407,10 @@ pub(crate) fn encode_host_key_blob(host_key: &P256TlsSigningKey) -> Vec<u8> {
     blob
 }
 
-fn build_server_kexinit() -> Vec<u8> {
-    let mut p = Vec::with_capacity(256);
-    p.push(SSH_MSG_KEXINIT);
-    let mut cookie = [0u8; 16];
-    fill_random(&mut cookie);
-    p.extend_from_slice(&cookie);
-    put_str(&mut p, b"ecdh-sha2-nistp256");
-    put_str(&mut p, b"ecdsa-sha2-nistp256");
-    put_str(&mut p, b"chacha20-poly1305@openssh.com");
-    put_str(&mut p, b"chacha20-poly1305@openssh.com");
-    put_str(&mut p, b"hmac-sha2-256");
-    put_str(&mut p, b"hmac-sha2-256");
-    put_str(&mut p, b"none");
-    put_str(&mut p, b"none");
-    put_str(&mut p, b"");
-    put_str(&mut p, b"");
-    p.push(0); // first_kex_packet_follows = false
-    put_u32(&mut p, 0);
-    p
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     AwaitBanner,
-    Kex,
+    BeforeAuth,
     Authenticated,
     Closed,
 }
@@ -437,7 +418,6 @@ enum Phase {
 const MAX_SSH_RX_BUF: usize = 512 * 1024;
 const MAX_SSH_EVENTS: usize = 256;
 const MAX_AUTH_ATTEMPTS: u32 = 5;
-const MAX_KEX_ROUNDS: u32 = 16;
 
 /// Sans-I/O SSH-2 server session state machine (`no_std`, `#![forbid(unsafe_code)]`).
 pub struct SshServerSession {
@@ -459,7 +439,7 @@ pub struct SshServerSession {
     tx_seq: u32,
     authed: bool,
     auth_failures: u32,
-    kex_rounds: u32,
+    kex: Exchange,
     peer_channel_id: Option<u32>,
     local_win_consumed: u32,
     peer_window: u32,
@@ -495,7 +475,7 @@ impl SshServerSession {
             tx_seq: 0,
             authed: false,
             auth_failures: 0,
-            kex_rounds: 0,
+            kex: Exchange::default(),
             peer_channel_id: None,
             local_win_consumed: 0,
             peer_window: 0,
@@ -518,9 +498,39 @@ impl SshServerSession {
         self.authed
     }
 
+    /// Drive the SSH rekey timer with monotonic nanoseconds before polling I/O.
+    pub fn poll_rekey(&mut self, now: u64) -> Result<(), &'static str> {
+        if self.kex.poll(now, self.peer_channel_id.is_some() && !self.is_closed())? {
+            self.send_kexinit();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_test_host_key(&mut self, key: P256TlsSigningKey) {
+        self.cfg.host_key = key;
+    }
+
+    fn send_kexinit(&mut self) {
+        let init = Role::Server.proposal();
+        self.send_packet(&init);
+        self.server_kexinit = init;
+    }
+
+    /// Keep reading the transport while channel output is paused. A peer
+    /// may have sent one full window before seeing our KEXINIT. No new
+    /// window credit is transmitted until the exchange completes.
+    pub fn rekey_input_reserve(&self) -> usize {
+        if !self.kex.ready() && self.peer_channel_id.is_some() {
+            DEFAULT_WINDOW as usize
+        } else {
+            0
+        }
+    }
+
     /// Returns true when the outbound channel queue has room for more application bytes.
     pub fn can_send_channel_data(&self) -> bool {
-        self.tx_channel_queue.len() < 512 * 1024
+        self.kex.ready() && self.tx_channel_queue.len() < 512 * 1024
     }
 
     /// Take all pending encrypted/raw bytes queued to transmit to the TCP socket.
@@ -613,10 +623,8 @@ impl SshServerSession {
                     return;
                 }
                 self.client_banner = String::from(banner);
-                self.phase = Phase::Kex;
-                self.server_kexinit = build_server_kexinit();
-                let kex = self.server_kexinit.clone();
-                self.send_packet(&kex);
+                self.phase = Phase::BeforeAuth;
+                self.send_kexinit();
             } else if unread.len() > 256 {
                 self.disconnect(2, "banner too long");
                 return;
@@ -626,8 +634,19 @@ impl SshServerSession {
             let Some((abs_start, abs_end)) = self.try_pop_packet_in_place() else {
                 break;
             };
+            if self.kex.skip_guess() {
+                continue;
+            }
+            let Some(&msg) = self.rx_buf[abs_start..abs_end].first() else {
+                self.disconnect(2, "empty SSH message");
+                break;
+            };
+            if !self.kex.permits(Role::Server, msg, self.rx_cipher.is_some()) {
+                self.disconnect(2, "unexpected SSH packet during key exchange");
+                break;
+            }
             // Fast path: handle `SSH_MSG_CHANNEL_DATA` directly from `self.rx_buf` without copying.
-            if abs_start < abs_end && self.rx_buf[abs_start] == SSH_MSG_CHANNEL_DATA {
+            if msg == SSH_MSG_CHANNEL_DATA {
                 if !self.authed || self.peer_channel_id.is_none() {
                     self.disconnect(2, "channel data before authentication");
                     break;
@@ -635,6 +654,9 @@ impl SshServerSession {
                 let mut r = WireReader::new(&self.rx_buf[abs_start + 1..abs_end]);
                 if let (Some(ch), Some(payload_data)) = (r.read_u32(), r.read_bytes()) {
                     let len = payload_data.len() as u32;
+                    if len > 0 {
+                        self.kex.channel_progress();
+                    }
                     if let Some(ref mut cb) = on_channel_data {
                         cb(ch, payload_data);
                     } else if self.events.len() < MAX_SSH_EVENTS {
@@ -680,7 +702,7 @@ impl SshServerSession {
         }
         // Fast path: when queue is empty and peer window covers data, seal directly from `data`
         // without staging through `tx_channel_queue`.
-        if self.tx_channel_queue.is_empty() && self.peer_window > 0 {
+        if self.kex.ready() && self.tx_channel_queue.is_empty() && self.peer_window > 0 {
             let Some(peer_ch) = self.peer_channel_id else {
                 return;
             };
@@ -697,6 +719,7 @@ impl SshServerSession {
                 hdr[5..9].copy_from_slice(&(chunk as u32).to_be_bytes());
                 self.peer_window = self.peer_window.saturating_sub(chunk as u32);
                 self.send_packet_parts(&[&hdr, &data[off..off + chunk]]);
+                self.kex.channel_progress();
                 off += chunk;
             }
             if off < data.len() {
@@ -709,6 +732,9 @@ impl SshServerSession {
     }
 
     fn flush_channel_tx(&mut self) {
+        if !self.kex.ready() {
+            return;
+        }
         let Some(peer_ch) = self.peer_channel_id else {
             return;
         };
@@ -727,6 +753,7 @@ impl SshServerSession {
             let (s1, s2) = self.tx_channel_queue.as_slices();
             let n1 = chunk.min(s1.len());
             let n2 = chunk - n1;
+            let before = self.tx_buf.len();
             let seq = self.tx_seq;
             self.tx_seq = self.tx_seq.wrapping_add(1);
             self.peer_window = self.peer_window.saturating_sub(chunk as u32);
@@ -751,6 +778,8 @@ impl SshServerSession {
                 self.tx_seq = self.tx_seq.wrapping_sub(1);
                 self.send_packet(&plain);
             }
+            self.kex.account(self.tx_buf.len() - before);
+            self.kex.channel_progress();
             self.tx_channel_queue.drain(..chunk);
         }
         if self.tx_channel_queue.is_empty() {
@@ -764,7 +793,7 @@ impl SshServerSession {
     /// queued channel data has been sent within the peer's flow-control window.
     pub fn send_exit_and_close(&mut self, exit_code: u32) {
         self.flush_channel_tx();
-        if !self.tx_channel_queue.is_empty() {
+        if !self.kex.ready() || !self.tx_channel_queue.is_empty() {
             self.pending_exit_code = Some(exit_code);
             return;
         }
@@ -811,6 +840,7 @@ impl SshServerSession {
     }
 
     fn send_packet_parts(&mut self, parts: &[&[u8]]) {
+        let before = self.tx_buf.len();
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         if let Some(ref cipher) = self.tx_cipher {
@@ -831,9 +861,16 @@ impl SshServerSession {
             self.tx_buf.resize(start + pad_len, 0);
             fill_random(&mut self.tx_buf[start..]);
         }
+        self.kex.account(self.tx_buf.len() - before);
     }
 
     fn send_packet(&mut self, payload: &[u8]) {
+        if !self.kex.ready() && payload[0] >= SSH_MSG_USERAUTH_REQUEST {
+            if !self.kex.defer(payload) {
+                self.disconnect(2, "SSH key exchange reply queue full");
+            }
+            return;
+        }
         self.send_packet_parts(&[payload]);
     }
 
@@ -855,6 +892,7 @@ impl SshServerSession {
             if avail < total {
                 return None;
             }
+            self.kex.account(total);
             let opened = cipher.open_packet_in_place(seq, &mut self.rx_buf[off..off + total]);
             self.rx_off = off + total;
             self.rx_seq = self.rx_seq.wrapping_add(1);
@@ -897,13 +935,23 @@ impl SshServerSession {
                 self.events.push(SshEvent::Disconnected);
             }
             SSH_MSG_KEXINIT => {
+                match self.kex.receive_init(Role::Server, payload) {
+                    Ok(true) => self.send_kexinit(),
+                    Ok(false) => {}
+                    Err(msg) => return self.disconnect(3, msg),
+                }
                 self.client_kexinit = payload.to_vec();
             }
             SSH_MSG_KEX_ECDH_INIT => self.handle_kex_ecdh_init(&payload[1..]),
             SSH_MSG_NEWKEYS => {
-                if let Some(c2s) = self.pending_c2s.take() {
-                    self.rx_cipher = Some(c2s);
+                let Some(c2s) = self.pending_c2s.take().filter(|_| payload.len() == 1) else {
+                    return self.disconnect(2, "unexpected SSH NEWKEYS");
+                };
+                self.rx_cipher = Some(c2s);
+                for reply in self.kex.received_newkeys() {
+                    self.send_packet(&reply);
                 }
+                self.flush_channel_tx();
             }
             SSH_MSG_SERVICE_REQUEST => {
                 let mut r = WireReader::new(&payload[1..]);
@@ -1013,11 +1061,6 @@ impl SshServerSession {
     }
 
     fn handle_kex_ecdh_init(&mut self, body: &[u8]) {
-        if self.client_kexinit.is_empty() || self.kex_rounds >= MAX_KEX_ROUNDS {
-            self.disconnect(2, "unexpected or excessive KEX_ECDH_INIT");
-            return;
-        }
-        self.kex_rounds = self.kex_rounds.saturating_add(1);
         let mut r = WireReader::new(body);
         let Some(q_c) = r.read_bytes() else {
             self.disconnect(2, "bad KEX_ECDH_INIT");
@@ -1081,6 +1124,7 @@ impl SshServerSession {
         let s2c_arr: [u8; 64] = s2c_raw.try_into().unwrap();
         self.pending_c2s = Some(OpenSshChaChaPoly::from_64(&c2s_arr));
         self.tx_cipher = Some(OpenSshChaChaPoly::from_64(&s2c_arr));
+        self.kex.sent_newkeys();
     }
 
     fn handle_userauth(&mut self, body: &[u8]) {

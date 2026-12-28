@@ -33,6 +33,7 @@ use corgos_gfx::wayland::{WL_DISP_AUTO, WL_DISP_INTERNAL, WL_OP_CLIENT_EXIT, WL_
 use corgos_abi::vm::{
     VmPerms, PAGE_SIZE, SMALL_STACK_PAGES, STACK_BAND_SIZE, USER_STACK_PAGES,
 };
+use corgos_elf_posix::console_lock::IdleWatch;
 use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
     build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, Layout, LoadedElfPlan,
@@ -292,6 +293,7 @@ pub struct PosixProc {
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
     pub controlling_tty: Option<ControllingTty>,
+    pub idle_watch: IdleWatch,
     /// Only the daemon owns a listener. Each shell and its descendants
     /// share a window ID, even after a background job is orphaned.
     mux: Option<tmux::Listener>,
@@ -360,6 +362,7 @@ impl PosixProc {
             ppid,
             console_session: 0,
             controlling_tty,
+            idle_watch: IdleWatch::default(),
             mux: None,
             mux_window: 0,
             origin_uid: 0,
@@ -1747,6 +1750,7 @@ impl PosixState {
             }
             proc.fg_pid = 0;
             proc.exe_path = cur_virt;
+            proc.idle_watch = IdleWatch::default();
             proc.images = images;
             proc.core_files = core_files;
             proc.envp = envs.to_vec();
@@ -3951,6 +3955,11 @@ impl PosixState {
                             ..IpcMsg::default()
                         };
                         req.words[0] = serial_vt_for_tty(tty) as u64;
+                        if pfd.events & POLLPRI != 0 {
+                            if let Some(proc) = self.procs.get(&pid) {
+                                proc.idle_watch.attach(tty, &mut req);
+                            }
+                        }
                         crate::ipc_call_resilient(serial_ep_for_tty(tty), &req)
                             .map_or(POLLOUT, |r| r.words[0] as i16)
                     }

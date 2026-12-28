@@ -5,11 +5,14 @@ NAME
 
 SYNOPSIS
     snout [-l | --list]
+    snout --matrix-calls HOST[:PORT] --token FILE ROOM_ID
+    snout --matrix-calls --file SYNC_FILE ROOM_ID
     snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png
     snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]
     snout --identity KEYFILE
     snout [--camera BUS:SLOT] --answer PORT KEYFILE PEER_PIN
     snout [--camera BUS:SLOT] --call IPv4:PORT KEYFILE PEER_PIN
+    snout [--camera BUS:SLOT] --lan-call|--lan-answer PEER_IP:PORT
     snout --receive PORT KEYFILE PEER_PIN
     snout [--camera BUS:SLOT] --send IPv4:PORT KEYFILE PEER_PIN
 
@@ -19,6 +22,8 @@ DESCRIPTION
 OPTIONS
     -l, --list
         List USB cameras and advertised modes (the default)
+    --matrix-calls
+        Use matrix(1) to inspect one unencrypted room call snapshot. The command does not join or start capture. Use --file for a recorded sync.
     --camera BUS:SLOT
         Select a camera from the listing when several are attached
     --capture FILE
@@ -31,6 +36,8 @@ OPTIONS
         Listen for one two-way video call on all interfaces for 30 seconds. Use TCP port 1024 to 65535. Both people must verify the peer fingerprint and confirm locally with Y. TLS 1.3 authenticates both keys before camera use.
     --call IPv4:PORT KEYFILE PEER_PIN
         Call a private IPv4 address running --answer. Share and receive MJPEG video for up to 60 seconds. Each camera stays active between frames. The display shows CAM ON and the measured frame rate. Target 30 fps, limited by both cameras, rendering and network speed. Q hangs up. No audio or recording.
+    --lan-call, --lan-answer PEER_IP:PORT
+        UNENCRYPTED two-way video on a trusted subnet. Specify the other machine on each side. No peer authentication. Confirm with Y on the answering console first. Both connected interfaces must share the IPv4 network and prefix length. Q hangs up. Calls end after 60 seconds.
     --receive PORT KEYFILE PEER_PIN
         Press Y to listen on all interfaces for one connection for up to 30 seconds. Choose a TCP port from 1024 to 65535. Both consoles must confirm. TLS 1.3 checks both fingerprints. Q hangs up. No recording or audio.
     --send IPv4:PORT KEYFILE PEER_PIN
@@ -39,4 +46,4 @@ OPTIONS
         Show usage
 
 SEE ALSO
-    lsusb(8), view(1)
+    lsusb(8), view(1), matrix(1)

@@ -12,6 +12,9 @@
 
 extern crate alloc;
 
+#[path = "desktop/snout.rs"]
+mod snout;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -217,6 +220,10 @@ impl WlClient {
         req.words[1] = ((damage.x as u32) as u64) | (((damage.y as u32) as u64) << 32);
         req.words[2] = ((damage.w as u32) as u64) | (((damage.h as u32) as u64) << 32);
         let rep = sys::ipc_call(CAP_GFX_ENDPOINT, &req).map_err(|_| ())?;
+        // gfxd returns a negative errno for an invalid or revoked surface.
+        if (rep.words[0] as i64) <= 0 {
+            return Err(());
+        }
         Ok(rep.words[0])
     }
 
@@ -972,6 +979,26 @@ fn run_command_capture(cmd: &str, wl: &WlClient) -> String {
     text
 }
 
+/// Switch to the foreground console for network setup and local camera consent.
+/// A foreground fork releases our display grant. Never delegate it to the child.
+fn run_snout_call(answer: bool, peer: &str, pending: &mut Option<i32>) -> &'static str {
+    if posix::console_idle_timeout().is_none() {
+        return "Call requires the active local console";
+    }
+    let pid = posix::fork_job(true);
+    if pid < 0 {
+        return "Cannot start Snout";
+    }
+    if pid == 0 {
+        let mode = if answer { "--lan-answer" } else { "--lan-call" };
+        let _ = posix::execve("/bin/snout", &["snout", mode, peer]);
+        posix::exit(127);
+    }
+    let result = snout::wait_call(pid, pending);
+    let _ = posix::set_fg_pid(0);
+    result
+}
+
 fn run_simple_bin(path: &str) {
     let pid = posix::fork();
     if pid == 0 {
@@ -1374,6 +1401,7 @@ fn execute_action(
     di: &WlDisplayInfo,
     shell: &mut DesktopShell,
     bark: &mut BarkAudioPlayer,
+    pending_call: &mut Option<i32>,
 ) -> bool {
     match act {
         DesktopAction::ListDir(path) => {
@@ -1387,6 +1415,7 @@ fn execute_action(
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::OpenPicture(path) => open_picture(shell, &path),
+        DesktopAction::SaveSnout => snout::save(shell),
         DesktopAction::OpenFile(path) => {
             match posix::read_file_to_string(&path) {
                 Ok(txt) => {
@@ -1465,6 +1494,26 @@ fn execute_action(
             let out = run_command_capture(&cmd, wl);
             shell.terminal.set_output(&cmd, &out);
             shell.mark_window_dirty(WindowKind::Terminal);
+        }
+        DesktopAction::SnoutLan { answer, peer } => {
+            if pending_call.is_some() {
+                shell.snout.stop("Waiting for previous call to exit");
+                shell.mark_window_dirty(WindowKind::Snout);
+                return false;
+            }
+            if let Some(s) = surf.take() {
+                wl.destroy_surface(s);
+            }
+            shell.snout.stop(run_snout_call(answer, &peer, pending_call));
+            posix::require_console_display("desktop");
+            let Some(info) = WlClient::get_display_info() else { return true };
+            let Ok(new_s) = wl.create_surface(info.logical_w, info.logical_h) else { return true };
+            *surf = Some(new_s);
+            if shell.width != info.logical_w as i32 || shell.height != info.logical_h as i32 {
+                shell.resize(info.logical_w as i32, info.logical_h as i32);
+            }
+            wl.register_wake();
+            shell.mark_full_dirty();
         }
         DesktopAction::LaunchConsoleApp(path) => {
             if let Some(s) = surf.take() {
@@ -1603,6 +1652,7 @@ struct SmokeOpts {
     view: Option<String>,
     calendar: bool,
     browser: bool,
+    snout: bool,
 }
 
 fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
@@ -1614,6 +1664,9 @@ fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
     }
     if opts.calendar {
         shell.focus_or_open(WindowKind::Calendar);
+    }
+    if opts.snout {
+        shell.focus_or_open(WindowKind::Snout);
     }
 }
 
@@ -1668,7 +1721,7 @@ fn run_smoke_test(
     }
     let acts = shell.handle_input(InputEvent::key(b'c' as u16, b'c', KEY_MOD_CTRL, true), 100);
     for a in acts {
-        let _ = execute_action(a, wl, surf, di, shell, bark);
+        let _ = execute_action(a, wl, surf, di, shell, bark, &mut None);
     }
     let (cm, _, cd) = wl.get_clipboard();
     if cm != CLIP_MIME_FILE_COPY || cd != src_path.as_bytes() {
@@ -1681,7 +1734,7 @@ fn run_smoke_test(
     shell.explorer.set_entries(dst_dir.clone(), dst_entries);
     let p_acts = shell.handle_input(InputEvent::key(b'v' as u16, b'v', KEY_MOD_CTRL, true), 200);
     for a in p_acts {
-        let _ = execute_action(a, wl, surf, di, shell, bark);
+        let _ = execute_action(a, wl, surf, di, shell, bark, &mut None);
     }
     let dst_path = join_path(&dst_dir, &name);
     let pasted = posix::read_file_to_string(&dst_path).unwrap_or_default();
@@ -1736,6 +1789,13 @@ fn run_smoke_test(
         }
     }
     open_requested_windows(shell, opts);
+    if opts.snout {
+        if shell.focused_window() != Some(WindowKind::Snout) || shell.snout.active() {
+            pprintln!("[desktop-smoke] FAIL: Snout launch");
+            return 1;
+        }
+        pprintln!("[desktop-smoke] Snout camera off");
+    }
     if opts.view.is_some() && shell.picture.is_none() {
         pprintln!("[desktop-smoke] FAIL viewer: {}", shell.explorer.status_msg);
         return 1;
@@ -1748,7 +1808,7 @@ fn run_smoke_test(
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser && !opts.snout {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
@@ -1838,6 +1898,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         view: None,
         calendar: false,
         browser: false,
+        snout: false,
     };
     let mut options = args.iter().skip(1);
     while let Some(option) = options.next() {
@@ -1847,7 +1908,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         });
         match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Screen capture and --scale require root. Captures create new files only.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
@@ -1871,6 +1932,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 smoke_opts.view = Some(value().clone());
             }
             "--browser" => smoke_opts.browser = true,
+            "--snout" => smoke_opts.snout = true,
             "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
                 smoke = true;
@@ -2005,6 +2067,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     wl.register_wake();
 
     let mut browser_loader = corgos_apps::sniff::Loader::default();
+    let mut camera: Option<snout::Camera> = None;
+    let mut pending_call = None;
     let mut last_tick_ns = sys::clock_ns();
     loop {
         let mut wi = [EventWaitItem {
@@ -2013,7 +2077,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 1,
             triggered_badge: 0,
         }];
-        let wait_ns = if shell.bark.playing || shell.browser.pending().is_some() {
+        let wait_ns = if camera.is_some() || shell.bark.playing || shell.browser.pending().is_some() {
             35_000_000
         } else {
             250_000_000
@@ -2069,6 +2133,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             if ev.kind == INPUT_DISPLAY_CHANGED {
+                snout::stop(&mut camera, &mut shell, "Preview stopped on display change");
                 if let Some(new_di) = WlClient::get_display_info() {
                     // Keep the old surface and its geometry together until the replacement exists.
                     let Ok(new_s) = wl.create_surface(new_di.logical_w, new_di.logical_h) else {
@@ -2098,6 +2163,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
+                if shell.snout.active() {
+                    snout::stop(&mut camera, &mut shell, "Press F4 again after preview closes");
+                    continue;
+                }
+                // A Stop or close event may still be queued for repaint.
+                if shell.needs_redraw {
+                    let Some(s) = &surf else { continue };
+                    if draw_and_commit(&wl, s, &mut shell, &mut wp_cache).is_err() {
+                        shell.mark_full_dirty();
+                        continue;
+                    }
+                }
                 let result = wl.capture_png(WL_CAPTURE_COMPOSITOR, "/root/screenshot.png");
                 let detail = match result {
                     Ok(_) => String::from("Saved /root/screenshot.png"),
@@ -2107,8 +2184,16 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 continue;
             }
             let acts = shell.handle_input(ev, now_ms);
+            // Return the USB lease before a save, app launch or other blocking action.
+            if !shell.snout.active() || !acts.is_empty() {
+                camera = None;
+                if shell.snout.active() && !acts.contains(&DesktopAction::SaveSnout) {
+                    shell.snout.stop("Preview stopped");
+                    shell.mark_window_dirty(WindowKind::Snout);
+                }
+            }
             for act in acts {
-                if execute_action(act, &wl, &mut surf, &di, &mut shell, &mut bark) {
+                if execute_action(act, &wl, &mut surf, &di, &mut shell, &mut bark, &mut pending_call) {
                     exit_requested = true;
                     break;
                 }
@@ -2123,6 +2208,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio, Battery, Hotplugged Devices).
         if now_ns.saturating_sub(last_tick_ns) >= 1_000_000_000 {
+            snout::reap_call(&mut pending_call);
             if let Some((title, detail, attached)) = telemetry.update(&mut shell.metrics) {
                 shell.push_hotplug_toast(title, detail, attached, now_ms);
             } else {
@@ -2133,13 +2219,28 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             shell.mark_telemetry_dirty();
         }
 
+        if let Some(active) = &mut camera {
+            if let Err(msg) = active.poll(&mut shell) {
+                snout::stop(&mut camera, &mut shell, msg);
+            }
+        }
         if shell.needs_redraw {
             if let Some(ref s) = surf {
-                let _ = draw_and_commit(&wl, s, &mut shell, &mut wp_cache);
+                if draw_and_commit(&wl, s, &mut shell, &mut wp_cache).is_err() {
+                    snout::stop(&mut camera, &mut shell, "Preview stopped on display error");
+                } else if shell.snout.active() && camera.is_none() {
+                    // Never start a camera before committing its privacy indicator.
+                    match snout::Camera::open() {
+                        Ok(active) => camera = Some(active),
+                        Err(msg) => snout::stop(&mut camera, &mut shell, msg),
+                    }
+                }
             }
         }
     }
 
+    snout::stop(&mut camera, &mut shell, "");
+    snout::reap_call(&mut pending_call);
     drop(browser_loader);
     if let Some(s) = surf.take() {
         wl.destroy_surface(s);

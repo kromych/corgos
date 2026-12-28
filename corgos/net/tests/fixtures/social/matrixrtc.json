@@ -1,0 +1,50 @@
+{
+  "next_batch": "snapshot-v1",
+  "rooms": {
+    "join": {
+      "!lab:example.org": {
+        "state_after": {
+          "events": [
+            {"type":"m.room.create","state_key":"","content":{"room_version":"12"}},
+            {"type":"m.room.member","state_key":"@ada:example.org","content":{"membership":"join"}},
+            {"type":"m.room.member","state_key":"@bob:example.org","content":{"membership":"join"}},
+            {"type":"m.rtc.slot","state_key":"m.call#room","content":{"application":{"type":"m.call"},"status":"open"}}
+          ]
+        },
+        "timeline": {
+          "events": [
+            {
+              "type":"m.rtc.member","event_id":"$B","sender":"@bob:example.org",
+              "origin_server_ts":200,
+              "sticky":{"duration_ms":60000},
+              "unsigned":{"sticky_duration_remaining_ms":58000},
+              "content":{"slot_id":"m.call#room","member":{"id":"bb","membership":"leave"},"sticky_key":"bb"}
+            }
+          ]
+        },
+        "sticky": {
+          "events": [
+            {
+              "type":"m.rtc.member","event_id":"$A","sender":"@ada:example.org",
+              "origin_server_ts":50,
+              "sticky":{"duration_ms":60000},
+              "unsigned":{"sticky_duration_remaining_ms":57000},
+              "content":{
+                "slot_id":"m.call#room","sticky_key":"aa","member":{"id":"aa","membership":"join"},
+                "application":{"type":"m.call","intent":"m.video","capabilities":["m.render_video"]},
+                "transports":{"can_subscribe":["m.livekit"],"published":[{"type":"m.livekit","url":"wss://sfu.example.org"}]}
+              }
+            },
+            {
+              "type":"m.rtc.member","event_id":"$C","sender":"@bob:example.org",
+              "origin_server_ts":100,
+              "sticky":{"duration_ms":60000},
+              "unsigned":{"sticky_duration_remaining_ms":57000},
+              "content":{"slot_id":"m.call#room","application":{"type":"m.call"},"member":{"id":"bb","membership":"join"},"sticky_key":"bb"}
+            }
+          ]
+        }
+      }
+    }
+  }
+}

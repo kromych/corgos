@@ -74,6 +74,7 @@ pub(super) struct Table {
     slots: Vec<u32>,
     limit: usize,
     pub graph: Graph,
+    pub ready: crate::checkout::Ready,
 }
 
 impl Table {
@@ -91,6 +92,7 @@ impl Table {
             slots: Vec::new(),
             limit,
             graph,
+            ready: Default::default(),
         };
         table.resize_slots(count)?;
         Ok(table)
@@ -167,6 +169,7 @@ impl Table {
         let row = Row::definition(obj, offset, crc)?;
         let shallow = row.shallow(&self.graph);
         let index = self.apply(row)?;
+        self.ready.record(self.id(index), obj);
         Row::links(obj, shallow, |row| self.apply(row).map(drop))?;
         Ok(index)
     }
@@ -187,8 +190,17 @@ impl Table {
         for &(id, kind) in roots {
             if let Some(kind) = kind {
                 let pos = self.apply(Row::mention(id, kind))?;
-                if kind == Kind::Blob && !self.rows[pos as usize].defined {
-                    return Err(MISSING);
+                if kind == Kind::Blob {
+                    let row = &self.rows[pos as usize];
+                    if !row.defined {
+                        return Err(MISSING);
+                    }
+                    if self.ready.get(id).is_none()
+                        && self.ready.offsets.len() < crate::checkout::MAX_BLOBS
+                    {
+                        alloc::sync::Arc::make_mut(&mut self.ready.offsets)
+                            .insert(id, row.offset());
+                    }
                 }
             } else {
                 let n = self.slots[self.locate(id)?];
@@ -279,6 +291,20 @@ mod tests {
     use super::*;
     use crate::pack::{be32, TABLE};
     use alloc::{format, vec};
+
+    #[test]
+    fn tip_offsets_follow_requested_ids_in_any_order() {
+        let mut table = Table::new(2, Graph::Complete).unwrap();
+        let a = Oid([1; 20]);
+        let b = Oid([2; 20]);
+        let wide = (1u64 << 32) + 20;
+        table.apply(Row::decoded(a, Kind::Blob, 12, 1)).unwrap();
+        table.apply(Row::decoded(b, Kind::Blob, wide, 2)).unwrap();
+        let roots = [(b, Some(Kind::Blob)), (a, Some(Kind::Blob))];
+        assert!(table.finish(&roots, 2).unwrap().is_empty());
+        assert_eq!(table.ready.offsets.get(&b), Some(&wide));
+        assert_eq!(table.ready.offsets.get(&a), Some(&12));
+    }
 
     #[test]
     fn failed_index_reservation_reports_memory_not_storage() {

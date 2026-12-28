@@ -14,18 +14,22 @@ OPTIONS
         Highlight history, changes and refs. Auto colors terminals only. Raw blobs and porcelain output remain unchanged
     init [--bare] [DIR]
         Create a new repository
-    clone [--bare] SOURCE DEST
-        Clone into a new directory. Use --bare to skip checkout
-    clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST
-        Limit default branch history or omit historical file contents. Requires Git protocol v2. A working clone still downloads the files at HEAD
-    clone --packed [--bare] SOURCE DEST
+    clone [--bare | --recurse] SOURCE DEST
+        Clone into a new directory. Use --bare to skip checkout. On success stderr reports total time, file, ref and submodule counts, compressed network pack bytes and logical bytes written, including checkout data. Protocol overhead and physical disk activity are excluded
+    clone [--bare | --recurse] [--depth N] [--filter=blob:none] HTTPS_URL DEST
+        Limit default branch history or omit historical file contents. Requires Git protocol v2. A working clone downloads HEAD. In filtered clones, show REV:PATH, cat-file, checkout and switch fetch missing blobs over anonymous HTTPS
+    clone --packed [--bare | --recurse] SOURCE DEST
         Copy all packs and indexes from a trusted local mirror, including unreachable objects
+    --recurse | --recurse-submodules
+        Check out pinned submodules in a working clone, up to eight levels and 128 submodules in total. Trust the local source before recursing. Omit --auth-file. Only the top-level clone uses --depth, --filter or --packed. A failure can leave the parent and earlier submodules on disk
     config user.name|user.email [VALUE]
         Show or set the local commit identity
     remote [-v | add NAME URL | get-url NAME]
         List or configure remotes. Use -v to show fetch and push URLs
     fetch [SOURCE [REF]]
         Download the named history to FETCH_HEAD without changing your branch
+    fetch (--deepen N | --unshallow) [SOURCE [REF]]
+        Extend shallow history by N generations or get its remaining ancestry over HTTPS. Keep any existing blob filter
     pull [SOURCE [REF]]
         Fetch then fast-forward the current branch
     ls-remote URL

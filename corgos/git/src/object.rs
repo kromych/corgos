@@ -11,7 +11,8 @@ use miniz_oxide::{
 };
 
 /// Bound individual files and every intermediate delta result independently.
-pub const MAX_OBJECT: usize = 32 * 1024 * 1024;
+// The pinned edk2-uefi repository includes 64 MiB pflash images.
+pub const MAX_OBJECT: usize = 64 * 1024 * 1024;
 const MAX_LOOSE: usize = MAX_OBJECT + 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl Oid {
         out
     }
 
-    fn path(self) -> alloc::string::String {
+    pub(crate) fn path(self) -> alloc::string::String {
         let bytes = self.hex();
         let hex = core::str::from_utf8(&bytes).expect("ASCII hex");
         format!("objects/{}/{}", &hex[..2], &hex[2..])

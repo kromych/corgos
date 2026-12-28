@@ -1,12 +1,13 @@
 //! Shared Sniff document, navigation and fixed-width layout. Fetching is
 //! handled by the application so the compositor never waits for a server.
 mod html;
+pub use html::resolve;
 
 use alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
 
 pub const MAX_URL: usize = 1024;
-pub const MAX_BODY: usize = 512 * 1024;
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const HISTORY: usize = 4;
 const HOME: &str = "<title>Start page</title><h1>Sniff</h1>
 <p>Read the text of a web page. Press g to type an HTTPS address.</p>
@@ -30,8 +31,24 @@ struct Page {
     title: String,
     text: String,
     links: Vec<Link>,
+    alternate: Option<(String, Vec<Link>)>,
+    filtered: usize,
+    show_ads: bool,
     scroll: usize,
     selected: Option<usize>,
+}
+
+impl Page {
+    fn show_ads(&mut self, show: bool) {
+        if self.show_ads != show {
+            self.show_ads = show;
+            if let Some((text, links)) = self.alternate.as_mut() {
+                core::mem::swap(text, &mut self.text);
+                core::mem::swap(links, &mut self.links);
+                self.selected = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +67,7 @@ pub struct Browser {
     height: usize,
     pub(crate) address: Option<String>,
     pending: Option<String>,
+    mobile: bool,
     error: Option<&'static str>,
 }
 
@@ -73,6 +91,7 @@ impl Browser {
             height: 0,
             address: None,
             pending: None,
+            mobile: false,
             error: None,
         };
         browser.resize(78, 21);
@@ -107,6 +126,19 @@ impl Browser {
         self.pending.as_deref()
     }
 
+    pub fn mobile(&self) -> bool {
+        self.mobile
+    }
+
+    pub fn set_mobile(&mut self, mobile: bool) {
+        self.mobile = mobile;
+    }
+
+    pub fn show_ads(&mut self, show: bool) {
+        self.page.show_ads(show);
+        self.wrap();
+    }
+
     pub fn status(&self) -> &str {
         if self.pending.is_some() {
             "Loading...   Esc to cancel"
@@ -116,8 +148,12 @@ impl Browser {
             "Enter to open   Esc to cancel"
         } else if let Some(i) = self.page.selected {
             &self.page.links[i].target
+        } else if self.page.show_ads {
+            "a Hide ad links   g Open   Tab Links   b Back   m Mobile   q Quit"
+        } else if self.page.filtered != 0 {
+            "a Show ad links   g Open   Tab Links   b Back   m Mobile   q Quit"
         } else {
-            "g Open   Tab Links   Enter Follow   b Back   Space Page   q Quit"
+            "g Open   Tab Links   Enter Follow   b Back   m Mobile   q Quit"
         }
     }
 
@@ -143,7 +179,8 @@ impl Browser {
                     self.error = Some("Invalid page address");
                     return;
                 };
-                let page = Page::parse(valid, &body);
+                let mut page = Page::parse(valid, &body);
+                page.show_ads(self.page.show_ads);
                 if self.back.len() == HISTORY {
                     self.back.remove(0);
                 }
@@ -313,12 +350,20 @@ impl Browser {
             b'q' | 27 => return true,
             b'g' => self.address = Some(String::new()),
             b'b' | 8 | 127 => {
-                if let Some(previous) = self.back.pop() {
+                if let Some(mut previous) = self.back.pop() {
+                    previous.show_ads(self.page.show_ads);
                     self.page = previous;
                     self.wrap();
                 }
             }
             b'r' if !self.page.url.is_empty() => self.pending = Some(self.page.url.clone()),
+            b'a' => self.show_ads(!self.page.show_ads),
+            b'm' => {
+                self.mobile = !self.mobile;
+                if !self.page.url.is_empty() {
+                    self.pending = Some(self.page.url.clone());
+                }
+            }
             b'j' => self.scroll(1),
             b'k' => self.scroll(-1),
             b' ' => self.scroll(self.height.saturating_sub(1).max(1) as isize),
@@ -430,6 +475,45 @@ mod tests {
         b.key(27);
         b.complete(Ok(("https://bad/".into(), "stale".into())));
         assert_eq!(b.url(), BASE);
+    }
+
+    #[test]
+    fn ad_filter_keeps_links_numbered_and_reversible_offline() {
+        let mut b = Browser::new(BASE.into(), r#"
+            <a href="//Click.DoubleClick.Net.:443/ad">Offer</a>
+            <a href="/deal" rel="nofollow SPONSORED">Sponsor</a>
+            <p><a href="https://notdoubleclick.net/news">Read</a></p>
+            <a href="/about?host=doubleclick.net">About</a>"#);
+        assert_eq!(b.links().count(), 2);
+        assert!(b.text().contains("[1] Read") && b.text().contains("[2] About"));
+        b.key(b'\t');
+        assert_eq!(b.status(), "https://notdoubleclick.net/news");
+        b.key(b'a');
+        assert!(b.pending().is_none() && b.status().contains("Hide ad links"));
+        assert_eq!(b.links().count(), 4);
+        assert!(b.text().contains("[3] Read"));
+        b.key(b'a');
+        b.click(1, 1);
+        assert_eq!(b.pending(), Some("https://notdoubleclick.net/news"));
+        b.complete(Ok(("https://notdoubleclick.net/news".into(), "News".into())));
+        b.key(b'a');
+        b.key(b'b');
+        assert_eq!(b.links().count(), 4);
+        assert!(b.pending().is_none());
+    }
+
+    #[test]
+    fn mobile_preference_only_reloads_remote_pages() {
+        let mut b = Browser::home();
+        b.key(b'm');
+        assert!(b.mobile() && b.pending().is_none());
+        b.navigate(BASE).unwrap();
+        b.key(b'm');
+        assert!(b.mobile());
+        b.complete(Ok((BASE.into(), "mobile".into())));
+        b.key(b'm');
+        assert!(!b.mobile());
+        assert_eq!(b.pending(), Some(BASE));
     }
 
     #[test]

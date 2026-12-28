@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{sync_channel, RecvTimeoutError},
         Arc, OnceLock,
     },
@@ -116,6 +117,10 @@ pub fn err(e: io::Error) -> Error {
 }
 
 impl Fs for Host {
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        Some(self)
+    }
+
     fn clone_progress(&self) -> Option<&dyn Progress> {
         (io::stdout().is_terminal() && io::stderr().is_terminal()).then_some(self)
     }
@@ -262,11 +267,7 @@ impl Fs for Host {
             let mut result = populate(&mut |path, data, exec| {
                 count += 1;
                 if count <= WORKERS {
-                    return write_file(path, data, exec, |file| {
-                        let stamp = file.metadata().ok().and_then(stat_words);
-                        file.sync_all().map_err(err)?;
-                        Ok(stamp)
-                    });
+                    return write_synced(path, data, exec);
                 }
                 while workers.len() < WORKERS {
                     let (send, recv) = sync_channel::<File>(1);
@@ -309,6 +310,51 @@ impl Fs for Host {
                 file.sync_all().map_err(err)?;
             }
             result
+        })
+    }
+
+    fn checkout_during<'a, T>(
+        &self,
+        batch: &corgos_git::CheckoutBatch<'a, '_>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
+    ) -> Result<(T, corgos_git::CheckoutResult<'a>)> {
+        let failed = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let notify = self.clone_progress().map(|_| sync_channel(1));
+        thread::scope(|scope| {
+            let (send, recv) = notify.unzip();
+            let signal = &failed;
+            let completed = &done;
+            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, move || {
+                let result = batch.write(self, |count| {
+                    if send.is_some() {
+                        completed.store(count, Ordering::Relaxed);
+                    }
+                    Ok(())
+                });
+                if result.is_err() {
+                    signal.store(true, Ordering::Release);
+                }
+                if let Some(send) = send {
+                    let _ = send.send(());
+                }
+                result
+            }) else {
+                let written = batch.write_serial(self)?;
+                return Ok((next(&|| false)?, written));
+            };
+            let result = next(&|| failed.load(Ordering::Acquire));
+            if let Some(recv) = recv.filter(|_| !worker.is_finished()) {
+                batch.with_progress(self, |update| {
+                    while let Err(RecvTimeoutError::Timeout) =
+                        recv.recv_timeout(Duration::from_secs(1))
+                    {
+                        update(done.load(Ordering::Relaxed));
+                    }
+                });
+            }
+            let written = worker.join().map_err(|_| Error::Io)??;
+            Ok((result?, written))
         })
     }
 
@@ -381,6 +427,14 @@ fn stat_words(m: fs::Metadata) -> Option<[u32; 10]> {
         m.gid(),
         m.len() as u32,
     ])
+}
+
+fn write_synced(path: &str, data: &[u8], executable: bool) -> Result<Option<[u32; 10]>> {
+    write_file(path, data, executable, |file| {
+        let stamp = file.metadata().ok().and_then(stat_words);
+        file.sync_all().map_err(err)?;
+        Ok(stamp)
+    })
 }
 
 fn write_file<T>(

@@ -809,6 +809,11 @@ fn test_openssh_compatible_ssh2_server_live_client() {
                     for ev in sess.take_events() {
                         if let SshEvent::Exec { command, .. } = ev {
                             ran_exec = true;
+                            // Advance an idle session by one hour. Both the
+                            // reply and its exit status must wait for new keys.
+                            sess.poll_rekey(0).unwrap();
+                            sess.poll_rekey(3_600_000_000_000).unwrap();
+                            assert!(!sess.can_send_channel_data());
                             let reply = format!("CORGOS_SSH_EXEC:{command}\n");
                             sess.send_channel_data(reply.as_bytes());
                             sess.send_exit_and_close(0);
@@ -890,14 +895,15 @@ fn test_openssh_ssh2_bulk_window_adjust_and_sftp_subsystem() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
 
-    // Stream 3 MiB (> 2 MiB DEFAULT_WINDOW) through the host OpenSSH client into SshServerSession
-    // and verify both local window replenishment (client -> server) and peer window flow control
-    // (server -> client) transfer all bytes without stalling.
+    // Cross several OpenSSH rekeys and replenish both channel windows in one duplex stream.
     let payload_len = 3 * 1024 * 1024usize;
     let payload: Vec<u8> = (0..payload_len).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8).collect();
 
     let srv = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(10));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
         let mut sess = SshServerSession::new(cfg);
         stream.write_all(&sess.take_tx()).unwrap();
         let mut buf = [0u8; 32768];
@@ -937,6 +943,10 @@ fn test_openssh_ssh2_bulk_window_adjust_and_sftp_subsystem() {
     let mut child = Command::new("ssh")
         .args([
             "-s",
+            "-F",
+            "/dev/null",
+            "-o",
+            "RekeyLimit=128K",
             "-i",
             key_path.to_str().unwrap(),
             "-o",

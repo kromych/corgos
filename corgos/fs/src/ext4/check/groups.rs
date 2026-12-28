@@ -3,7 +3,7 @@
 use super::*;
 
 const RESIZE_INODE: u32 = 0x10;
-const MAX_ALLOCATED_INODES: u32 = 65_536;
+const MAX_ALLOCATED_INODES: u32 = 393_216;
 
 /// Bitmaps are packed across group boundaries. Block numbers are zero based,
 /// but inode 1 occupies bit 0 of the inode map.
@@ -12,6 +12,7 @@ pub(super) struct Maps {
     pub(super) inodes: Vec<u8>,
     pub(super) metadata: Vec<u8>,
     pub(super) first_ino: u32,
+    pub(super) allocated: usize,
     blocks_per_group: u32,
     sparse: bool,
     resize: core::ops::Range<u32>,
@@ -131,6 +132,7 @@ pub(super) fn check<D: BlockDevice>(fs: &ExtFs<D>, report: &mut Report) -> Resul
         inodes: bitmap(sb.inodes_count)?,
         metadata: bitmap(sb.blocks_count)?,
         first_ino,
+        allocated: 0,
         blocks_per_group: sb.blocks_per_group,
         sparse: sb.features.ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0,
         resize: gdt_end..gdt_end + reserved,
@@ -216,8 +218,13 @@ pub(super) fn check<D: BlockDevice>(fs: &ExtFs<D>, report: &mut Report) -> Resul
         ));
     }
     if allocated > MAX_ALLOCATED_INODES {
-        return Err(-ENOMEM);
+        report.warn(format_args!(
+            "allocated inodes {allocated} exceed scan limit {MAX_ALLOCATED_INODES}"
+        ));
+        return Err(-ENOSPC);
     }
+    // The scan includes the root, which is one of the reserved inodes.
+    maps.allocated = allocated as usize + usize::from(maps.inode(EXT_ROOT_INO));
     Ok(maps)
 }
 

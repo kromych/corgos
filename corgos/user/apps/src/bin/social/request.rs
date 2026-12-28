@@ -4,9 +4,10 @@ use alloc::{string::String, vec::Vec};
 use corgos_abi::posix::{O_RDONLY, S_IFMT, S_IFREG};
 use corgos_apps::{
     load_system_trust_store,
-    net_client::{unix_seconds, Connector},
+    net_client::{unix_seconds, Connector, TcpStream},
 };
-use corgos_net::http::{http_get_stream_with_headers, HttpError};
+use corgos_net::http::{http_get_stream_with_headers, HttpConnector, HttpError, HttpStream};
+use libcorgo::sys;
 use libposix as posix;
 
 pub const MAX_BODY: usize = 512 * 1024;
@@ -44,11 +45,56 @@ pub fn bearer(path: &str) -> Result<Secret, &'static str> {
 }
 
 pub fn get(url: &str, auth: Option<&str>) -> Result<String, &'static str> {
+    get_until(url, auth, u64::MAX)
+}
+
+// Check the same absolute deadline underneath TLS, including handshake
+// and partial HTTP headers. A peer cannot buy more time by dripping bytes.
+struct Deadline<T>(T, u64);
+
+impl<T> Deadline<T> {
+    fn expired(&self) -> bool {
+        self.1 != u64::MAX && sys::clock_ns() / 1_000_000 >= self.1
+    }
+}
+
+impl HttpConnector for Deadline<Connector> {
+    type Stream = Deadline<TcpStream>;
+
+    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
+        if self.expired() {
+            return Err(HttpError::IoError);
+        }
+        Ok(Deadline(self.0.connect(host, port)?, self.1))
+    }
+}
+
+impl HttpStream for Deadline<TcpStream> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        if self.1 == u64::MAX {
+            return self.0.read(buf);
+        }
+        let wait = self.1.saturating_sub(sys::clock_ns() / 1_000_000).min(15_000);
+        if wait == 0 {
+            return Err(HttpError::IoError);
+        }
+        self.0.read_timeout(buf, wait as i32)?.ok_or(HttpError::IoError)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+        if self.expired() {
+            return Err(HttpError::IoError);
+        }
+        self.0.write_all(buf)
+    }
+}
+
+pub fn get_until(url: &str, auth: Option<&str>, deadline_ms: u64) -> Result<String, &'static str> {
     auth::https(url)?;
     let headers = [("Authorization", auth.unwrap_or_default())];
     let mut body = Vec::new();
     http_get_stream_with_headers(
-        &mut Once(Some(Connector)),
+        &mut Once(Some(Deadline(Connector, deadline_ms))),
         url,
         unix_seconds().map_err(|_| "set the system clock first")?,
         Some(&load_system_trust_store()),

@@ -13,12 +13,12 @@ use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 type File = (u32, Oid);
 type Trees = BTreeMap<Oid, Vec<u8>>;
 
-pub(crate) fn checked_blob(blob: Object, budget: &mut usize) -> Result<Vec<u8>> {
+pub(crate) fn checked_blob<'a>(blob: &'a Object, budget: &mut usize) -> Result<&'a [u8]> {
     if blob.kind != Kind::Blob {
         return Err(Error::Invalid("blob link"));
     }
     *budget = budget.checked_sub(blob.data.len()).ok_or(Error::TooLarge)?;
-    Ok(blob.data)
+    Ok(&blob.data)
 }
 
 pub(crate) struct Snapshot {
@@ -183,7 +183,9 @@ impl<F: Fs> Repository<'_, F> {
     }
 
     pub(crate) fn checkout_blob(&self, id: Oid, budget: &mut usize) -> Result<Vec<u8>> {
-        checked_blob(self.object(id)?, budget)
+        let obj = self.object(id)?;
+        checked_blob(&obj, budget)?;
+        Ok(obj.data)
     }
 
     pub(crate) fn checked_link(rel: &str, target: &str, files: &Files) -> Result<(String, Entry)> {
@@ -245,6 +247,17 @@ impl<F: Fs> Repository<'_, F> {
         create: bool,
         rev: Option<&str>,
     ) -> Result<Oid> {
+        let (state, id, files, action) = self.prepare_switch(root, branch, create, rev)?;
+        self.transition(root, &state, id, files, action)
+    }
+
+    pub(crate) fn prepare_switch<'a>(
+        &self,
+        root: &str,
+        branch: Option<&'a str>,
+        create: bool,
+        rev: Option<&str>,
+    ) -> Result<(Snapshot, Oid, Files, Transition<'a>)> {
         // The index must already hash to HEAD's tree. Reuse these verified
         // tree bytes so a small switch reads only changed subtrees from the
         // pack. Their total size is bounded by index paths and entry count.
@@ -286,8 +299,7 @@ impl<F: Fs> Repository<'_, F> {
             (self.commit_id(id)?, Transition::Detach)
         };
         let files = self.files_at_with(id, &trees)?;
-        drop(trees);
-        self.transition(root, &state, id, files, action)
+        Ok((state, id, files, action))
     }
 
     pub(crate) fn transition(

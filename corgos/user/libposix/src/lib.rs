@@ -1037,10 +1037,22 @@ pub fn console_idle_timeout() -> Option<u32> {
 }
 
 pub fn set_tty_mode(fd: i32, canonical: bool, echo: bool) -> i32 {
+    set_tty_mode_inner(fd, canonical, echo, false)
+}
+
+/// Watch for a lock across idle animation and sleep. On a physical tty
+/// POLLPRI stays ready after unlock and reads never block or consume keys
+/// from the restored session. Restore the mode with set_tty_mode on exit.
+pub fn set_idle_tty_mode(fd: i32) -> i32 {
+    set_tty_mode_inner(fd, false, false, true)
+}
+
+fn set_tty_mode_inner(fd: i32, canonical: bool, echo: bool, idle: bool) -> i32 {
     let mut req = posix_msg(PosixOp::SerialSetMode);
     req.words[0] = fd as u64;
     req.words[1] = u64::from(canonical);
     req.words[2] = u64::from(echo);
+    req.words[3] = u64::from(idle);
     match sys::ipc_call(CAP_POSIX_ENDPOINT, &req) {
         Ok(r) => r.words[0] as i64 as i32,
         Err(_) => -EIO,
@@ -1263,6 +1275,22 @@ pub fn accept(fd: i32) -> i32 {
     let mut req = posix_msg(PosixOp::Accept);
     req.words[0] = fd as u64;
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
+}
+
+/// Local interface address, CIDR prefix and peer for this socket, in the
+/// same byte order as connect(). No fallback to a default interface.
+pub fn socket_ipv4(fd: i32) -> Result<(u32, u8, u32), i32> {
+    let mut req = posix_msg(PosixOp::SocketIpv4);
+    req.words[0] = fd as u64;
+    let r = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    if r.words[0] != 0 {
+        return Err(r.words[0] as i32);
+    }
+    let [_, local, prefix, peer, ..] = r.words;
+    if !(1..=32).contains(&prefix) || local == 0 || peer == 0 {
+        return Err(-EIO);
+    }
+    Ok((local as u32, prefix as u8, peer as u32))
 }
 
 pub fn connect(fd: i32, ip_be: u32, port: u16) -> i32 {

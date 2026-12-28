@@ -1,7 +1,9 @@
+pub(crate) mod deepen;
 mod incoming;
 use super::{packet, v2, CloneOptions, Transport, UPLOAD};
 use crate::{
     advertise::{self, Advertisement},
+    checkout::Ready,
     index::MAX_NODES,
     pack::{self, wire::Storage},
     refs, transfer, Error, Fs, Head, Kind, Oid, Repository, Result,
@@ -17,11 +19,16 @@ use core::cell::RefCell;
 /// A fresh response owns its shallow boundary and URI list. They are populated
 /// by the streaming decoder and consumed only after the final flush packet.
 #[derive(Default)]
-pub(crate) struct Selection {
+pub(crate) struct Selection<'a> {
     pub(crate) depth: Option<u32>,
     pub(crate) blobs_omitted: bool,
     pub(crate) shallow: RefCell<BTreeSet<Oid>>,
+    pub(crate) declared: BTreeSet<Oid>,
+    pub(crate) removed: RefCell<BTreeSet<Oid>>,
     pub(crate) packs: RefCell<Vec<(Oid, String)>>,
+    checkout: Option<RefCell<Ready>>,
+    tip_batch: bool,
+    pub(super) writer_failed: Option<&'a dyn Fn() -> bool>,
 }
 
 const MISSING: Error = Error::Invalid("incomplete remote object graph");
@@ -31,17 +38,18 @@ fn is_branch(name: &str) -> bool {
     name == "HEAD" || name.starts_with("refs/heads/")
 }
 
-/// The server can omit objects reachable from the acknowledged commit.
+/// The server can omit objects reachable from an acknowledged commit
+/// or the shallow roots it was given during a relative fetch.
 /// Verify each boundary against that graph, not just the local object
 /// directory. In particular an unrelated local blob cannot satisfy a
 /// broken transfer. Search changed directories before the subtrees already
 /// proven to be shared. Usually just one commit and a few trees suffice.
 fn verify_boundary(
     repo: &Repository<'_, impl Fs>,
-    base: Oid,
+    bases: impl IntoIterator<Item = Oid>,
     mut missing: BTreeMap<Oid, Kind>,
 ) -> Result<()> {
-    let mut pending = alloc::vec![(base, Kind::Commit)];
+    let mut pending: Vec<_> = bases.into_iter().map(|id| (id, Kind::Commit)).collect();
     let mut deferred = Vec::new();
     let mut visited = BTreeSet::new();
     let mut bytes = 512usize * 1024 * 1024;
@@ -94,7 +102,7 @@ fn verify_boundary(
 /// the offered commit. A NAK still requires a complete response graph.
 fn receive(
     repo: &mut Repository<'_, impl Fs>,
-    storage: Storage,
+    clone: Option<&Selection>,
     have: Option<Oid>,
     wanted: &BTreeMap<&str, Oid>,
     caps: &str,
@@ -140,12 +148,16 @@ fn receive(
         repo,
         peer,
         Download {
-            storage,
+            storage: if clone.is_some() {
+                Storage::NewClone
+            } else {
+                Storage::Fetch
+            },
             have,
             pending,
             url,
             request: &request,
-            selection: &Selection::default(),
+            selection: clone.unwrap_or(&Selection::default()),
         },
     )
 }
@@ -163,7 +175,7 @@ struct Download<'a> {
     pending: Vec<(Oid, Option<Kind>)>,
     url: &'a str,
     request: &'a [u8],
-    selection: &'a Selection,
+    selection: &'a Selection<'a>,
 }
 
 fn import(
@@ -199,7 +211,8 @@ fn import(
         },
         "Indexing objects",
     );
-    let mut objects = pack::wire::import(repo, reply, storage)?;
+    let mut ready = Ready::new(selection.checkout.is_some());
+    let mut objects = pack::wire::import(repo, reply, storage, &mut ready)?;
     let mut seen = BTreeMap::new();
     let mut missing = BTreeMap::new();
     while let Some((id, expected)) = pending.pop() {
@@ -235,12 +248,16 @@ fn import(
         }
     }
     if let Some(id) = base {
-        verify_boundary(repo, id, missing)?;
+        verify_boundary(repo, [id], missing)?;
+    }
+    if let Some(cache) = &selection.checkout {
+        cache.replace(ready);
     }
     Ok(())
 }
 
-fn receive_v2(
+pub(super) fn receive_v2(
+    storage: Storage,
     repo: &mut Repository<'_, impl Fs>,
     pending: Vec<(Oid, Option<Kind>)>,
     url: &str,
@@ -257,7 +274,7 @@ fn receive_v2(
         repo,
         &mut reply,
         Download {
-            storage: Storage::NewClone,
+            storage,
             have: None,
             pending,
             url,
@@ -267,40 +284,31 @@ fn receive_v2(
     )
 }
 
-/// Retrieving only blobs in the tip keeps a useful working tree without
-/// downloading every historical revision of every file.
+/// Request missing blobs in path order. Each call returns only after the
+/// requested objects and the entire response have passed verification.
 fn tip_blobs(
     repo: &mut Repository<'_, impl Fs>,
-    tip: Oid,
+    batch: &[Oid],
     url: &str,
     peer: &mut impl Transport,
-) -> Result<()> {
-    let mut progress =
-        crate::progress::Meter::new(repo.fs.clone_progress(), "Reading checkout tree");
-    let ids: BTreeSet<_> = repo
-        .files_at(tip)?
-        .into_values()
-        .filter_map(|(mode, id)| (mode != 0o160000).then_some(id))
-        .collect();
-    progress.stage("Checking checkout blobs");
-    let missing = repo
-        .packs
-        .get()
-        .ok_or(MISSING)?
-        .missing(ids, &mut progress)?;
-    drop(progress);
-    // Each request stays under 410 KiB even for a large checkout.
-    for batch in missing.chunks(8192) {
-        receive_v2(
-            repo,
-            batch.iter().map(|&id| (id, Some(Kind::Blob))).collect(),
-            url,
-            peer,
-            &Selection::default(),
-            v2::Features::default(),
-        )?;
-    }
-    Ok(())
+    writer_failed: &dyn Fn() -> bool,
+) -> Result<Ready> {
+    let selection = Selection {
+        checkout: Some(RefCell::default()),
+        tip_batch: true,
+        writer_failed: Some(writer_failed),
+        ..Selection::default()
+    };
+    receive_v2(
+        Storage::NewClone,
+        repo,
+        batch.iter().map(|&id| (id, Some(Kind::Blob))).collect(),
+        url,
+        peer,
+        &selection,
+        v2::Features::default(),
+    )?;
+    Ok(selection.checkout.unwrap().into_inner())
 }
 
 fn persist_selection(
@@ -345,7 +353,8 @@ pub(super) fn clone(
     ad: Advertisement<'_>,
     url: &str,
     peer: &mut impl Transport,
-) -> Result<()> {
+) -> Result<crate::clone::Outcome> {
+    let mut result = crate::clone::Outcome::default();
     let mut wanted = BTreeMap::new();
     for (name, id) in ad.refs {
         if let Some(short) = name
@@ -398,19 +407,35 @@ pub(super) fn clone(
             if key.strip_prefix("refs/heads/") == Some(name.as_str()))
         });
     }
-    fs.mkdir(path)?;
+    // A submodule destination is the empty directory just made by
+    // the parent checkout. Never check out the advertised tip first.
+    let (tip, head) = if let Some(pin) = options.pin {
+        (Some(pin), Head::Detached(pin))
+    } else {
+        fs.mkdir(path)?;
+        (tip, head)
+    };
     let mut dst = Repository::prepare(fs, path, bare)?;
     let selection = Selection {
         depth: options.depth,
         blobs_omitted: options.blobs_omitted,
+        checkout: (!bare && !options.blobs_omitted).then(RefCell::default),
         ..Selection::default()
     };
     if let Some(features) = options.v2 {
-        receive_v2(&mut dst, roots(&wanted), url, peer, &selection, features)?;
+        receive_v2(
+            Storage::NewClone,
+            &mut dst,
+            roots(&wanted),
+            url,
+            peer,
+            &selection,
+            features,
+        )?;
     } else {
         receive(
             &mut dst,
-            Storage::NewClone,
+            Some(&selection),
             None,
             &wanted,
             ad.caps,
@@ -421,9 +446,16 @@ pub(super) fn clone(
     if !bare {
         if let Some(id) = tip {
             if selection.blobs_omitted {
-                tip_blobs(&mut dst, id, url, peer)?;
+                result = dst.checkout_received(
+                    path,
+                    id,
+                    Ready::default(),
+                    Some(&mut |repo, ids, failed| tip_blobs(repo, ids, url, peer, failed)),
+                )?;
+            } else {
+                let ready = selection.checkout.as_ref().unwrap().take();
+                result = dst.checkout_received(path, id, ready, None)?;
             }
-            dst.checkout(path, id)?;
         }
     }
     wanted.remove("HEAD");
@@ -441,7 +473,8 @@ pub(super) fn clone(
         Head::Branch(name) => format!("ref: refs/heads/{name}\n"),
         Head::Detached(id) => format!("{id}\n"),
     };
-    dst.publish("HEAD", value.as_bytes())
+    dst.publish("HEAD", value.as_bytes())?;
+    Ok(dst.io.finish(result, total))
 }
 
 pub(super) fn fetch(
@@ -452,6 +485,22 @@ pub(super) fn fetch(
     peer: &mut impl Transport,
     remote: Option<&str>,
 ) -> Result<Oid> {
+    let (key, id) = target(name, &ad)?;
+    let fetch = repo.begin_fetch(key, url, remote, true)?;
+    receive(
+        repo,
+        None,
+        fetch.base,
+        &BTreeMap::from([(key, id)]),
+        ad.caps,
+        url,
+        peer,
+    )?;
+    repo.finish_fetch(fetch, id)?;
+    Ok(id)
+}
+
+fn target<'a>(name: &str, ad: &Advertisement<'a>) -> Result<(&'a str, Oid)> {
     let head = format!("refs/heads/{name}");
     let tag = format!("refs/tags/{name}");
     let mut found = ad.refs.iter().copied().filter(|(key, _)| {
@@ -482,16 +531,5 @@ pub(super) fn fetch(
     } else {
         key
     };
-    let fetch = repo.begin_fetch(key, url, remote, true)?;
-    receive(
-        repo,
-        Storage::Fetch,
-        fetch.base,
-        &BTreeMap::from([(key, id)]),
-        ad.caps,
-        url,
-        peer,
-    )?;
-    repo.finish_fetch(fetch, id)?;
-    Ok(id)
+    Ok((key, id))
 }

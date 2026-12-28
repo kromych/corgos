@@ -4,9 +4,68 @@ use corgos_abi::posix::{
     camera_relay_timeout, camera_result, camera_selector, PosixOp, BLK_PROC_MAX_BYTES,
     CameraLease, CAMERA_DISPATCH_NS, CAMERA_MJPEG, CAMERA_MJPEG_STREAM, CAMERA_YUY2, POSIX_VFS_BADGE,
 };
+use corgos_elf_posix::console_lock::{ConsoleLock, IdleWatch, Input};
 use corgos_elf_posix::job_control::{
     foreground_camera_job, foreground_console_job, CameraJob, ConsoleJob,
 };
+
+#[test]
+fn idle_watch_survives_coalesced_lock_notifications() {
+    use corgos_elf_posix::auth::MAX_PASSWORD_LEN;
+    const SEC: u64 = 1_000_000_000;
+    let idle = IpcMsg { tag: PosixOp::SerialSetMode as u64, words: [0, 0, 0, 1, 0, 0], ..Default::default() };
+    let ordinary = IpcMsg { tag: PosixOp::SerialSetMode as u64, ..Default::default() };
+    // Every sequence of six events. Any number of lock transitions may
+    // precede the next poll or the read following a successful poll.
+    for mut schedule in 0..6usize.pow(6) {
+        let mut lock = ConsoleLock::<2>::new(u64::MAX - 2);
+        lock.configure(0, 0, 1, 0);
+        lock.configure(0, 3, 1, 0);
+        let mut watch = IdleWatch::default();
+        watch.set_mode(0, &idle, lock.generation(0));
+        let (mut watching, mut locked, mut interrupted) = (true, false, false);
+        for step in 1..=6 {
+            let event = schedule % 6;
+            schedule /= 6;
+            let now = step * SEC;
+            match event {
+                0 => {
+                    lock.expire(0, now);
+                    locked = true;
+                }
+                1 | 2 if locked => {
+                    lock.input(b'x');
+                    assert_eq!(lock.input(b'\n'), Input::Submit);
+                    let (epoch, _) = lock.take(&mut [0; MAX_PASSWORD_LEN]).unwrap();
+                    assert!(lock.complete(0, epoch, event == 1, now));
+                    if event == 1 {
+                        locked = false;
+                        interrupted = watching;
+                    }
+                }
+                3 => {
+                    watch.set_mode(0, &idle, lock.generation(0));
+                    watching = true;
+                    interrupted = false;
+                }
+                4 => {
+                    watch.set_mode(0, &ordinary, lock.generation(0));
+                    watching = false;
+                    interrupted = false;
+                }
+                _ => watch.set_mode(2, &ordinary, lock.generation(1)),
+            }
+            for op in [PosixOp::Poll, PosixOp::SerialRead] {
+                let mut req = IpcMsg { tag: op as u64, ..Default::default() };
+                assert!(!watch.attach(2, &mut req));
+                assert_eq!(IdleWatch::decode(&req), None);
+                assert_eq!(watch.attach(0, &mut req), watching);
+                assert_eq!(lock.interrupted(0, IdleWatch::decode(&req)), locked || interrupted);
+                assert_eq!(lock.interrupted(0, None), locked);
+            }
+        }
+    }
+}
 
 #[test]
 fn console_requires_a_complete_live_foreground_chain() {

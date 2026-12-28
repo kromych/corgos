@@ -640,8 +640,11 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     req.words[2] = serial_vt_for_tty(tty) as u64;
                     req.caps[0] = shm0;
                     req.cap_count = if shm0 != 0 { 1 } else { 0 };
+                    // A lock can clear ready_rx between a saver poll and read.
+                    // Never queue that read to consume the next shell key.
+                    let idle = proc.is_some_and(|p| p.idle_watch.attach(tty, &mut req));
                     match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
-                        Ok(r) if !nonblock && (r.words[0] as i64) == (-EAGAIN as i64) => {
+                        Ok(r) if !idle && !nonblock && (r.words[0] as i64) == (-EAGAIN as i64) => {
                             st.deferred_io.push(DeferredIo::SerialRead { pid, tty, reply_cap, shm_cap: shm0, max_len: tty_len });
                             deferred = true;
                             keep_shm0 = true;
@@ -1058,6 +1061,12 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 req.words[1] = msg.words[2];
                 req.words[2] = serial_vt_for_tty(tty) as u64;
                 reply.words[0] = match corgos_servers::ipc_call_resilient(serial_ep_for_tty(tty), &req) {
+                    Ok(r) if r.words[0] == 0 => {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.idle_watch.set_mode(tty, &msg, r.words[1]);
+                        }
+                        0
+                    }
                     Ok(r) => r.words[0],
                     Err(_) => (-EIO as i64) as u64,
                 };
@@ -1105,6 +1114,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 || v == PosixOp::Listen as u64
                 || v == PosixOp::Accept as u64
                 || v == PosixOp::Connect as u64
+                || v == PosixOp::SocketIpv4 as u64
                 || v == PosixOp::SendTo as u64
                 || v == PosixOp::RecvFrom as u64
         ) =>

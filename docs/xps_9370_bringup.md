@@ -45,7 +45,13 @@ For a reproducible comparison, build the x86-64 release and run `python3 tools/t
 | One SQ, 16 commands per wave | 654.9 ms, 233.8 ms | 3,191 | 0 |
 | Two SQs, 32 commands per wave | 188.8 ms, 355.6 ms | 2,295 | 896 |
 
-Both trials used 32 runs per request and produced the same wave counts, including setup and cleanup. Timings varied with host load and the order reversed between trials. The SN730 still needs a physical comparison.
+Both QEMU trials used 32 runs per request and produced the same wave counts, including setup and cleanup. Timings varied with host load and the order reversed between trials.
+
+On the physical SN730, seven scatter runs on v0.2.4 (one queue) had a median of 105.3 ms. Two sets of seven on v0.2.5 (two queues) had medians of 99.0 and 99.9 ms. Both sets reached 32 commands per wave, with 896 waves using SQ2 out of 2,293 and 2,296 respectively. After a reboot through Fedora, the cold check matched both files. Fedora's offline `e2fsck -fn` also passed.
+
+These releases differ in both the VFS batch size and the driver. The individual scatter times overlapped and one `stresstest --disk16 2048` run went from 371 to 471 ms. The counters confirm queue use. The timings do not establish a general throughput gain.
+
+During [two parallel Linux clones and revision switches](corgit.md#two-full-linux-histories), `io_waves` rose from 3,137 to 2,961,267 while `io_dual_waves` stayed at 896. This workload never used SQ2. Check the request sizes reaching the driver before attributing checkout time to the number of queues.
 
 ## Root Cause and Fix: Linux Mount `"structure needs cleaning"` (`EUCLEAN`)
 

@@ -1,7 +1,7 @@
 //! Line-delimited cat-file requests share verified object stores and their
 //! pack readers. Bound each input line independently of stream size.
 use super::{text, Error, Fs, Object, Oid, Repository, Result};
-use alloc::{format, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 
 /// Optional parallel engine for buffered requests. Read the given IDs via
 /// Repository::object and deliver one result per ID in order. Stop on the
@@ -23,6 +23,7 @@ impl<F: Fs> Repository<'_, F> {
             dir: self.dir.clone(),
             packs: self.packs.get()?.fork()?.into(),
             shallow: Default::default(),
+            io: Default::default(),
         };
         Some(move |id| worker.object(id))
     }
@@ -67,10 +68,14 @@ pub(super) fn read_objects(
     root: &str,
     contents: bool,
     mut buffered: bool,
+    peer: &mut impl crate::network::Transport,
     input: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
     output: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let repo = Repository::open(fs, root)?;
+    let mut repo = Repository::open(fs, root)?;
+    let mut source = crate::network::promisor::Source::open(&repo, peer)?;
+    let mut wants = BTreeSet::new();
+    let mut pending = Vec::new();
     let mut emit = |name: &str, result: Result<(Oid, Object)>| {
         match result {
             Ok((id, obj)) => {
@@ -94,7 +99,7 @@ pub(super) fn read_objects(
         let n = input(&mut buf)?;
         let mut block = buf.get(..n).ok_or(Error::Io)?;
         // Skip setup on short jobs and interactive streams.
-        if buffered && serial >= 512 && n >= 82 {
+        if source.is_none() && buffered && serial >= 512 && n >= 82 {
             reader = fs.batch_reader(&repo);
             buffered = false;
         }
@@ -119,6 +124,17 @@ pub(super) fn read_objects(
             }
             block = block.get(end + 1..).unwrap_or_default();
             let name = text(&line)?;
+            if source.is_some() {
+                let result = repo.resolve_entry(name).map(|(id, mode)| {
+                    if crate::network::promisor::candidate(name, id, mode) {
+                        wants.insert(id);
+                    }
+                    id
+                });
+                pending.push((String::from(name), result));
+                line.clear();
+                continue;
+            }
             let id = match name.parse::<Oid>() {
                 Ok(id) => {
                     serial = serial.saturating_add(1);
@@ -128,6 +144,14 @@ pub(super) fn read_objects(
             };
             emit(name, id.and_then(|id| Ok((id, repo.object(id)?))))?;
             line.clear();
+        }
+        if let Some(source) = &mut source {
+            // Never wait for a future line. Group just the complete
+            // requests already read, then emit each result in input order.
+            source.request(&mut repo, core::mem::take(&mut wants))?;
+            for (name, result) in pending.drain(..) {
+                emit(&name, result.and_then(|id| Ok((id, repo.object(id)?))))?;
+            }
         }
         if n == 0 {
             return Ok(());

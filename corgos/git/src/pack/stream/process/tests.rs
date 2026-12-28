@@ -152,12 +152,16 @@ fn run(file: &mut File, mode: Mode, budget: u64) -> Result<Vec<u8>> {
     let terminal = Terminal::default();
     let mut progress = Meter::new(Some(&terminal), "test");
     file.mode = mode;
-    let mut scan = Scanned::read(Reader::File(file), Graph::Complete, &mut progress)?;
+    let plan = crate::pack::stream::Plan {
+        graph: Graph::Complete,
+        checkout: true,
+    };
+    let mut scan = Scanned::read(Reader::File(file), plan.clone(), &mut progress)?;
     scan.remaining = budget;
     let (hash, table) = index(
         file,
         &[],
-        Graph::Complete,
+        plan,
         &mut progress,
         |missing| {
             assert!(missing.is_empty());

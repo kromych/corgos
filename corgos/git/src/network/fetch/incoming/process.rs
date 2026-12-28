@@ -1,7 +1,7 @@
 //! On CorgOS the receiver keeps the TLS / SSH state in a forked process.
 //! The parent scans the growing file, so neither the wire bytes nor the
 //! resulting (potentially very large) object table need to cross IPC.
-use super::{pack::stream, Error, Graph, Meter, Oid, Result};
+use super::{pack::stream, Error, Meter, Oid, Result};
 use crate::{PackConsumer, PackReader};
 use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
@@ -50,7 +50,7 @@ impl stream::Incoming for Cursor<'_> {
 pub(super) fn scan(
     file: Box<dyn PackReader>,
     transfer: Box<dyn PackConsumer>,
-    graph: Graph,
+    plan: stream::Plan,
     total: usize,
     progress: &mut Meter<'_>,
 ) -> Result<(stream::Scanned, usize)> {
@@ -70,7 +70,7 @@ pub(super) fn scan(
         };
         let mut meter = Meter::new(None, "Indexing objects");
         meter.scanned = Some(transfer.scanned());
-        stream::scan_pack(&mut input, graph, &mut meter).map(|scan| (scan, input.at + 20))
+        stream::scan_pack(&mut input, plan, &mut meter).map(|scan| (scan, input.at + 20))
     };
     // Also cancel and reap the receiver on parser errors before taking
     // back the terminal or allowing the owner to unlink the staging file.

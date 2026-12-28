@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod blocking_io;
 pub mod net_client;
 pub mod pager;
 pub mod sniff;

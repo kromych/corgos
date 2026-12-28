@@ -11,6 +11,39 @@ Each camera has a USB bus and slot, followed by the vendor and product IDs. Matc
 
 The report comes from configuration descriptors read by `xhcid` during enumeration. A complete empty list is a successful result. An unavailable report, invalid data or omitted entries produce a nonzero exit status. An advertised size and rate still need a successful stream negotiation and a frame test.
 
+## Desktop camera
+
+Open **Start > Snout Camera** or run `desktop --snout` on the local console. The camera starts off. With one MJPEG camera connected, select **Preview** or press **P**. A red **ON** indicator shows the time remaining. The preview stays local.
+
+- Press **S** to save the displayed JPEG in your home directory and stop the camera. Snout creates a new `snout-<milliseconds>.jpg` with mode `0600`. Open it in File Explorer.
+- Press **Esc** to stop without saving. Press **Esc** again to close the window.
+- Switching windows or opening Start stops the preview. It also stops after 60 seconds or if no frame arrives for five seconds. Returning to Snout leaves the camera off.
+
+Select **LAN** or press **L** for an **unencrypted** video call on the same subnet. Only use it on a trusted network. Others could watch or change the video. On each machine enter the other device's IPv4 address and the agreed port, for example `192.168.1.42:4433`. Choose **Answer** on one and **Call** on the other. Snout switches to the console for confirmation. Both users must press **Y**. Press **Q** to hang up and return to the desktop. For authenticated TLS calls, use the console options below.
+
+For a YUY2 camera or a choice of several cameras, use `snout --camera BUS:SLOT --preview` on the console.
+
+## Matrix room calls
+
+Check an unencrypted room you already belong to. Both commands run the same read-only Matrix client. Use the HTTPS homeserver host and a private access token file you own with mode `0400` or `0600`. Quote the full room ID.
+
+```sh
+snout --matrix-calls chat.example.org --token /home/alice/matrix.token '!room:example.org'
+matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.org'
+```
+
+The snapshot shows whether the room call slot is open. Each user ID is followed by the number of current call memberships seen for that user. A LiveKit publisher is a membership advertising a LiveKit transport. An open slot can be empty. The homeserver’s own transport listing is independent of what other participants publish.
+
+The client never joins, sends a notification, opens a camera or contacts an advertised media service. The access token stays on the connection to the configured homeserver. Encrypted rooms and slots require key handling that CorgOS does not yet implement. Matrix audio and video playback, publishing and legacy room-state calls are unavailable. The LAN modes below use a separate protocol.
+
+### How discovery works
+
+The client checks API versions and queries [MatrixRTC transports](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv1rtctransports) before requesting one filtered [sync](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3sync) with `use_state_after=true` and `set_presence=offline`. It requires the room creation event and current member state. It does not advance a device sync cursor. Servers can split sticky events across responses, so a snapshot can miss participants. Each response is limited to 512 KiB. A snapshot accepts up to 1,024 state events and 512 timeline and sticky events combined.
+
+For the [room call application](https://github.com/matrix-org/matrix-spec-proposals/pull/4196), the slot is `m.call#room`. The client combines timeline and sticky membership events, resolves replacements and leaves, and checks the slot and room membership. It subtracts the elapsed request time from the server’s remaining sticky lifetime. See the [MatrixRTC membership rules](https://spec.matrix.org/v1.20/client-server-api/#real-time-communication-matrixrtc). The client recognizes the [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/4143-matrix-rtc.md) and [MSC4354](https://github.com/matrix-org/matrix-spec-proposals/pull/4354) aliases and checks for [LiveKit](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) WebSocket URLs.
+
+Use `matrix --file snapshot.json calls '!room:example.org'` or `snout --matrix-calls --file snapshot.json '!room:example.org'` to examine a recorded sync offline. Remaining lifetimes refer to the recording. Protect the file as private data. To exercise both commands with a disposable local HTTPS fixture, run `python3 tools/test_matrix.py -a x86_64`.
+
 ## Take a picture
 
 Log in at the active local console and run Snout in the foreground. An ordinary user can take a picture in their home directory.
@@ -24,7 +57,7 @@ If several cameras are attached, select one using the bus and slot from the list
 
 On the standard USB image, photos saved in your home directory stay on the drive after reboot. On the Live ISO and RAM USB builds, copy photos elsewhere before rebooting. Files in `/tmp` are always temporary.
 
-Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive` and `--answer` open a network listener.
+Capture requires direct access to the active console for standard input, output and error. SSH, tmux, background jobs, redirected streams and jails cannot request frames, even as root. Switching consoles invalidates a pending request. Listing, capture and preview work offline. Only `--receive`, `--answer` and `--lan-answer` open a network listener.
 
 ## Preview before saving
 
@@ -97,6 +130,24 @@ The console shows **CAM ON** and the displayed frames per second. Both cameras s
 
 Snout targets 30 fps, preferring a mode near 320×240 for fast console rendering. Actual rates depend on both cameras, the LAN and the consoles. The USB driver keeps only the latest complete frame while assembling the next. The caller sends first in each exchange so the two peers cannot both stall writing full frames. Each standalone JPEG including any restored Huffman tables must fit in 256 KiB. A slow peer limits both directions. The first exchange has a three-second budget and later exchanges have one second. The driver independently stops capturing after 1.5 seconds without an authorized poll, with an absolute 65-second limit even if polls continue.
 
+### Unencrypted calls on one subnet
+
+Use this mode only on a network you trust. **UNENCRYPTED** stays on screen during the call. Other people on the network could see or change the video or impersonate a peer. Use the fingerprint commands above for privacy and authentication. A failed TLS connection never switches modes.
+
+For example, on the machine at `192.168.1.2/24`, accept a call from `192.168.1.3`.
+
+```sh
+snout --lan-answer 192.168.1.3:4433
+```
+
+On `192.168.1.3/24`, call the first machine.
+
+```sh
+snout --lan-call 192.168.1.2:4433
+```
+
+Each command names the **other** machine. Confirm with **Y** on the answering console first. Both sides check the peer address against the connected interface and must agree on the IPv4 prefix length. For instance, `192.168.1.2/25` and `192.168.1.200/25` are on separate subnets. The call stops if the interface address or prefix changes. Press **Q** to end it early. The same one-minute limit and foreground console requirements apply.
+
 ## One-way video on a LAN
 
 On the viewer, replace `SENDER_PIN` with the camera machine's fingerprint. Choose an available TCP port from 1024 through 65535.
@@ -128,6 +179,19 @@ cargo test --release --frozen -p corgos_gfx --test snout measure_duplex_fps -- -
 ```
 
 The last command measures 90 frames in each direction at 320×240 and 640×480, including setup. It runs the call loop, TLS, JPEG normalization, decoding and ANSI rendering on a local socket pair with synthetic grayscale frames. USB, the network interface and physical console output are simulated. Use the on-screen counter to check a real LAN call. After hanging up, check that both camera lights go out and another call works.
+
+### Test LiveKit video on the host
+
+This optional test runs two Python peers against a local [LiveKit server](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml). It checks the media service in isolation. It does not exercise Snout, CorgOS, Matrix authentication or an Element call. No LiveKit libraries ship with CorgOS.
+
+Use Python 3.11 or newer in a dedicated virtual environment with `livekit==1.4.0` and `livekit-api==2.1.0`, the `livekit-server` 1.14.1 binary and `lsof`. Run from the repository root and adjust the absolute paths to your installation.
+
+```sh
+rtc="$PWD/target/rtc-local"
+"$rtc/.venv/bin/python" -IBu tools/test_livekit.py --server "$rtc/bin/livekit-server"
+```
+
+The test checks the server’s TCP and UDP sockets on `127.0.0.1` before joining and during the call. ICE lite and a local STUN address keep discovery local. The peers use one-minute [grants](https://docs.livekit.io/frontends/reference/tokens-grants/) for a fresh room. The publisher sends synthetic 320×240 VP8 frames. A subscribe-only viewer decodes red, green and blue in order using a [one-frame queue](https://docs.livekit.io/reference/python/livekit/rtc/video_stream.html). The publisher must observe the viewer leave. The call has a 25-second deadline. The test needs no account or camera and records nothing.
 
 ### Test the guest TCP stack
 
@@ -161,6 +225,8 @@ The X1 Carbon Gen 6 (`54e9631`) answered calls from the XPS 13 9370 (`75554be`) 
 | Intel 8265 Wi-Fi, channel 153, one run | 21.3 fps | 11.1 fps |
 
 With the X1 on Ethernet the individual 320×240 runs ranged from 29.3 to 29.6 fps. The 640×480 rates were 11.7, 11.7 and 25.8 fps. Prefer 320×240 for smoother motion. These are synthetic results over the physical links. A live call also waits for the camera and console, and MJPEG frame sizes vary with the scene.
+
+On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both endpoints measured 24.1 fps for 301 pairs at 320×240. They measured 23.7 and 23.8 fps for 151 pairs at 640×480. Both received the expected JPEG bytes at each resolution and rendered to memory. Neither camera was active.
 
 ## Further work
 

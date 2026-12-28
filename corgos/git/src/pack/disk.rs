@@ -8,7 +8,7 @@ use super::{
     TABLE,
 };
 use crate::{require, Entry, PackReader};
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec};
 use zlib_rs::{Inflate, InflateFlush, Status};
 type Reader = Box<dyn PackReader>;
 
@@ -17,6 +17,7 @@ const PAGE: usize = 8 * 1024;
 const ZLIB: Error = Error::Invalid("zlib stream");
 
 pub(crate) struct DiskPack {
+    pub(super) tip: Arc<BTreeMap<Oid, u64>>,
     index: Index,
     data: Data,
     decoder: Inflate,
@@ -135,6 +136,7 @@ impl DiskPack {
     ) -> Self {
         let end = file.len() - 20;
         Self {
+            tip: Arc::default(),
             index: Index {
                 file: index,
                 count,
@@ -155,7 +157,7 @@ impl DiskPack {
 
     pub(super) fn fork(&self) -> Option<Self> {
         // Do not trigger multiple first-time scans of a cold index.
-        if self.index.count > STRIDE && self.index.samples.is_empty() {
+        if self.tip.is_empty() && self.index.count > STRIDE && self.index.samples.is_empty() {
             return None;
         }
         let mut pack = Self::from_layout(
@@ -163,6 +165,7 @@ impl DiskPack {
             self.data.file.fork()?,
             (self.index.count, self.index.wide, self.index.fanout),
         );
+        pack.tip = self.tip.clone();
         pack.index.samples = Arc::clone(&self.index.samples);
         pack.index.lookups = self.index.lookups;
         Some(pack)
@@ -254,8 +257,14 @@ impl DiskPack {
         Ok(())
     }
 
-    pub(super) fn object(&mut self, id: Oid) -> Result<Option<Object>> {
-        let Some(mut offset) = self.index.lookup(id)? else {
+    pub(crate) fn object(&mut self, id: Oid) -> Result<Option<Object>> {
+        // Reuse a verified, exact position on first checkout. Every lookup
+        // still checks the decoded content against the requested ID.
+        let mut offset = if let Some(&offset) = self.tip.get(&id) {
+            offset
+        } else if let Some(offset) = self.index.lookup(id)? {
+            offset
+        } else {
             return Ok(None);
         };
         // Store only compressed stream positions until we have the base.
@@ -597,6 +606,16 @@ mod tests {
         assert_eq!(large.object(id).unwrap(), Some(object));
         assert!(Pack::parse(hash, bytes.clone(), &idx).is_ok());
         let wrong = Oid([3; 20]);
+        // A verified tip offset bypasses index probing. It never bypasses
+        // validation of the decoded bytes, even after the pack is reopened.
+        let mut tip = open(idx.clone()).unwrap();
+        tip.tip = Arc::new(BTreeMap::from([(id, 12), (wrong, 12)]));
+        assert_eq!(tip.object(id).unwrap(), large.object(id).unwrap());
+        assert_eq!(
+            tip.object(wrong),
+            Err(Error::Invalid("packed object checksum"))
+        );
+        assert_eq!(tip.index.lookups, 0);
         let mut invalid = open(index(hash, vec![(wrong, 12)])).unwrap();
         assert_eq!(
             invalid.object(wrong),

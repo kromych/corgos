@@ -212,6 +212,10 @@ impl Progress for Local {
 }
 
 impl Fs for Local {
+    fn clone_summary(&self) -> Option<&dyn Progress> {
+        Some(self)
+    }
+
     fn clone_progress(&self) -> Option<&dyn Progress> {
         (posix::isatty(1) && posix::isatty(2)).then_some(self)
     }
@@ -399,6 +403,14 @@ impl Fs for Local {
             let _ = self.remove_file(path);
         }
         result
+    }
+
+    fn checkout_during<'a, T>(
+        &self,
+        batch: &corgos_git::CheckoutBatch<'a, '_>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
+    ) -> Result<(T, corgos_git::CheckoutResult<'a>)> {
+        pipeline::write_during(self, batch, next)
     }
 
     fn checkout_files<T>(

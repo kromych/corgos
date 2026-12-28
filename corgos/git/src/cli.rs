@@ -7,10 +7,10 @@ use alloc::format;
 pub const USAGE: &str = "\
 usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-color] COMMAND [ARGS]
        corgit [-C DIR] init [--bare] [DIR]
-       corgit [-C DIR] clone [--bare] SOURCE DEST
-       corgit [-C DIR] clone [--bare] [--depth N] [--filter=blob:none] HTTPS_URL DEST
-       corgit [-C DIR] clone --packed [--bare] TRUSTED_LOCAL_SOURCE DEST
-       corgit [-C DIR] fetch [SOURCE [REF]]
+       corgit [-C DIR] clone [--bare | --recurse] SOURCE DEST
+       corgit [-C DIR] clone [--bare | --recurse] [--depth N] [--filter=blob:none] HTTPS_URL DEST
+       corgit [-C DIR] clone --packed [--bare | --recurse] TRUSTED_LOCAL_SOURCE DEST
+       corgit [-C DIR] fetch [--deepen N | --unshallow] [SOURCE [REF]]
        corgit [-C DIR] remote [-v | --verbose | add NAME URL | get-url NAME]
        corgit [-C DIR] config user.name|user.email [VALUE]
        corgit ls-remote URL
@@ -47,16 +47,18 @@ usage: corgit [--auth-file FILE] [-C DIR] [--color=auto|always|never | --no-colo
        corgit [-C DIR] tag [NAME [REV] | -d NAME]
        corgit [-C DIR] tag -a NAME [--author 'Name <email>'] -m MESSAGE [REV]
 
+Use --recurse or --recurse-submodules to check out pinned submodules.
 Use --auth-file FILE before -C for HTTPS. See docs/corgit.md for HTTPS and SSH.
 ";
 
 /// Shared command entry point. Arguments exclude the executable name.
-pub(crate) fn local(
-    fs: &impl Fs,
+pub(crate) fn local<F: Fs>(
+    fs: &F,
     args: &[&str],
     remote: Option<&str>,
     colors: crate::Colors,
     output: &mut dyn FnMut(&[u8]) -> Result<()>,
+    load: &mut crate::network::promisor::Load<'_, F>,
 ) -> Result<()> {
     let (root, args) = match args {
         ["-C", path, rest @ ..] => {
@@ -84,18 +86,9 @@ pub(crate) fn local(
             Repository::init(fs, &path, bare)?;
             output(format!("Initialized Git repository in {path}\n").as_bytes())
         }
-        ["clone", "--packed", src, dest] | ["clone", "--packed", "--bare", src, dest] => {
-            crate::progress::announce(fs.clone_progress(), src);
-            let source = Repository::open(fs, &join(root, src))?;
-            source.clone_packed(&join(root, dest), args.len() == 5, output)?;
-            output(format!("Cloned {src} into {dest}\n").as_bytes())
-        }
-        ["clone", src, dest] | ["clone", "--bare", src, dest] => {
-            crate::progress::announce(fs.clone_progress(), src);
-            let source = Repository::open(fs, &join(root, src))?;
-            source.clone_local(&join(root, dest), args.len() == 4)?;
-            output(format!("Cloned {src} into {dest}\n").as_bytes())
-        }
+        ["clone", ..] => crate::clone::run(fs, root, args, output, &mut |_, _, _, _| {
+            Err(Error::Unsupported("network transport unavailable"))
+        }),
         ["status" | "add" | "rm" | "mv" | "restore" | "diff" | "ls-files" | "write-tree"
         | "read-tree" | "commit-tree" | "update-index", ..] => {
             open()?.stage_command(root, args, colors, output)
@@ -131,16 +124,22 @@ pub(crate) fn local(
             let id = open()?.commit(root, author, message, paths)?;
             output(format!("{id}\n").as_bytes())
         }
-        ["checkout" | "switch", "--detach", rev] => {
-            let id = open()?.switch(root, None, false, Some(rev))?;
-            output(format!("HEAD at {id}\n").as_bytes())
-        }
-        ["checkout", "-b", name, ..] | ["switch", "-c", name, ..] if args.len() <= 4 => {
-            let id = open()?.switch(root, Some(name), true, args.get(3).copied())?;
-            output(format!("HEAD at {id}\n").as_bytes())
-        }
-        ["checkout" | "switch", name] => {
-            let id = open()?.switch(root, Some(name), false, None)?;
+        ["checkout" | "switch", ..] => {
+            let (branch, create, rev) = match args {
+                [_, "--detach", rev] => (None, false, Some(*rev)),
+                ["checkout", "-b", name, ..] | ["switch", "-c", name, ..] if args.len() <= 4 => {
+                    (Some(*name), true, args.get(3).copied())
+                }
+                [_, name] => (Some(*name), false, None),
+                _ => return Err(Error::Invalid("switch arguments")),
+            };
+            let mut repo = open()?;
+            let (state, id, files, action) = repo.prepare_switch(root, branch, create, rev)?;
+            load(
+                &mut repo,
+                crate::network::promisor::Need::Switch(&state.files, &files),
+            )?;
+            let id = repo.transition(root, &state, id, files, action)?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
         ["resolve", rest @ ..] => open()?.resolve_conflict(root, rest, output),
@@ -194,6 +193,9 @@ pub(crate) fn local(
             let id = repo.fast_forward(root, &format!("{fetched}"))?;
             output(format!("HEAD at {id}\n").as_bytes())
         }
+        ["fetch", flag, ..] if flag.starts_with("--") => {
+            Err(Error::Unsupported("deepening requires HTTPS"))
+        }
         ["fetch", src, ..] if args.len() <= 3 => {
             let rev = args.get(2).copied().unwrap_or("HEAD");
             let id = open()?.fetch_local_tracking(&join(root, src), rev, remote)?;
@@ -233,7 +235,7 @@ pub(crate) fn local(
             output(format!("{id}\n").as_bytes())
         }
         ["log" | "rev-list" | "show" | "ls-tree" | "merge-base", ..] => {
-            open()?.history_view(args, colors, output)
+            open()?.history_view(args, colors, output, load)
         }
         ["rev-parse", opt, rev] if *opt == "--short" || opt.starts_with("--short=") => {
             let repo = open()?;
@@ -245,8 +247,12 @@ pub(crate) fn local(
         }
         ["rev-parse", rev] => output(format!("{}\n", open()?.resolve(rev)?).as_bytes()),
         ["cat-file", flag @ ("-t" | "-s" | "-p"), rev] => {
-            let repo = open()?;
-            let obj = repo.object(repo.resolve(rev)?)?;
+            let mut repo = open()?;
+            let (id, mode) = repo.resolve_entry(rev)?;
+            if crate::network::promisor::candidate(rev, id, mode) {
+                load(&mut repo, crate::network::promisor::Need::Blob(id))?;
+            }
+            let obj = repo.object(id)?;
             match *flag {
                 "-s" => output(format!("{}\n", obj.data.len()).as_bytes()),
                 "-t" => output(format!("{}\n", obj.kind.name()).as_bytes()),

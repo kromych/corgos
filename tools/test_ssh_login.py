@@ -94,7 +94,7 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     known = work / "known_hosts"
     known.write_text(f"[127.0.0.1]:{port} {host_key}\n", encoding="ascii")
     ssh = [
-        "ssh", "-F", os.devnull, "-p", str(port), "-i", str(identity),
+        "ssh", "-F", os.devnull, "-o", f"Port={port}", "-i", str(identity),
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentityAgent=none",
         "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey",
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
@@ -157,7 +157,7 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     # guest's stdout pipe can fill. A successful exit alone misses a short write.
     binary = next((work / "target").glob("rootfs-*/bin/corgit")).read_bytes()
     with subprocess.Popen(
-        [*ssh, "-T", "root@127.0.0.1", "cat /bin/corgit /bin/corgit"],
+        [*ssh, "-o", "RekeyLimit=256K", "-T", "root@127.0.0.1", "cat /bin/corgit /bin/corgit"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
     ) as sender:
         try:
@@ -168,7 +168,17 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
                 sender.kill()
         if sender.returncode or received != binary * 2:
             raise RuntimeError(f"SSH cat returned {len(received)} of {2 * len(binary)} expected bytes")
-    print("SSH cat preserved both binaries through a stalled reader")
+    print("SSH cat preserved both binaries through rekeys and a stalled reader")
+    # Exercise the actual CorgOS SCP process and SSH daemon in both directions.
+    source, target = work / "source", work / "target-copy"
+    source.write_bytes(os.urandom(1024 * 1024))
+    remote = "root@127.0.0.1:/tmp/rekey.bin"
+    scp = ["scp", "-q", "-O", "-o", "RekeyLimit=128K", *ssh[1:]]
+    subprocess.run([*scp, source, remote], timeout=60, check=True)
+    subprocess.run([*scp, remote, target], timeout=60, check=True)
+    if source.read_bytes() != target.read_bytes():
+        raise RuntimeError("SCP changed data during SSH rekey")
+    print("SCP preserved a 1 MiB round trip with a 128 KiB OpenSSH rekey limit")
     # The SFTP subsystem shares channel setup, but its streams must stay binary.
     version = subprocess.check_output(
         [*ssh, "-T", "-s", "root@127.0.0.1", "sftp"],

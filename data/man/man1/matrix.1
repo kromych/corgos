@@ -4,7 +4,8 @@ NAME
     matrix - list Matrix rooms, read events and send plain text
 
 SYNOPSIS
-    matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | matrix --file FILE
+    matrix HOST[:PORT] --token FILE rooms | read ROOM_ID | send ROOM_ID | calls ROOM_ID
+    matrix --file FILE [calls ROOM_ID]
 
 DESCRIPTION
     Uses the homeserver's HTTPS API. Read up to 512 KiB. Use a single-link regular token file you own (0400 or 0600, 1..4096 bytes) on the root ext filesystem or in /tmp. Quote room IDs. This client has no end-to-end encryption. Encrypted messages appear as placeholders and sending to encrypted rooms is disabled.
@@ -16,8 +17,10 @@ OPTIONS
         Inspect the latest 20 events
     send ROOM_ID
         Read one line of text and send it to a plaintext room
+    calls ROOM_ID
+        Inspect a single filtered MatrixRTC snapshot for an unencrypted joined room. Lists eligible room call memberships and LiveKit availability without joining, playing or sending media.
     --file FILE
-        Read a saved joined_rooms or messages response offline
+        Read saved joined_rooms or messages offline. Add calls ROOM_ID to inspect a recorded sync with state_after. Expiry refers to the recording.
 
 SEE ALSO
-    irc(1), feeds(1)
+    irc(1), feeds(1), snout(1)

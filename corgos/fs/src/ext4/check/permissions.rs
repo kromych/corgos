@@ -120,7 +120,7 @@ fn inspect(
     }
 }
 
-pub(super) fn check(tree: &Tree, report: &mut Report) {
+pub(super) fn check(tree: &Tree, report: &mut Report) -> Result<(), i32> {
     // A fresh image contains no account database. A partially missing one
     // must be reported before posixd creates any default files.
     let accounts = ["/etc/passwd", "/etc/group", "/etc/shadow"];
@@ -147,9 +147,14 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
                 | "/lib/firmware/ath10k/QCA9377/hw1.0" => FILE,
             _ => continue,
         };
-        let Some(entries) = tree.entries.get(&ino) else { continue };
-        for (name, &child) in entries {
-            if matches!(name.as_slice(), b"." | b"..") || (path == "/bin" && name == b"sh") {
+        for i in tree.children(ino) {
+            if i.is_multiple_of(4096) {
+                report.check_time()?;
+            }
+            let entry = tree.entries[i];
+            let child = entry.ino;
+            let name = entry.name(&tree.names);
+            if matches!(name, b"." | b"..") || (path == "/bin" && name == b"sh") {
                 continue;
             }
             // Never put control sequences or non-UTF-8 bytes in dmesg or /proc.
@@ -165,6 +170,7 @@ pub(super) fn check(tree: &Tree, report: &mut Report) {
             inspect(tree, report, child, format_args!("{path}/{label}"), mode);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -173,13 +179,19 @@ mod tests {
 
     fn add(tree: &mut Tree, parent: u32, name: &[u8], mode: u32) -> u32 {
         let ino = EXT_ROOT_INO + tree.nodes.len() as u32;
-        tree.nodes.insert(ino, Node {
+        tree.nodes.push(Node {
+            ino,
             mode: mode as u16,
             links_count: if mode & S_IFMT == S_IFDIR { 2 } else { 1 },
             ..Node::default()
         });
         if parent != 0 {
-            tree.entries.entry(parent).or_default().insert(name.to_vec(), ino);
+            tree.append(parent, ino, name, 0, &mut Report::default()).unwrap();
+            // Test fixtures add children to earlier directories out of order.
+            let names = &tree.names;
+            tree.entries.sort_unstable_by(|a, b| {
+                (a.dir, a.name(names)).cmp(&(b.dir, b.name(names)))
+            });
         }
         ino
     }
@@ -196,7 +208,7 @@ mod tests {
 
     fn audit(tree: &Tree) -> Report {
         let mut report = Report::default();
-        check(tree, &mut report);
+        check(tree, &mut report).unwrap();
         report
     }
 
@@ -229,10 +241,10 @@ mod tests {
         assert_eq!(audit(&tree).errors, 0);
         for &name in ROOT_ONLY_APPS {
             let ino = tree.entry(bin, name.as_bytes()).unwrap();
-            tree.nodes.get_mut(&ino).unwrap().mode |= 0o055;
+            tree.inode_mut(ino).unwrap().mode |= 0o055;
         }
-        tree.nodes.get_mut(&syms).unwrap().mode |= 0o055;
-        tree.nodes.get_mut(&map).unwrap().mode |= 0o044;
+        tree.inode_mut(syms).unwrap().mode |= 0o055;
+        tree.inode_mut(map).unwrap().mode |= 0o044;
         let report = audit(&tree);
         assert_eq!(report.errors as usize, ROOT_ONLY_APPS.len() + 2);
         assert!(report.details.contains("/bin/perf"));
@@ -248,8 +260,8 @@ mod tests {
         let kernel = add(&mut tree, boot, b"corgos", SECRET);
         add(&mut tree, boot, b"BOOTAA64.EFI", S_IFREG | 0o400);
         assert_eq!(audit(&tree).errors, 0);
-        tree.nodes.get_mut(&boot).unwrap().mode |= 0o055;
-        tree.nodes.get_mut(&kernel).unwrap().mode |= 0o044;
+        tree.inode_mut(boot).unwrap().mode |= 0o055;
+        tree.inode_mut(kernel).unwrap().mode |= 0o044;
         let report = audit(&tree);
         assert_eq!(report.errors, 2);
         assert!(report.details.contains("/usr/share/corgos-boot/corgos"));
@@ -258,13 +270,13 @@ mod tests {
     #[test]
     fn raw_metadata_flags_aliases_writable_parents_and_partial_accounts() {
         let (mut tree, bin, etc) = fresh();
-        tree.nodes.get_mut(&bin).unwrap().mode |= 0o020;
+        tree.inode_mut(bin).unwrap().mode |= 0o020;
         let passwd = add(&mut tree, etc, b"passwd", FILE);
-        tree.nodes.get_mut(&passwd).unwrap().gid = 12;
+        tree.inode_mut(passwd).unwrap().gid = 12;
         let group = add(&mut tree, etc, b"group", FILE);
-        tree.nodes.get_mut(&group).unwrap().links_count = 2;
+        tree.inode_mut(group).unwrap().links_count = 2;
         let rc = add(&mut tree, etc, b"rc.sh", FILE);
-        tree.nodes.get_mut(&rc).unwrap().uid = 65536;
+        tree.inode_mut(rc).unwrap().uid = 65536;
         let report = audit(&tree);
         assert_eq!((report.errors, report.warnings), (4, 1));
         for path in ["/bin", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/rc.sh"] {
@@ -302,13 +314,13 @@ mod tests {
         let notice = add(&mut tree, hw, b"notice_ath10k_firmware-6.txt", FILE);
         assert_eq!(audit(&tree).errors, 0);
         for dir in [rtl, ath, qca, hw] {
-            tree.nodes.get_mut(&dir).unwrap().mode |= 0o020;
+            tree.inode_mut(dir).unwrap().mode |= 0o020;
         }
-        tree.nodes.get_mut(&license).unwrap().mode = (S_IFLNK | 0o777) as u16;
-        tree.nodes.get_mut(&phy).unwrap().uid = 1000;
-        tree.nodes.get_mut(&board).unwrap().links_count = 2;
-        tree.nodes.get_mut(&image).unwrap().mode |= 0o100;
-        tree.nodes.get_mut(&notice).unwrap().mode |= 0o002;
+        tree.inode_mut(license).unwrap().mode = (S_IFLNK | 0o777) as u16;
+        tree.inode_mut(phy).unwrap().uid = 1000;
+        tree.inode_mut(board).unwrap().links_count = 2;
+        tree.inode_mut(image).unwrap().mode |= 0o100;
+        tree.inode_mut(notice).unwrap().mode |= 0o002;
         let report = audit(&tree);
         assert_eq!(report.errors, 9);
         for path in [

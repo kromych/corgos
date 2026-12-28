@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Multi-block-group sparse ext2 (4 KiB blocks, rev 1) disk image generator.
 
-Supports disk sizes up to 16 GiB (128 block groups x 128 MiB/group, up to
-1,048,576 inodes), direct, single-indirect, and double-indirect block pointers,
+Supports disk sizes up to 64 GiB (512 block groups x 128 MiB/group, up to
+4,194,304 inodes), direct, single-indirect, and double-indirect block pointers,
 symlinks, and sparse output files.
 
 Known limitations:
-- Fits the entire Block Group Descriptor Table into block 1 (4096 / 32 = 128
-  block groups maximum, capping image size at 16 GiB).
 - Does not implement ext3/ext4 journaling, extents, triple-indirect blocks, or
   extended attributes.
 """
@@ -42,9 +40,12 @@ def _group_has_super(g: int) -> bool:
 
 class Ext2Builder:
     def __init__(self, total_blocks: int = 8192, inodes_per_group: int = 4096) -> None:
+        if not 0 < total_blocks <= 512 * MAX_BLOCKS_PER_GROUP:
+            raise ValueError("ext2 image size must be positive and at most 64 GiB")
         self.total_blocks = total_blocks
         self.blocks_per_group = min(total_blocks, MAX_BLOCKS_PER_GROUP)
         self.num_groups = (total_blocks + self.blocks_per_group - 1) // self.blocks_per_group
+        self.gdt_blocks = (self.num_groups * 32 + BLOCK_SIZE - 1) // BLOCK_SIZE
         self.inodes_per_group = min(inodes_per_group, BLOCK_SIZE * 8)
         self.total_inodes = self.num_groups * self.inodes_per_group
         self.inode_table_blocks = (self.inodes_per_group * INODE_SIZE + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -61,8 +62,8 @@ class Ext2Builder:
             g_base = g * self.blocks_per_group
             g_len = min(self.blocks_per_group, total_blocks - g_base)
             # Groups carrying a superblock under SPARSE_SUPER (0, 1, 3^k, 5^k, 7^k)
-            # reserve 2 blocks for superblock (g_base) and GDT (g_base + 1).
-            meta_start = g_base + (2 if _group_has_super(g) else 0)
+            # reserve the superblock and every page of the descriptor table.
+            meta_start = g_base + (1 + self.gdt_blocks if _group_has_super(g) else 0)
             bm_blk = meta_start
             im_blk = meta_start + 1
             it_blk = meta_start + 2
@@ -346,8 +347,8 @@ class Ext2Builder:
         blk0 = self._get_block(0)
         blk0[1024:2048] = sb
 
-        # Write Block Group Descriptor Table in block 1 (32 bytes per group, up to 128 groups).
-        bg = bytearray(BLOCK_SIZE)
+        # The primary descriptor table starts at block 1.
+        bg = bytearray(BLOCK_SIZE * self.gdt_blocks)
         for g, info in enumerate(self.g_meta):
             off = g * 32
             struct.pack_into(
@@ -361,7 +362,8 @@ class Ext2Builder:
                 info["free_inodes"] & 0xFFFF,
                 info["used_dirs"] & 0xFFFF,
             )
-        self.write_block(1, bg)
+        for page in range(self.gdt_blocks):
+            self.write_block(1 + page, bg[page * BLOCK_SIZE:(page + 1) * BLOCK_SIZE])
 
         # Write backup Superblock + GDT in every secondary SPARSE_SUPER group (1, 3, 5, 7, 9, ...).
         for g in range(1, self.num_groups):
@@ -370,7 +372,8 @@ class Ext2Builder:
                 sb_copy = bytearray(sb)
                 struct.pack_into("<H", sb_copy, 90, g & 0xFFFF)
                 self.write_block(g_base, sb_copy)
-                self.write_block(g_base + 1, bg)
+                for page in range(self.gdt_blocks):
+                    self.write_block(g_base + 1 + page, self.blocks[1 + page])
 
         # Write sparse ext2 disk image.
         total_size = self.total_blocks * BLOCK_SIZE

@@ -10,6 +10,8 @@ use std::time::Instant;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Normal,
+    Unencrypted,
+    Renumber,
     Revoke,
     Stall,
     Benchmark,
@@ -54,6 +56,7 @@ impl MjpegStream {
             out[..data.len()].copy_from_slice(data);
             cam.sent += 1;
             d.revoked = !d.viewer && cam.scenario == Scenario::Revoke;
+            d.subnet_changed = !d.viewer && cam.scenario == Scenario::Renumber;
             MOCK.with_borrow_mut(|c| {
                 assert!(c.output.iter().any(|s| s.contains("Camera sharing ON")));
                 c.captures.push(c.ms);
@@ -111,9 +114,24 @@ fn endpoint(socket: UnixStream, answering: bool, pin: String, width: u16, scenar
         (Mode::Call, "192.168.1.2:4433")
     };
     let started = Instant::now();
-    let result = lan::run(CAMERA, mode, addr, "snout.key", &pin);
-    let fault = matches!(scenario, Scenario::Stall | Scenario::Revoke);
+    let plain = matches!(scenario, Scenario::Unencrypted | Scenario::Renumber);
+    let result = if plain {
+        lan::unencrypted(
+            CAMERA,
+            answering,
+            if answering { "192.168.1.1:4433" } else { addr },
+        )
+    } else {
+        lan::run(CAMERA, mode, addr, "snout.key", &pin)
+    };
+    let fault = matches!(
+        scenario,
+        Scenario::Stall | Scenario::Revoke | Scenario::Renumber
+    );
     assert_eq!(result.is_err(), fault, "{result:?}");
+    if scenario == Scenario::Renumber && !answering {
+        assert_eq!(result, Err("peer or local subnet changed"));
+    }
     if scenario == Scenario::Stall {
         assert_eq!(result, Err("camera stopped delivering video"));
     }
@@ -132,10 +150,19 @@ fn endpoint(socket: UnixStream, answering: bool, pin: String, width: u16, scenar
         let output = c.output.concat();
         if fault {
             assert!(!output.contains('▀'));
-            assert_eq!(c.captures.len(), usize::from(scenario == Scenario::Revoke));
+            assert_eq!(c.captures.len(), usize::from(scenario != Scenario::Stall));
             return;
         }
         assert_eq!(c.captures.len(), limit);
+        if plain {
+            let prompt = output.split("[Y] Confirm").next().unwrap();
+            assert!(prompt.contains("UNENCRYPTED") && prompt.contains("No identity verification"));
+            assert!(output.matches("UNENCRYPTED").count() >= 3);
+            assert!(!output.contains("TLS"));
+        } else {
+            assert!(!output.contains("UNENCRYPTED"));
+            assert!(output.contains("TLS 1.3"));
+        }
         assert!(output.contains("CAM ON") && output.contains("fps   [Q] Hang up"));
         assert!(output.contains('▀') && !output.contains("[S] Save"));
         if realtime {
@@ -159,6 +186,16 @@ fn pair(width: u16, scenario: Scenario) {
 #[test]
 fn both_consoles_capture_display_and_release_one_stream() {
     pair(320, Scenario::Normal);
+}
+
+#[test]
+fn explicit_plain_mode_warns_before_consent_and_while_sharing() {
+    pair(320, Scenario::Unencrypted);
+}
+
+#[test]
+fn subnet_change_after_capture_discards_the_frame() {
+    pair(320, Scenario::Renumber);
 }
 
 #[test]

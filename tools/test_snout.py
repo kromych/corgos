@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exchange synthetic MJPEG over TLS between two isolated release guests."""
+"""Check same-subnet consent and exchange synthetic MJPEG over TLS in isolated guests."""
 
 import argparse
 from contextlib import ExitStack
@@ -38,7 +38,7 @@ class Guest:
 
     def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int):
         cfg = run.ARCH_CONFIG[arch]
-        addr = f"192.168.100.{number}/24"
+        addr = f"192.168.100.{number}/{24 if number == 1 else 25}"
         esp, ovmf, disk = run.assemble_images(
             arch, True, True, output_dir=work, rc_cmd=f"ip addr add eth0 {addr}",
         )
@@ -126,6 +126,40 @@ def exercise(arch: str, program: Path, count: int):
             client = Guest(arch, Path(work) / "call", program, right, 2)
             stack.callback(client.stop)
         answer_pin, caller_pin = server.identity(), client.identity()
+        # A /25 boundary inside the same /24 must be enforced before dialing.
+        def check_address(guest, cidr):
+            guest.send("ip addr")
+            output = guest.expect(guest.prompt)
+            assert f"inet {cidr} ".encode() in output, output
+
+        check_address(client, "192.168.100.2/25")
+        check_address(server, "192.168.100.1/24")
+        client.send("snout --lan-call 192.168.100.200:4401")
+        client.expect(b"same IPv4 subnet")
+        client.expect(client.prompt)
+        for mismatch in (True, False):
+            if not mismatch:
+                server.send("sudo ip addr add eth0 192.168.100.1/25")
+                server.expect(server.prompt)
+                check_address(server, "192.168.100.1/25")
+            port = 4401 if mismatch else 4402
+            for guest, role, peer in ((server, "answer", 2), (client, "call", 1)):
+                guest.send(f"snout --lan-{role} 192.168.100.{peer}:{port}")
+                guest.expect(b"UNENCRYPTED LAN VIDEO")
+                guest.expect(b"[Q] Cancel")
+                guest.proc.stdin.write(b"y")
+                guest.proc.stdin.flush()
+                if role == "answer":
+                    guest.expect(b"Listening for one sender")
+            for guest in (server, client):
+                output = guest.expect(guest.prompt)
+                if mismatch:
+                    assert b"same subnet" in output and b"Camera sharing" not in output, output
+                else:
+                    # No camera is present. Only a successful protocol agreement
+                    # should advance to the camera request on both consoles.
+                    assert b"Camera sharing ON" in output and b"UNENCRYPTED" in output, output
+        print("Verified opt-in LAN calls and mismatched CIDR rejection on both consoles", flush=True)
         for width in (320, 640):
             port = 4400 + width
             server.send(f"snoutbench --answer {port} /tmp/test.key {caller_pin} {width} {count}")

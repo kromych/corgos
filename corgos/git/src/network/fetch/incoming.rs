@@ -47,7 +47,7 @@ impl Pipeline {
         fs: &impl Fs,
         path: &str,
         written: &mut usize,
-        graph: impl FnOnce() -> Graph,
+        plan: impl FnOnce() -> pack::stream::Plan,
         progress: &mut Meter<'_>,
     ) -> Result<()> {
         // Do not reserve for a forged object count before at least the
@@ -69,7 +69,7 @@ impl Pipeline {
                     self.receiver = Some((worker, count));
                 }
                 Some(PackSplit::Scanning(worker)) => {
-                    let (scan, total) = process::scan(file, worker, graph(), count, progress)
+                    let (scan, total) = process::scan(file, worker, plan(), count, progress)
                         .map_err(|e| e.during("indexing the incoming pack"))?;
                     *written = total;
                     self.scanned = Some(scan);
@@ -84,7 +84,7 @@ impl Pipeline {
                         all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
                     ))]
                     {
-                        self.job = pipeline::Job::start(file, count, graph());
+                        self.job = pipeline::Job::start(file, count, plan());
                     }
                 }
             }
@@ -192,8 +192,10 @@ impl Spool {
 
 pub(super) type Small = (Option<Oid>, Vec<u8>);
 
-fn graph(selection: &Selection, base: Option<Oid>) -> Graph {
-    if selection.depth.is_some() || selection.blobs_omitted || !selection.packs.borrow().is_empty()
+fn plan(selection: &Selection, base: Option<Oid>) -> pack::stream::Plan {
+    let graph = if selection.depth.is_some()
+        || selection.blobs_omitted
+        || !selection.packs.borrow().is_empty()
     {
         Graph::Partial {
             shallow: Arc::new(selection.shallow.borrow().clone()),
@@ -203,6 +205,10 @@ fn graph(selection: &Selection, base: Option<Oid>) -> Graph {
         Graph::Incremental
     } else {
         Graph::Complete
+    };
+    pack::stream::Plan {
+        graph,
+        checkout: selection.checkout.is_some() && selection.packs.borrow().is_empty(),
     }
 }
 
@@ -232,7 +238,7 @@ pub(super) fn receive(
     );
     // A filtered checkout can request additional packs containing exactly
     // the tip's blobs. Never replace the existing store with a single pack.
-    let extra = storage == Storage::NewClone && repo.packs.get().is_some();
+    let extra = selection.tip_batch;
     let mut pipeline = Pipeline::default();
     let result = repo.fs.create_pack(&path, |write| {
         started = true;
@@ -261,7 +267,7 @@ pub(super) fn receive(
                         repo.fs,
                         &path,
                         &mut spool.written,
-                        || graph(selection, spool.base),
+                        || plan(selection, spool.base),
                         &mut progress,
                     )?;
                 }
@@ -322,7 +328,7 @@ pub(super) fn receive(
         .inspect_err(|_| {
             let _ = repo.fs.remove_file(&path);
         })?;
-    let graph = graph(selection, spool.base);
+    let plan = plan(selection, spool.base);
     let packs = selection.packs.take();
     let split = !packs.is_empty();
     let mut edges = Edges::default();
@@ -338,17 +344,24 @@ pub(super) fn receive(
                 .map(|&id| (id, Some(Kind::Commit))),
         );
     }
-    pack::stream::install(
+    if !selection.declared.is_empty() {
+        super::deepen::require_parents(repo, selection, &mut required).inspect_err(|_| {
+            let _ = repo.fs.remove_file(&path);
+        })?;
+    }
+    let ready = pack::stream::install(
         repo,
         &path,
         &required,
-        graph.clone(),
+        plan.clone(),
         &mut progress,
         |missing| {
             if split {
                 edges.add(missing)
             } else if let Some(id) = spool.base {
-                verify_boundary(repo, id, missing)
+                verify_boundary(repo, [id], missing)
+            } else if !selection.declared.is_empty() {
+                verify_boundary(repo, selection.declared.iter().copied(), missing)
             } else if missing.is_empty() {
                 Ok(())
             } else {
@@ -391,21 +404,35 @@ pub(super) fn receive(
                 repo,
                 &path,
                 &[],
-                graph.clone(),
+                plan.clone(),
                 &mut progress,
                 |missing| edges.add(missing),
                 None,
             )?;
         }
     }
-    repo.packs.take();
-    if storage == Storage::NewClone {
+    // The filtered writer keeps the original store and opens each
+    // additional pack privately, only if a path misses the decoded data.
+    if !extra {
+        repo.packs.take();
+    }
+    if storage == Storage::Fetch && selection.blobs_omitted {
+        let hash = ready.pack.ok_or(super::MISSING)?;
+        let marker = format!("objects/pack/pack-{hash}.promisor");
+        if repo.optional(&marker, 0)?.is_none() {
+            repo.publish(&marker, b"")?;
+        }
+    }
+    if storage == Storage::NewClone && !extra {
         repo.load_fresh_packs()
             .map_err(|e| e.during("opening the new pack"))?;
     }
     if split {
         progress.stage("Checking static pack links");
         edges.verify(repo, roots)?;
+    }
+    if let Some(cache) = &selection.checkout {
+        cache.replace(ready);
     }
     Ok(None)
 }
