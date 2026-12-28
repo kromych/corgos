@@ -49,6 +49,10 @@ Both suites run on x86-64 and AArch64. Alpine tests cover file changes, HTTP in 
 
 ## Kernel build checks
 
+The [README capture](../Readme.md) shows builds in progress on a Dell XPS 13 9370 running CorgOS `cc3b235`. The Linux jail runs GCC with x86-64 `tinyconfig` and the FreeBSD jail runs Clang with amd64 `GENERIC` and modules disabled. Both jails deny network access. The separate Corgit clone runs on the host. The builds use sources staged before launch.
+
+For that capture, two Linux host tools needed local adjustments. `fixdep` retried short reads and `objtool` could run its checks without classifying stack overflows. The kernel sources were unchanged. Current guest `/proc/self/maps` lists the main executable's code segments and the reserved main stack. It omits shared libraries and later mappings.
+
 Use the [Linux fixture instructions](../tools/linux-kbuild.md) to prepare a pinned Corgit checkout and the Alpine toolchain. For FreeBSD, the default test configures GENERIC, compiles one kernel translation unit and performs a relocatable link. Request the full kernel separately.
 
 ```sh
