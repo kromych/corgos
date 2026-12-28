@@ -14,6 +14,7 @@ members = [
   "corgos/net",
   "corgos/nvme",
   "corgos/pkg",
+  "corgos/rtc",
   "corgos/usb",
   "corgos/wifi",
   "corgos/user/apps",

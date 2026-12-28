@@ -14,6 +14,8 @@ import re
 import sys
 from pathlib import Path
 
+import opus_sources
+import rtc_sources
 import wifi_firmware
 
 MAX_FILE_BYTES = 200_000
@@ -233,8 +235,10 @@ def main() -> int:
     # Only these exact upstream files are exempt from the project source limit.
     try:
         verified = {wifi_firmware.SOURCE / name for name in wifi_firmware.load()}
+        verified.update(rtc_sources.verify(name) for name in rtc_sources.BUNDLES)
+        verified.add(opus_sources.verify())
     except (OSError, ValueError) as err:
-        print(f"[FAIL] Network firmware: {err}")
+        print(f"[FAIL] Vendored source or firmware: {err}")
         return 1
 
     for dirpath, dirnames, filenames in os.walk(root):

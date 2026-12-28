@@ -38,3 +38,16 @@ The x86-64 images carry unmodified files from [linux-firmware 20251021](https://
 The [XPS 8930](../docs/xps_8930_bringup.md) uses the PCIe QCA9377 API 6 image and a Dell board record in the API 2 archive. Both Qualcomm devices use identical upstream notice text. The Realtek file is a PHY patch. CorgOS packages these files for bring-up. The drivers still need support for the QCA9377 radio and for applying the RTL8168F patch.
 
 Keep the binaries unchanged and distribute the notices with them. The Qualcomm Atheros files are for use only with Qualcomm Atheros chipsets. The builder and commit gate verify each size and SHA-256 in [wifi_firmware.py](../tools/wifi_firmware.py). When updating a release, check the notices as well as the binaries and run the host Wi-Fi and Live installation tests. The 8265 driver also checks its specific release before DMA.
+
+## Snout media libraries
+
+Snout builds freestanding C sources with Clang and archives the objects with LLVM's `llvm-ar` (the Rust `llvm-tools` component) or the system archiver. Builds and tests work offline. The compressed files in [rtc](rtc/) contain source and headers only. Each upstream notice is distributed alongside the bundle and copied into `/usr/share/licenses/corgos/` in boot images.
+
+| Library | Use | Terms |
+| --- | --- | --- |
+| [Mbed TLS 3.6.8](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8) | DTLS 1.2 with ephemeral P-256 certificates, SRTP provider | [Apache-2.0 option](rtc/mbedtls-3.6.8-LICENSE) |
+| [libSRTP 2.8.3](https://github.com/cisco/libsrtp/tree/v2.8.3) | SRTP and SRTCP | [BSD](rtc/libsrtp-2.8.3-LICENSE) |
+| [libvpx 1.17.0](https://github.com/webmproject/libvpx/tree/v1.17.0) | Generic, single-threaded VP8 decoding | [BSD](rtc/libvpx-1.17.0-LICENSE), [patent grant](rtc/libvpx-1.17.0-PATENTS) |
+| [Opus 1.6.1](https://opus-codec.org/) | Fixed-point audio decoding | [BSD](rtc/opus-1.6.1-LICENSE) |
+
+Run `python3 tools/vendor_rtc.py` and `python3 tools/vendor_opus.py` to refresh the source subsets from the exact upstream releases. The scripts verify the original archives and omit programs, keys and test data. Review the generated file lists, generated configuration, notices and compressed SHA-256 values against `tools/rtc_sources.py` and `tools/opus_sources.py`. The build and the commit gate verify the packaged digests. Run the host codec tests and both guest builds after changes.

@@ -585,6 +585,11 @@ def stage_license(rootfs: Path) -> None:
     dst = directory / "LICENSE"
     shutil.copyfile(ROOT / "LICENSE", dst)
     dst.chmod(0o644)
+    for source in sorted((ROOT / "vendor/rtc").iterdir()):
+        if source.name.endswith(("-LICENSE", "-PATENTS", "-AUTHORS")):
+            notice = directory / source.name
+            shutil.copyfile(source, notice)
+            notice.chmod(0o644)
 
 
 def stage_hwdata(rootfs: Path) -> None:

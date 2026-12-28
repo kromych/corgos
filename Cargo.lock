@@ -169,6 +169,7 @@ dependencies = [
  "corgos_git",
  "corgos_net",
  "corgos_pkg",
+ "corgos_rtc",
  "ini_file",
  "libcorgo",
  "libposix",
@@ -276,6 +277,17 @@ dependencies = [
  "miniz_oxide",
  "ruzstd",
  "sha2",
+]
+
+[[package]]
+name = "corgos_rtc"
+version = "0.2.6"
+dependencies = [
+ "base64ct",
+ "corgos_sha1",
+ "hmac",
+ "serde_json",
+ "sha1",
 ]
 
 [[package]]

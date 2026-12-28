@@ -337,6 +337,7 @@ corgos_gfx.workspace = true
 corgos_git.workspace = true
 corgos_net = { path = "../../net" }
 corgos_pkg.workspace = true
+corgos_rtc = { path = "../../rtc" }
 ini_file.workspace = true
 libcorgo = { path = "../libcorgo" }
 libposix = { path = "../libposix" }
