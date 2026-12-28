@@ -414,12 +414,13 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true", help="Reuse already-built target binaries")
     ap.add_argument("--kvm", action="store_true", help="Enable KVM acceleration (Linux host)")
     args = ap.parse_args()
+    firmware = wifi_firmware.files()
     inspect_wifi = []
-    for name in wifi_firmware.FILES:
+    for name in firmware:
         inspect_wifi.extend([f"stat /lib/firmware/{name}", f"pkgget --sha256-file /lib/firmware/{name}"])
 
     def check_wifi(log: str) -> None:
-        for name, (_, digest) in wifi_firmware.FILES.items():
+        for name, (_, digest) in firmware.items():
             path = f"/lib/firmware/{name}"
             if f"{digest}  {path} " not in log or not re.search(
                 rf"path={re.escape(path)} ino=\d+ mode=0o100644 uid=0 gid=0 ", log
