@@ -5,6 +5,7 @@ use corgos_git::PackWriter;
 #[derive(Default)]
 struct Session {
     v2: bool,
+    collide: bool,
     exchanges: Vec<String>,
     truncate: bool,
     cut_at: Option<usize>,
@@ -133,6 +134,22 @@ impl Transport for Server {
         limit: usize,
         write: &mut PackWriter<'_>,
     ) -> Result<()> {
+        if self.1.collide {
+            if self.1.exchanges.len() == 2 {
+                // Reserve the final deferred path before delivering its blob.
+                fs::write(self.0.path.join("collision/a8191"), b"existing").unwrap();
+            } else if self.1.exchanges.len() == 3 {
+                // A failure may race with the next request. The writer must
+                // interrupt a progress-only stream without waiting for EOF.
+                write(b"000dpackfile\n")?;
+                let start = std::time::Instant::now();
+                while start.elapsed().as_secs() < 5 {
+                    write(b"0006\x02x")?;
+                    std::thread::yield_now();
+                }
+                panic!("failed writer did not interrupt the stream");
+            }
+        }
         let mut data = self.exchange(url, service, req, limit)?;
         if let Some(rewrite) = self.1.rewrite {
             rewrite(&mut data);
@@ -444,6 +461,14 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
     assert_eq!(fs::read(cut.join("a8189")).unwrap(), b"first");
     assert_eq!(fs::metadata(cut.join("a8190")).unwrap().len(), 4 << 20);
     assert_eq!(fs::read(cut.join("a8191")).unwrap(), b"first");
+    server.1.exchanges.clear();
+    server.1.collide = true;
+    assert_eq!(
+        server.run(&["clone", "--filter=blob:none", HTTPS, "collision"]),
+        Err(Error::Exists)
+    );
+    let collision = server.0.path.join("collision");
+    assert_eq!(fs::read(collision.join("a8191")).unwrap(), b"existing");
     for name in [
         "b0",
         "b1",
@@ -452,6 +477,7 @@ fn filtered_checkout_reuses_an_earlier_batch_and_joins_on_late_transfer_failure(
         ".git/refs/heads/main",
         ".git/objects/pack/corgit-incoming.lock",
     ] {
+        assert!(!collision.join(name).exists(), "{name}");
         assert!(!cut.join(name).exists(), "{name}");
     }
 }

@@ -207,10 +207,10 @@ impl<'a> Tail<'a> {
         &mut self,
         fs: &impl Fs,
         stats: &mut index::Stats<'a>,
-        next: impl FnOnce() -> Result<T>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     ) -> Result<T> {
         if self.files.is_empty() {
-            return next();
+            return next(&|| false);
         }
         let (result, stamps) = fs.checkout_during(&self.files, next)?;
         if stamps.len() != self.files.len() {
@@ -243,7 +243,7 @@ impl<'a> CheckoutFile<'a> {
     }
 }
 
-type Fetch<'a, R> = dyn FnMut(&mut R, &[Oid]) -> Result<Ready> + 'a;
+type Fetch<'a, R> = dyn FnMut(&mut R, &[Oid], &dyn Fn() -> bool) -> Result<Ready> + 'a;
 
 impl<F: Fs> Repository<'_, F> {
     pub(crate) fn checkout(&mut self, dest: &str, id: Oid) -> Result<()> {
@@ -308,7 +308,9 @@ impl<F: Fs> Repository<'_, F> {
                             .collect();
                         if !ids.is_empty() {
                             drop(ready);
-                            ready = tail.finish(self.fs, &mut stats, || request(self, &ids))?;
+                            ready = tail.finish(self.fs, &mut stats, |failed| {
+                                request(self, &ids, failed)
+                            })?;
                             let pack = ready.pack.ok_or(Error::Invalid("missing tip pack"))?;
                             for id in ids {
                                 source.insert(id, Some(pack));

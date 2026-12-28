@@ -218,6 +218,11 @@ pub trait PackProducer {
 }
 
 pub trait PackConsumer {
+    /// A nonblocking failure hint. Even a forked sibling may check this
+    /// flag, so only the owner may reap the child via available().
+    fn failed(&self) -> bool {
+        false
+    }
     /// Wait for the target byte count or a final result. The flag means
     /// the transfer has finished successfully. Failure returns an error.
     fn available(&self, target: usize) -> Result<(usize, bool)>;
@@ -334,11 +339,13 @@ pub trait Fs {
     }
     /// Write the verified tail of a filtered checkout and run the next
     /// transfer. An adapter may overlap these operations but must finish
-    /// all accepted writes, including on transfer failure.
+    /// all accepted writes, including on transfer failure. The transfer
+    /// polls the supplied writer failure flag between network reads. The
+    /// owner always joins the writer and returns its specific error.
     fn checkout_during<T>(
         &self,
         files: &[CheckoutFile<'_>],
-        next: impl FnOnce() -> Result<T>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     ) -> Result<(T, CheckoutStamps)>
     where
         Self: Sized,
@@ -346,7 +353,7 @@ pub trait Fs {
         for file in files {
             self.create(&file.path, &file.data, file.executable)?;
         }
-        Ok((next()?, alloc::vec![None; files.len()]))
+        Ok((next(&|| false)?, alloc::vec![None; files.len()]))
     }
     /// Atomic same-directory rename. Return Unsupported if unavailable.
     /// A copy followed by unlink would expose a partial reference.

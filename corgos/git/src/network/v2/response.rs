@@ -15,7 +15,7 @@ enum Section {
 }
 
 pub(super) struct Decoder<'a> {
-    selection: &'a Selection,
+    selection: &'a Selection<'a>,
     uris: bool,
     sideband_all: bool,
     section: Section,

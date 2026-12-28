@@ -216,7 +216,7 @@ pub(super) fn list(
 /// by the existing checked importer. This wrapper never offers a local base.
 pub(super) struct Reply<'a, T> {
     peer: &'a mut T,
-    selection: &'a Selection,
+    selection: &'a Selection<'a>,
     uris: bool,
     sideband_all: bool,
 }
@@ -299,14 +299,26 @@ impl<T: Transport> Transport for Reply<'_, T> {
         let wire_limit = limit
             .saturating_add(limit / 16)
             .saturating_add(MAX_ADVERTISEMENT);
+        // Stop at the next transport callback even if the server only
+        // sends progress packets. The checkout owner joins the writer
+        // before reporting its underlying filesystem error.
+        let check_writer = || {
+            if self.selection.writer_failed.is_some_and(|failed| failed()) {
+                return Err(Error::IoDuring("writing verified checkout files"));
+            }
+            Ok(())
+        };
+        check_writer()?;
         self.peer.protocol_v2(true);
         let result = self
             .peer
             .exchange_stream(url, service, request, wire_limit, &mut |bytes| {
+                check_writer()?;
                 decoder.push(bytes, &mut output)
             });
         self.peer.protocol_v2(false);
         result?;
+        check_writer()?;
         decoder.finish()
     }
 

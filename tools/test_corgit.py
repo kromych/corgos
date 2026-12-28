@@ -162,7 +162,9 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
         # IDs exercise deduplication without producing a large test pack.
         rows = bytearray()
         for name, payload, names in (
-            ("shared", b"shared data\n", [f"d{i // 128:02}/f{i:04}" for i in range(8192)]),
+            ("shared", b"shared data\n", [f"d{i // 128:02}/f{i:04}" for i in range(8192) if i != 8065]),
+            # The compressed pack fits a 1 MiB limit but this deferred file does not.
+            ("expanded", bytes((1 << 20) + 1), ["d63/f8065"]),
             ("last", b"last file\n", ["last"]),
         ):
             (repo / name).write_bytes(payload)
@@ -173,7 +175,9 @@ def fixture(work, arch, server, self_clone, linux, large=False, parallel=False, 
                        input=bytes(rows), check=True)
         git("commit", "-qm", "Two checkout batches")
         run.mkext2.build_ext2_image(root, work / f"disk-{arch}.img", size_mib=512)
-        return "checkout", git("rev-parse", "HEAD").strip(), {"tree": git("write-tree").strip()}
+        return "checkout", git("rev-parse", "HEAD").strip(), {
+            "tree": git("write-tree").strip(), "expanded": git("hash-object", "expanded").strip(),
+        }
     if parallel:
         server.workers = workers.prepare(repo, env)
         return None, server.workers[0], server.workers
@@ -376,8 +380,22 @@ def exercise(proc, server, expected, head, samples, linux_disk=None, large=False
             # Confirm data around the worker boundary and the final file.
             for path in ("d00/f0000", "d62/f8063", "d63/f8064", "d63/f8191"):
                 assert b"shared data" in command(f"cat {name}/{path}")
+            assert samples["expanded"] in command(f"corgit hash-object {name}/d63/f8065")
             assert b"last file" in command(f"cat {name}/last")
             print(f"Verified {name} checkout and Git tree across 8193 paths", flush=True)
+        assert b"CHANGED" in command("sudo ulimit -U corgi -m 768 -f 1 && echo CHANGED")
+        lines = command(f"corgit clone --depth=1 --filter=blob:none {url}/v2.git capped || echo FAILED",
+                        timeout=600)
+        assert b"FAILED" in lines and b"1 MiB file size limit" in b"\n".join(lines), lines[-12:]
+        assert b"Writing verified files during fetch" in b"\n".join(lines)
+        assert b"shared data" in command("cat capped/d63/f8064")
+        for path in ("d63/f8065", "d63/f8066", "last", ".git/HEAD", ".git/index",
+                     ".git/refs/heads/main", ".git/objects/pack/corgit-incoming.lock"):
+            assert b"LEAK" not in command(f"ls capped/{path} && echo LEAK"), path
+        processes = command("sudo ps")
+        assert any(b"PPID" in line for line in processes), processes
+        assert not any(b"/bin/corgit" in line for line in processes), processes
+        print("Verified checkout worker file limit, cleanup and unpublished index and refs", flush=True)
         return
     if expected is None:
         return workers.check(command, url, samples)
@@ -681,7 +699,8 @@ def main():
                     disk = work / f"disk-{args.arch}.img" if args.linux_pair else None
                     exercise(proc, server, expected, head, samples, disk, args.large, static_blob)
                     if args.checkout:
-                        assert len(server.v2_fetches) == 6
+                        # A fast writer failure can cancel before the last request starts.
+                        assert len(server.v2_fetches) in (8, 9)
                     if not samples:
                         assert server.offsets == [0, len(server.static[1]) // 2], server.offsets
                         initial, blobs = server.v2_fetches

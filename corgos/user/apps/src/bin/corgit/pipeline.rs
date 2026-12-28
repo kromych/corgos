@@ -35,10 +35,14 @@ const TOO_LARGE: u8 = 6;
 const RESPONSE_LIMIT: u8 = 7;
 const DIAGNOSTIC: u8 = 8;
 const IO: u8 = 9;
+const EXISTS: u8 = 10;
+const NOT_FOUND: u8 = 11;
 
 impl Shared {
     fn failure(&self, error: Error) -> u8 {
         match error {
+            Error::Exists => EXISTS,
+            Error::NotFound => NOT_FOUND,
             Error::NoSpace => NO_SPACE,
             Error::Quota => QUOTA,
             Error::FileSizeLimit(limit) => {
@@ -70,6 +74,8 @@ impl Shared {
     fn result(&self) -> Result<(usize, bool)> {
         match self.complete.load(Ordering::Acquire) {
             SUCCESS => Ok((self.written.load(Ordering::Relaxed), true)),
+            EXISTS => Err(Error::Exists),
+            NOT_FOUND => Err(Error::NotFound),
             NO_SPACE => Err(Error::NoSpace),
             QUOTA => Err(Error::Quota),
             FILE_LIMIT => Err(Error::FileSizeLimit(self.argument.load(Ordering::Relaxed))),
@@ -158,6 +164,16 @@ impl Scanner {
 }
 
 impl PackConsumer for Scanner {
+    fn failed(&self) -> bool {
+        // The next pack's receiver may have forked. It can read this
+        // page but has no authority to wait for or signal its sibling.
+        match self.shared.complete.load(Ordering::Acquire) {
+            PENDING => sys::clock_ns() >= self.deadline,
+            SUCCESS => false,
+            _ => true,
+        }
+    }
+
     fn available(&self, target: usize) -> Result<(usize, bool)> {
         let mut check = 0;
         loop {
@@ -211,7 +227,7 @@ pub(super) fn split() -> Option<PackSplit> {
 pub(super) fn write_during<T>(
     count: usize,
     write: impl FnOnce(Option<&dyn PackProducer>) -> Result<()>,
-    next: impl FnOnce() -> Result<T>,
+    next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     started: impl FnOnce(),
 ) -> Result<T> {
     // Do not spend the last process slot on a small write. The next
@@ -224,7 +240,7 @@ pub(super) fn write_during<T>(
         }
         Some(PackSplit::Scanning(worker)) => {
             started();
-            let result = next();
+            let result = next(&|| worker.failed());
             // Reap on both success and error, so no more files can appear
             // after the owner reports a failed transfer.
             match worker.available(usize::MAX) {
@@ -235,7 +251,7 @@ pub(super) fn write_during<T>(
         }
         None => {
             write(None)?;
-            next()
+            next(&|| false)
         }
     }
 }

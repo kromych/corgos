@@ -404,7 +404,7 @@ impl Fs for Local {
     fn checkout_during<T>(
         &self,
         files: &[corgos_git::CheckoutFile<'_>],
-        next: impl FnOnce() -> Result<T>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     ) -> Result<(T, corgos_git::CheckoutStamps)> {
         // The parent retains the mount anchor and the only checkout index.
         // A complete tail fits one normal sync group. Flush the final file

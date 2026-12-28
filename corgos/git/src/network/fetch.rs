@@ -19,7 +19,7 @@ use core::cell::RefCell;
 /// A fresh response owns its shallow boundary and URI list. They are populated
 /// by the streaming decoder and consumed only after the final flush packet.
 #[derive(Default)]
-pub(crate) struct Selection {
+pub(crate) struct Selection<'a> {
     pub(crate) depth: Option<u32>,
     pub(crate) blobs_omitted: bool,
     pub(crate) shallow: RefCell<BTreeSet<Oid>>,
@@ -28,6 +28,7 @@ pub(crate) struct Selection {
     pub(crate) packs: RefCell<Vec<(Oid, String)>>,
     checkout: Option<RefCell<Ready>>,
     tip_batch: bool,
+    pub(super) writer_failed: Option<&'a dyn Fn() -> bool>,
 }
 
 const MISSING: Error = Error::Invalid("incomplete remote object graph");
@@ -174,7 +175,7 @@ struct Download<'a> {
     pending: Vec<(Oid, Option<Kind>)>,
     url: &'a str,
     request: &'a [u8],
-    selection: &'a Selection,
+    selection: &'a Selection<'a>,
 }
 
 fn import(
@@ -290,10 +291,12 @@ fn tip_blobs(
     batch: &[Oid],
     url: &str,
     peer: &mut impl Transport,
+    writer_failed: &dyn Fn() -> bool,
 ) -> Result<Ready> {
     let selection = Selection {
         checkout: Some(RefCell::default()),
         tip_batch: true,
+        writer_failed: Some(writer_failed),
         ..Selection::default()
     };
     receive_v2(
@@ -439,7 +442,7 @@ pub(super) fn clone(
                     path,
                     id,
                     Ready::default(),
-                    Some(&mut |repo, ids| tip_blobs(repo, ids, url, peer)),
+                    Some(&mut |repo, ids, failed| tip_blobs(repo, ids, url, peer, failed)),
                 )?;
             } else {
                 let ready = selection.checkout.as_ref().unwrap().take();

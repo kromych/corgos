@@ -243,6 +243,8 @@ A working clone can reuse up to 8,192 blobs decoded while indexing and resolving
 
 With `--filter=blob:none`, Corgit verifies the checkout tree once and requests missing blobs in batches grouped by checkout path. Each batch can go to disk as soon as its pack passes verification. While the next pack arrives, a worker can write the last regular files of a verified batch. The limit is 128 files or 4 MiB, whichever comes first. CorgOS falls back to serial writes for small groups or if a worker is unavailable. If a later batch fails, an incomplete directory may contain files from earlier verified batches. Corgit publishes the checkout index and refs only after all batches succeed.
 
+If the checkout writer reports a failure, Corgit stops the next fetch before sending it or when the next response bytes arrive. A blocked network read still uses the transport timeout. Corgit waits for the writer to exit and reports its filesystem error.
+
 Each stage appears as it starts. One line updates about once a second with transfer speed and bytes received, then object or file counts during indexing, delta resolution and checkout. Stages lasting at least a second leave their elapsed time in the terminal. Redirecting standard output or standard error disables the progress display.
 
 The `git-upload-pack` response for a clone or fetch has a one-hour deadline. A push has a five-minute exchange deadline. CorgOS allows two minutes between HTTPS pack reads so the server can prepare a large history. Other socket waits use 15 seconds and discovery has a 45-second deadline. The host stops an idle helper after five minutes. A failed transfer can leave unreferenced objects or an incomplete destination. Verify the remote tip before retrying an interrupted push.
@@ -268,7 +270,7 @@ The SSH guest test sets the OpenSSH `RekeyLimit` to 256 KiB for the default clon
 
 The `--workers` test builds a pack with thousands of independent deltas. It compares both the parallel and low-memory serial indexes byte for byte with Git. It also checks that a file limit, a malformed record and a missing protocol flush leave no worker, staging lock or published HEAD.
 
-The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree and file contents on both sides of the worker boundary, then repeats with a 128 MiB memory limit to verify the serial path.
+The `--checkout` test clones 8,193 paths as `corgi` over loopback HTTPS. It checks the Git tree and file contents on both sides of the worker boundary, then repeats with a 128 MiB memory limit to verify the serial path. A third clone hits a 1 MiB file size limit in the writer. It must report the limit and leave no worker, partial file, staging lock, index or published ref.
 
 ### Cloning CorgOS
 

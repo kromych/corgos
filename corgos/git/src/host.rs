@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, RecvTimeoutError},
         Arc, OnceLock,
     },
@@ -311,7 +312,7 @@ impl Fs for Host {
     fn checkout_during<T>(
         &self,
         files: &[corgos_git::CheckoutFile<'_>],
-        next: impl FnOnce() -> Result<T>,
+        next: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
     ) -> Result<(T, corgos_git::CheckoutStamps)> {
         // One short batch, one worker. The ordinary checkout already
         // owns its flush pool and the next pack can start delta workers.
@@ -321,12 +322,15 @@ impl Fs for Host {
                 .map(|f| write_synced(&f.path, &f.data, f.executable))
                 .collect()
         };
+        let failed = AtomicBool::new(false);
         thread::scope(|scope| {
-            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, write) else {
+            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || {
+                write().inspect_err(|_| failed.store(true, Ordering::Release))
+            }) else {
                 let stamps = write()?;
-                return Ok((next()?, stamps));
+                return Ok((next(&|| false)?, stamps));
             };
-            let result = next();
+            let result = next(&|| failed.load(Ordering::Acquire));
             let stamps = worker.join().map_err(|_| Error::Io)??;
             Ok((result?, stamps))
         })
