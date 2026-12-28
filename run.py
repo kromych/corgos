@@ -119,6 +119,7 @@ APPS = [
     "e2fsck",
     "mkfs",
     "btop",
+    "btctl",
     "screensaver",
     "desktop",
     "screenshot",
