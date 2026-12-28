@@ -153,6 +153,22 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if subprocess.check_output([*ssh, "-T", "root@127.0.0.1", "less"], input=raw, timeout=30) != raw:
         raise RuntimeError("non-interactive pager changed input bytes")
     print("SSH without a PTY streamed the boot log and passed binary input unchanged")
+    # Hold the local reader until both the SSH channel window and the
+    # guest's stdout pipe can fill. A successful exit alone misses a short write.
+    binary = next((work / "target").glob("rootfs-*/bin/corgit")).read_bytes()
+    with subprocess.Popen(
+        [*ssh, "-T", "root@127.0.0.1", "cat /bin/corgit /bin/corgit"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    ) as sender:
+        try:
+            time.sleep(1)
+            received, _ = sender.communicate(timeout=90)
+        finally:
+            if sender.poll() is None:
+                sender.kill()
+        if sender.returncode or received != binary * 2:
+            raise RuntimeError(f"SSH cat returned {len(received)} of {2 * len(binary)} expected bytes")
+    print("SSH cat preserved both binaries through a stalled reader")
     # The SFTP subsystem shares channel setup, but its streams must stay binary.
     version = subprocess.check_output(
         [*ssh, "-T", "-s", "root@127.0.0.1", "sftp"],
