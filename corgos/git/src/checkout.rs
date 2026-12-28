@@ -15,15 +15,9 @@ use alloc::{
     vec::Vec,
 };
 
-// On CorgOS the index and workers also have to fit the per-user limit.
-const HOST: bool = cfg!(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        any(target_env = "gnu", target_env = "musl")
-    )
-));
-const MAX_BYTES: usize = if HOST { 32 << 20 } else { 8 << 20 };
+// Leave room for the active pack decoder and writer. A filtered clone
+// can process many batches on different allocator arenas.
+const MAX_BYTES: usize = 8 << 20;
 pub(crate) const MAX_BLOBS: usize = 8192;
 const READ_BATCH: usize = 256;
 
@@ -329,7 +323,7 @@ impl<F: Fs> Repository<'_, F> {
                         paths
                             .clone()
                             .rev()
-                            .take(if HOST { 256 } else { 128 })
+                            .take(128)
                             .take_while(|(_, mode, _)| matches!(mode, 0o100644 | 0o100755))
                             .count()
                     } else {

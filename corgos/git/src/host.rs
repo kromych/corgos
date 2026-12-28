@@ -262,11 +262,7 @@ impl Fs for Host {
             let mut result = populate(&mut |path, data, exec| {
                 count += 1;
                 if count <= WORKERS {
-                    return write_file(path, data, exec, |file| {
-                        let stamp = file.metadata().ok().and_then(stat_words);
-                        file.sync_all().map_err(err)?;
-                        Ok(stamp)
-                    });
+                    return write_synced(path, data, exec);
                 }
                 while workers.len() < WORKERS {
                     let (send, recv) = sync_channel::<File>(1);
@@ -317,15 +313,13 @@ impl Fs for Host {
         files: &[corgos_git::CheckoutFile<'_>],
         next: impl FnOnce() -> Result<T>,
     ) -> Result<(T, corgos_git::CheckoutStamps)> {
-        // Files are immutable, verified, regular and in a fresh worktree.
-        // Keep the transport and pack installer on the calling thread.
-        let write = || {
-            self.checkout_with_stats("", |create| {
-                files
-                    .iter()
-                    .map(|f| create(&f.path, &f.data, f.executable))
-                    .collect()
-            })
+        // One short batch, one worker. The ordinary checkout already
+        // owns its flush pool and the next pack can start delta workers.
+        let write = || -> Result<corgos_git::CheckoutStamps> {
+            files
+                .iter()
+                .map(|f| write_synced(&f.path, &f.data, f.executable))
+                .collect()
         };
         thread::scope(|scope| {
             let Ok(worker) = thread::Builder::new().spawn_scoped(scope, write) else {
@@ -407,6 +401,14 @@ fn stat_words(m: fs::Metadata) -> Option<[u32; 10]> {
         m.gid(),
         m.len() as u32,
     ])
+}
+
+fn write_synced(path: &str, data: &[u8], executable: bool) -> Result<Option<[u32; 10]>> {
+    write_file(path, data, executable, |file| {
+        let stamp = file.metadata().ok().and_then(stat_words);
+        file.sync_all().map_err(err)?;
+        Ok(stamp)
+    })
 }
 
 fn write_file<T>(
