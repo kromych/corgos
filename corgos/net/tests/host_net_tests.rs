@@ -2225,25 +2225,58 @@ fn http_request_headers_stay_on_origin() {
     }
 }
 
+use corgos_net::http::{HttpConnector, HttpError, HttpStream};
+
+struct Peer<'a>(&'a [u8]);
+impl HttpConnector for Peer<'_> {
+    type Stream = Self;
+    fn connect(&mut self, _: &str, _: u16) -> Result<Self, HttpError> {
+        Ok(Self(self.0))
+    }
+}
+impl HttpStream for Peer<'_> {
+    fn write_all(&mut self, _: &[u8]) -> Result<(), HttpError> {
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        let len = buf.len().min(256);
+        std::io::Read::read(&mut self.0, &mut buf[..len]).map_err(|_| HttpError::IoError)
+    }
+}
+
+#[test]
+fn http_range_validates_the_entire_remainder_and_chunk_terminator() {
+    use corgos_net::http::{http_get_stream_with_range, parse_url};
+
+    let url = "http://mirror.test?file=/a#part";
+    let parsed = parse_url(url).unwrap();
+    assert_eq!((parsed.host.as_str(), parsed.path.as_str()), ("mirror.test", "/?file=/a"));
+
+    let get = |range: &str, headers: &str, body: &str| {
+        let reply = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}\r\n{headers}\r\n{body}");
+        let mut data = Vec::new();
+        http_get_stream_with_range(
+            &mut Peer(reply.as_bytes()), url, 0, 10, |_, _, _| Ok(()),
+            |chunk| { data.extend_from_slice(chunk); Ok(()) },
+        ).map(|meta| (data, meta.content_length))
+    };
+    let range = "10-12/13";
+    let chunks = "Transfer-Encoding: chunked\r\n";
+    for bad in ["10-11/13", "10-13/13", "10-x/13", "10-9/10", "10-18446744073709551615/0"] {
+        assert_eq!(get(bad, "", "abc"), Err(HttpError::BadResponse));
+    }
+    assert_eq!(get(range, "Content-Length: 2\r\n", "ab"), Err(HttpError::BadResponse));
+    assert_eq!(get(range, "", "ab"), Err(HttpError::IoError));
+    assert_eq!(get(range, "", "abcd"), Err(HttpError::BadResponse));
+    assert_eq!(get(range, chunks, "3\r\nabc\r\n0\r\n"), Err(HttpError::BadResponse));
+    assert_eq!(get(range, chunks, "3\r\nabc\r\n0\r\nX-Id: 1\r\n\r\n"), Ok((b"abc".to_vec(), Some(13))));
+    let large = format!("X-Head: {}\r\n", "x".repeat(65520));
+    assert_eq!(get(range, &large, "abc"), Err(HttpError::BadResponse));
+}
+
 #[test]
 fn streaming_post_acknowledgements_are_complete_and_bounded() {
-    use corgos_net::http::{http_post_stream_with_store, HttpConnector, HttpError, HttpStream};
-    struct Peer<'a>(&'a [u8]);
-    impl HttpConnector for Peer<'_> {
-        type Stream = Self;
-        fn connect(&mut self, _: &str, _: u16) -> Result<Self, HttpError> {
-            Ok(Self(self.0))
-        }
-    }
-    impl HttpStream for Peer<'_> {
-        fn write_all(&mut self, _: &[u8]) -> Result<(), HttpError> {
-            Ok(())
-        }
-        fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-            let len = buf.len().min(256);
-            std::io::Read::read(&mut self.0, &mut buf[..len]).map_err(|_| HttpError::IoError)
-        }
-    }
+    use corgos_net::http::http_post_stream_with_store;
     let post = |headers: &str, body: &str| {
         let reply = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
         http_post_stream_with_store(&mut Peer(reply.as_bytes()), "http://peer/ul/0", 0, None, 1, |_| Ok(1))

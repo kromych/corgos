@@ -1277,28 +1277,14 @@ impl VtChannel {
     fn satisfy_readers(&mut self, scratch_va: u64) {
         while !self.ready_rx.is_empty() && !self.pending_reads.is_empty() {
             let pr = self.pending_reads.pop_front().unwrap();
-            let take = pr.max_len.min(self.ready_rx.len()).min(4096);
+            let got = corgos_servers::posix_state::read_queue_to_shm(
+                &mut self.ready_rx, pr.max_len.min(4096), pr.shm_cap, scratch_va,
+            );
             if pr.shm_cap != 0 {
-                if sys::vm_map(
-                    CAP_SELF_ASPACE,
-                    pr.shm_cap,
-                    scratch_va,
-                    VmPerms::READ | VmPerms::WRITE,
-                    1,
-                )
-                .is_ok()
-                {
-                    // SAFETY: `scratch_va` maps `pr.shm_cap` RW for 4096 bytes (`take <= 4096`).
-                    let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, take) };
-                    for slot in dst.iter_mut() {
-                        *slot = self.ready_rx.pop_front().unwrap_or(0);
-                    }
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
-                }
                 let _ = sys::cap_delete(pr.shm_cap);
             }
             let mut reply = IpcMsg::default();
-            reply.words[0] = take as u64;
+            reply.words[0] = got as u64;
             let _ = sys::ipc_reply(pr.reply_cap, &reply);
         }
     }
@@ -1680,15 +1666,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let len = ((msg.words[0] & 0xFFFF) as usize).min(4096);
                     let vt = ((msg.words[0] >> 16) as usize).min(NUM_VTS - 1);
                     let mirror_debug = !is_fb && !hw_present;
-                    if msg.cap_count > 0 && len > 0 {
+                    let mut written = len as i64;
+                    if msg.cap_count > 0 {
                         let shm = msg.caps[0];
-                        if sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
+                        if len > 0 && sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ, 1).is_ok() {
                             // SAFETY: `scratch_va` maps `shm` readable for 4096 bytes (`len <= 4096`).
                             let src = unsafe {
                                 core::slice::from_raw_parts(scratch_va as *const u8, len)
                             };
                             mux.write_vt(vt, src, mirror_debug);
                             let _ = sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, 1);
+                        } else if len > 0 {
+                            written = -corgos_abi::posix::EFAULT as i64;
                         }
                         let _ = sys::cap_delete(shm);
                     } else if len > 0 && len <= 40 {
@@ -1699,10 +1688,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 .copy_from_slice(&msg.words[w + 1].to_le_bytes());
                         }
                         mux.write_vt(vt, &inline[..len], mirror_debug);
+                    } else if len > 0 {
+                        written = -corgos_abi::posix::EFAULT as i64;
                     }
-                    tx_dirty = true;
+                    tx_dirty |= written > 0;
                     let mut reply = IpcMsg::default();
-                    reply.words[0] = len as u64;
+                    reply.words[0] = written as u64;
                     let _ = sys::ipc_reply(reply_cap, &reply);
                 } else if op == PosixOp::SerialRead as u64 {
                     let max_len = (msg.words[0] as usize).min(4096);
@@ -1710,12 +1701,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
                     let shm_cap = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
                     let watch = IdleWatch::decode(&msg);
-                    if nonblock && (mux.vts[vt].ready_rx.is_empty() || mux.lock.interrupted(vt, watch)) {
+                    if max_len == 0 || nonblock && (mux.vts[vt].ready_rx.is_empty() || mux.lock.interrupted(vt, watch)) {
                         if shm_cap != 0 {
                             let _ = sys::cap_delete(shm_cap);
                         }
                         let mut reply = IpcMsg::default();
-                        reply.words[0] = (-corgos_abi::posix::EAGAIN as i64) as u64;
+                        reply.words[0] = if max_len == 0 { 0 } else { (-corgos_abi::posix::EAGAIN as i64) as u64 };
                         let _ = sys::ipc_reply(reply_cap, &reply);
                     } else {
                         mux.vts[vt].pending_reads.push_back(PendingRead {

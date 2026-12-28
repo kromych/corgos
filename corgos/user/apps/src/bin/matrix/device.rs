@@ -19,7 +19,8 @@ Verify only after independently comparing the peer's fingerprints.
 Join-secure requires one verified Element peer in an encrypted room.
 Start-secure and wait-secure require two room members and one verified peer device.
 C then Y shares MJPEG camera video for up to 60 s. C stops it.
-M requests half-duplex mic for up to 60 s. Enter seriald's fresh four-digit code.
+M requests full-duplex voice for up to 60 s. Enter seriald's fresh four-digit code.
+Use headphones to prevent echo.
 M again mutes and releases the mic.";
 
 const LOGIN: &str = "/_matrix/client/v3/login";

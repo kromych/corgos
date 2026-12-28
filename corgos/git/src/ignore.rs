@@ -16,8 +16,13 @@ struct Rules {
 
 impl Rules {
     fn append(&mut self, base: &str, data: &[u8]) -> Result<()> {
-        for line in text(data)?.lines() {
-            let line = line.trim_end_matches(' ');
+        for line in text(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data))?.lines() {
+            // The first trailing space is literal after an odd run of
+            // escapes. Keep it for glob() to consume along with the slash.
+            let trimmed = line.trim_end_matches(' ');
+            let escaped = trimmed.len() < line.len()
+                && trimmed.bytes().rev().take_while(|&b| b == b'\\').count() % 2 != 0;
+            let line = &line[..trimmed.len() + usize::from(escaped)];
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }

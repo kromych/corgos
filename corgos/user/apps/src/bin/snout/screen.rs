@@ -229,7 +229,7 @@ impl Screen {
             }
             if pic.is_none() {
                 let label = if secure.is_some_and(|c| c.mic) {
-                    "Audio only    Speaker paused"
+                    "Audio only    Full duplex"
                 } else {
                     "Audio only"
                 };

@@ -1,5 +1,6 @@
 //! Local preview using the same authorized, finite captures as --capture.
 use super::screen;
+use corgos_net::matrix::consent::CallKey;
 pub(super) use super::screen::View;
 use super::{
     photo::{Format, Photo},
@@ -39,6 +40,10 @@ pub(super) enum Exit {
 }
 
 pub(super) fn key(ms: i32) -> Result<Option<u8>, &'static str> {
+    Ok(call_key(ms, None)?.map(|key| key.command(false)))
+}
+
+pub(super) fn call_key(ms: i32, pending: Option<CallKey>) -> Result<Option<CallKey>, &'static str> {
     let mut fds = [PollFd {
         fd: 0,
         events: POLLIN | POLLHUP,
@@ -49,23 +54,14 @@ pub(super) fn key(ms: i32) -> Result<Option<u8>, &'static str> {
         return Err("console disconnected");
     }
     if n == 0 || fds[0].revents & POLLIN == 0 {
-        return Ok(None);
+        return Ok(pending);
     }
     let mut keys = [0; 64];
     let n = posix::read(0, &mut keys);
     if n <= 0 {
         return Err("cannot read console");
     }
-    let keys = &keys[..n as usize];
-    Ok(Some(
-        if keys == [27] || keys.iter().any(|b| matches!(b, 3 | 4 | b'q' | b'Q')) {
-            b'q'
-        } else if let [k] = keys {
-            k.to_ascii_lowercase()
-        } else {
-            0
-        },
-    ))
+    Ok(Some(CallKey::read(pending, &keys[..n as usize])))
 }
 
 fn input(ms: i32) -> Result<Option<Exit>, &'static str> {

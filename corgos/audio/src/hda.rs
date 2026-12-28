@@ -323,6 +323,15 @@ impl HdaWidgetInfo {
     }
 }
 
+/// Per-widget amplifier controls on the selected path to the DAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdaOutputHop {
+    pub nid: u8,
+    pub connection: u8,
+    pub input_amp: bool,
+    pub output_amp: bool,
+}
+
 /// Discovered analog output route from an Audio Output DAC to a physical Pin Complex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HdaOutputPath {
@@ -331,10 +340,10 @@ pub struct HdaOutputPath {
     pub pin_device: u8,
     pub pin_hp_drive: bool,
     pub pin_has_eapd: bool,
-    pub dac_out_amp_cap: u32,
-    pub pin_out_amp_cap: u32,
-    /// Ordered hops from Pin back to DAC: `(node_nid, selected_conn_index)`.
-    pub hops: Vec<(u8, u8)>,
+    pub dac_out_amp_cap: Option<u32>,
+    pub pin_out_amp_cap: Option<u32>,
+    /// Ordered hops from pin back to DAC.
+    pub hops: Vec<HdaOutputHop>,
 }
 
 /// Resolve all analog Speaker / Headphone / Line-Out paths in an HDA codec widget graph,
@@ -351,10 +360,10 @@ pub fn find_output_paths(widgets: &[HdaWidgetInfo], afg_out_amp_cap: u32) -> Vec
     let mut routes = Vec::new();
     for (_prio, pin) in pins {
         // BFS backwards from `pin.nid` through `conn_list` to find the nearest Audio Output DAC.
-        let mut queue: Vec<(u8, Vec<(u8, u8)>)> = vec![(pin.nid, Vec::new())];
+        let mut queue: Vec<(u8, Vec<HdaOutputHop>)> = vec![(pin.nid, Vec::new())];
         let mut visited: Vec<u8> = vec![pin.nid];
         let mut head = 0usize;
-        let mut found: Option<(u8, Vec<(u8, u8)>)> = None;
+        let mut found: Option<(u8, Vec<HdaOutputHop>)> = None;
 
         while head < queue.len() && found.is_none() {
             let (cur_nid, cur_hops) = queue[head].clone();
@@ -367,7 +376,12 @@ pub fn find_output_paths(widgets: &[HdaWidgetInfo], afg_out_amp_cap: u32) -> Vec
                     continue;
                 }
                 let mut next_hops = cur_hops.clone();
-                next_hops.push((cur_nid, idx as u8));
+                next_hops.push(HdaOutputHop {
+                    nid: cur_nid,
+                    connection: idx as u8,
+                    input_amp: cur_w.has_in_amp(),
+                    output_amp: cur_w.has_out_amp(),
+                });
                 let Some(src_w) = lookup(src_nid) else {
                     continue;
                 };
@@ -383,28 +397,12 @@ pub fn find_output_paths(widgets: &[HdaWidgetInfo], afg_out_amp_cap: u32) -> Vec
         }
 
         if let Some((dac_nid, hops)) = found {
-            let dac_w = lookup(dac_nid);
-            let dac_amp = dac_w
-                .map(|w| {
-                    if w.has_out_amp() {
-                        if w.out_amp_cap != 0 {
-                            w.out_amp_cap
-                        } else {
-                            afg_out_amp_cap
-                        }
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0);
-            let pin_amp = if pin.has_out_amp() {
-                if pin.out_amp_cap != 0 {
-                    pin.out_amp_cap
+            let amp = |w: &HdaWidgetInfo| {
+                w.has_out_amp().then_some(if w.out_amp_cap != 0 {
+                    w.out_amp_cap
                 } else {
                     afg_out_amp_cap
-                }
-            } else {
-                0
+                })
             };
             routes.push(HdaOutputPath {
                 dac_nid,
@@ -412,8 +410,8 @@ pub fn find_output_paths(widgets: &[HdaWidgetInfo], afg_out_amp_cap: u32) -> Vec
                 pin_device: pin.pin_default_device(),
                 pin_hp_drive: pin.pin_has_hp_drive(),
                 pin_has_eapd: pin.pin_has_eapd(),
-                dac_out_amp_cap: dac_amp,
-                pin_out_amp_cap: pin_amp,
+                dac_out_amp_cap: lookup(dac_nid).and_then(amp),
+                pin_out_amp_cap: amp(pin),
                 hops,
             });
         }
@@ -601,9 +599,22 @@ mod tests {
         assert_eq!(paths[0].pin_nid, 0x14); // Speaker prioritized first
         assert_eq!(paths[0].dac_nid, 0x02);
         assert!(paths[0].pin_has_eapd);
-        assert_eq!(paths[0].hops, vec![(0x14, 0), (0x0C, 0)]);
+        assert_eq!(paths[0].hops, vec![
+            HdaOutputHop { nid: 0x14, connection: 0, input_amp: false, output_amp: true },
+            HdaOutputHop { nid: 0x0C, connection: 0, input_amp: true, output_amp: false },
+        ]);
         assert_eq!(paths[1].pin_nid, 0x21); // Headphone Out second
         assert!(paths[1].pin_hp_drive);
+
+        // A direct output pin with no amp must never overwrite DAC gain.
+        let mut direct = [widgets[0].clone(), widgets[3].clone()];
+        direct[1].conn_list = vec![0x02];
+        direct[1].wcap = 0;
+        direct[1].out_amp_cap = 0;
+        let route = &find_output_paths(&direct, 0x7f00)[0];
+        assert_eq!(route.dac_out_amp_cap, Some(0x5757));
+        assert_eq!(route.pin_out_amp_cap, None);
+        assert!(!route.hops[0].input_amp && !route.hops[0].output_amp);
     }
 
     #[test]

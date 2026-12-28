@@ -544,6 +544,7 @@ impl Rtl8168Hw {
 
     fn pump_tx(&mut self, ring: &NicShmRing) -> bool {
         let mut kicked = false;
+        let mut drained = false;
         loop {
             let idx = self.tx_cur % RING_LEN;
             let desc_ptr = (self.tx_desc_va as *mut RtlDesc).wrapping_add(idx);
@@ -558,6 +559,7 @@ impl Rtl8168Hw {
             let Some(len) = ring.pop_tx(dma_dst) else {
                 break;
             };
+            drained = true;
             if len == 0 || len > 1518 {
                 continue;
             }
@@ -585,7 +587,8 @@ impl Rtl8168Hw {
             fence(Ordering::SeqCst);
             self.w8(REG_TPPOLL, TPPOLL_NPQ);
         }
-        kicked
+        // Rejected oversize frames free slots too.
+        drained && ring.take_tx_blocked()
     }
 }
 
@@ -658,7 +661,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if rx_got {
                     notify = true;
                 }
-                if hw.pump_tx(&ring) && ring.take_tx_blocked() {
+                if hw.pump_tx(&ring) {
                     notify = true;
                 }
                 if isr == 0 && !rx_got {
@@ -671,7 +674,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if hw.drain_rx(&ring) {
                 notify = true;
             }
-            if hw.pump_tx(&ring) && ring.take_tx_blocked() {
+            if hw.pump_tx(&ring) {
                 notify = true;
             }
             if notify {
@@ -679,10 +682,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
 
-        if wait_items[1].triggered_badge != 0
-            && hw.pump_tx(&ring)
-            && ring.take_tx_blocked()
-        {
+        if wait_items[1].triggered_badge != 0 && hw.pump_tx(&ring) {
             let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
         }
     }

@@ -17,147 +17,27 @@
 
 extern crate alloc;
 
+#[path = "bark/sink.rs"]
+mod sink;
+use sink::{AudioSink, Feed};
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_SELF_ASPACE};
-use corgos_abi::ipc::IpcMsg;
 use corgos_abi::posix::{O_RDONLY, S_IFDIR, S_IFMT};
-use corgos_abi::vm::VmPerms;
 use corgos_apps::terminal::Terminal;
 use corgos_audio::mp3::{parse_mp3_metadata, Mp3Metadata, Mp3StreamDecoder};
-use corgos_audio::protocol::{
-    AudioInfo, AUDIO_MAX_IPC_BYTES, AUDIO_OP_ADJUST_VOLUME, AUDIO_OP_CLEAR_QUEUE,
-    AUDIO_OP_GET_INFO, AUDIO_OP_GET_QUEUED, AUDIO_OP_TOGGLE_MUTE, AUDIO_OP_WRITE_PCM,
-};
+use corgos_audio::protocol::{AudioInfo, AUDIO_MAX_IPC_BYTES};
 use corgos_elf_posix::terminal::KeyEvent::*;
-use libcorgo::{heap, sys};
+use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
 const DEFAULT_MUSIC_DIR: &str = "/usr/share/music";
-/// Target ~300 ms buffered in `audiod` @ 48 kHz stereo (`14,400` frames) for zero underruns.
-const TARGET_QUEUED_FRAMES: usize = 14_400;
 
 struct TrackEntry {
     path: String,
     meta: Mp3Metadata,
-}
-
-struct AudioSink {
-    shm_cap: CapId,
-    shm_va: u64,
-    shm_pages: u64,
-}
-
-impl AudioSink {
-    fn new() -> Option<Self> {
-        let pages = AUDIO_MAX_IPC_BYTES.div_ceil(4096);
-        let (shm_cap, _) = sys::frame_alloc(pages).ok()?;
-        let shm_va = heap::reserve_va_range((pages * 4096) as u64);
-        if sys::vm_map(
-            CAP_SELF_ASPACE,
-            shm_cap,
-            shm_va,
-            VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED,
-            pages as u64,
-        )
-        .is_err()
-        {
-            let _ = sys::cap_delete(shm_cap);
-            return None;
-        }
-        Some(Self {
-            shm_cap,
-            shm_va,
-            shm_pages: pages as u64,
-        })
-    }
-
-    fn query_info(&self) -> AudioInfo {
-        let req = IpcMsg {
-            tag: AUDIO_OP_GET_INFO,
-            ..IpcMsg::default()
-        };
-        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
-            .map(|r| AudioInfo::unpack_words(r.words))
-            .unwrap_or_default()
-    }
-
-    fn queued_frames(&self) -> usize {
-        let req = IpcMsg {
-            tag: AUDIO_OP_GET_QUEUED,
-            ..IpcMsg::default()
-        };
-        sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
-            .map(|r| r.words[0] as usize)
-            .unwrap_or(0)
-    }
-
-    fn adjust_volume(&self, delta: i32) {
-        let mut req = IpcMsg {
-            tag: AUDIO_OP_ADJUST_VOLUME,
-            ..IpcMsg::default()
-        };
-        req.words[0] = (delta as i64) as u64;
-        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-    }
-
-    fn toggle_mute(&self) {
-        let req = IpcMsg {
-            tag: AUDIO_OP_TOGGLE_MUTE,
-            ..IpcMsg::default()
-        };
-        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-    }
-
-    fn clear_queue(&self) {
-        let req = IpcMsg {
-            tag: AUDIO_OP_CLEAR_QUEUE,
-            ..IpcMsg::default()
-        };
-        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-    }
-
-    fn write_pcm(&self, pcm: &[u8], sample_rate: u32, channels: u32) -> usize {
-        let mut off = 0usize;
-        while off < pcm.len() {
-            let chunk = (pcm.len() - off).min(AUDIO_MAX_IPC_BYTES);
-            // SAFETY: `self.shm_va` maps `self.shm_pages * 4096 >= chunk` RW bytes exclusively here.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    pcm.as_ptr().add(off),
-                    self.shm_va as *mut u8,
-                    chunk,
-                );
-            }
-            let mut req = IpcMsg {
-                tag: AUDIO_OP_WRITE_PCM,
-                ..IpcMsg::default()
-            };
-            req.words[0] = chunk as u64;
-            req.words[1] = sample_rate as u64;
-            req.words[2] = channels as u64;
-            req.caps[0] = self.shm_cap;
-            req.cap_count = 1;
-            let Ok(rep) = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req) else {
-                break;
-            };
-            let accepted = rep.words[0] as usize;
-            if accepted == 0 {
-                break;
-            }
-            off += accepted;
-        }
-        off
-    }
-}
-
-impl Drop for AudioSink {
-    fn drop(&mut self) {
-        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.shm_va, self.shm_pages);
-        let _ = sys::cap_delete(self.shm_cap);
-    }
 }
 
 fn read_file_bytes(path: &str) -> Option<Vec<u8>> {
@@ -499,7 +379,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
-    let Some(sink) = AudioSink::new() else {
+    let Some(mut sink) = AudioSink::new() else {
         pprintln!("bark: failed to allocate PCM shared memory");
         posix::exit(1);
     };
@@ -510,7 +390,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("bark: failed to open {}", t.path);
             posix::exit(1);
         };
-        let info = sink.query_info();
+        let info = sink.query_info().unwrap_or_default();
         pprintln!(
             "[bark] Playing '{}' ({}) for {}s (vol={}%{})",
             t.meta.title,
@@ -520,17 +400,19 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             if info.muted { " muted" } else { "" }
         );
         let end_ns = sys::clock_ns().saturating_add((secs as u64) * 1_000_000_000);
-        let mut pcm = Vec::with_capacity(AUDIO_MAX_IPC_BYTES);
-        while sys::clock_ns() < end_ns && !dec.is_finished() {
-            if sink.queued_frames() < TARGET_QUEUED_FRAMES {
-                if let Some((sr, ch)) = dec.decode_chunk(&mut pcm, 16_384) {
-                    let _ = sink.write_pcm(&pcm, sr, ch);
-                }
-            } else {
-                posix::nanosleep(25_000_000);
+        let mut sent = false;
+        while sys::clock_ns() < end_ns {
+            match sink.pump(&mut dec) {
+                Feed::Sent => sent = true,
+                Feed::Wait => posix::nanosleep(25_000_000),
+                Feed::End => break,
             }
         }
-        let after = sink.query_info();
+        if !sent {
+            pprintln!("bark: no audio submitted, mixer busy or unavailable");
+            posix::exit(1);
+        }
+        let after = sink.query_info().unwrap_or_default();
         pprintln!(
             "[bark] Done: pos={} played_frames={} irqs={} underruns={}",
             fmt_mmss(dec.position_ms()),
@@ -548,7 +430,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut playing = true;
     let mut repeat = false;
     let mut dec = load_decoder(&tracks[cur_idx].path);
-    let mut pcm = Vec::with_capacity(AUDIO_MAX_IPC_BYTES);
     let mut last_draw_ns = 0u64;
     let mut last_audio = None;
     let mut dirty = true;
@@ -556,26 +437,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     'session: loop {
         if playing {
             if let Some(ref mut d) = dec {
-                if sink.queued_frames() < TARGET_QUEUED_FRAMES {
-                    if let Some((sr, ch)) = d.decode_chunk(&mut pcm, 16_384) {
-                        let _ = sink.write_pcm(&pcm, sr, ch);
-                    } else if d.is_finished() {
-                        if repeat {
-                            d.seek_ms(0);
-                        } else {
-                            cur_idx = (cur_idx + 1) % tracks.len();
-                            sel_idx = cur_idx;
-                            dec = load_decoder(&tracks[cur_idx].path);
-                        }
-                        dirty = true;
+                if matches!(sink.pump(d), Feed::End) {
+                    if repeat {
+                        d.seek_ms(0);
+                    } else {
+                        cur_idx = (cur_idx + 1) % tracks.len();
+                        sel_idx = cur_idx;
+                        dec = load_decoder(&tracks[cur_idx].path);
                     }
+                    dirty = true;
                 }
             }
         }
 
         let now = sys::clock_ns();
         if dirty || now.saturating_sub(last_draw_ns) >= 150_000_000 {
-            let info = sink.query_info();
+            let info = sink.query_info().unwrap_or_default();
             let audio = (info.volume_pct, info.muted, info.hw_present, info.sample_rate);
             if !term.draw(dirty || playing || last_audio != Some(audio), |rows| {
                 render_tui(&tracks, (cur_idx, sel_idx), rows, dec.as_ref(), playing, repeat, info)
@@ -654,15 +531,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     }
                 }
                 Char(b'+' | b'=') => {
-                    sink.adjust_volume(5);
+                    let _ = sink.adjust_volume(5);
                     dirty = true;
                 }
                 Char(b'-' | b'_') => {
-                    sink.adjust_volume(-5);
+                    let _ = sink.adjust_volume(-5);
                     dirty = true;
                 }
                 Char(b'm' | b'M') => {
-                    sink.toggle_mute();
+                    let _ = sink.toggle_mute();
                     dirty = true;
                 }
                 Char(b'r' | b'R') => {

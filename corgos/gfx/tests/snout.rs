@@ -409,7 +409,7 @@ fn matrix_opus_clears_previous_video_and_keeps_capture_status_visible() {
             assert!(
                 s.contains("End-to-end encrypted")
                     && s.contains("MIC ON")
-                    && s.contains("Speaker paused")
+                    && s.contains("Full duplex")
             );
         }
         // A resumed keyframe of the same dimensions and colors still needs

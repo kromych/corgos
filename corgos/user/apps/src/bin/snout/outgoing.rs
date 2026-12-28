@@ -7,7 +7,7 @@ use crate::{capture_error, photo::Photo, screen::Controls};
 use alloc::{vec, vec::Vec};
 use corgos_gfx::picture::Picture;
 use corgos_net::{
-    matrix::consent::{mic_deadline, Camera, MicAction},
+    matrix::consent::{mic_deadline, CallKey, Camera, MicAction},
     snout::MAX_JPEG,
 };
 use corgos_rtc::{encode, opus};
@@ -52,16 +52,19 @@ impl Outgoing {
         Controls {
             chart: self.video.is_some() && self.camera.is_none(),
             camera: self.camera.is_some(),
-            mic: self.voice.as_ref().is_some_and(|v| v.active),
+            mic: self.mic_active(),
             prompt: self.consent.waiting(),
             ready,
             voice: ready && rx.can_speak(),
         }
     }
+    pub(super) fn mic_active(&self) -> bool {
+        self.voice.as_ref().is_some_and(|v| v.active)
+    }
     pub(super) fn prompting(&self) -> bool {
         self.voice.as_ref().is_some_and(|v| !v.active)
     }
-    pub(super) fn silence(&self) -> bool {
+    fn voice_requested(&self) -> bool {
         self.voice.is_some() || self.starting_voice
     }
 
@@ -103,11 +106,12 @@ impl Outgoing {
 
     pub(super) fn input(
         &mut self,
-        key: Option<u8>,
+        key: Option<CallKey>,
         rx: &mut Receiver,
         pipes: &mut Pipes,
     ) -> Result<()> {
         let ms = now();
+        let key = key.map(|k| k.command(self.voice_requested()));
         self.consent.refresh(rx.verified(ms), ms);
         if self.camera.is_some() && !self.consent.allows(rx.verified(ms), ms) {
             self.stop_video(rx, pipes)?;
@@ -117,7 +121,7 @@ impl Outgoing {
                 && rx.can_publish()
                 && rx.can_speak()
                 && (pipes.publisher.is_none() || rx.can_pause());
-            let engaged = self.silence();
+            let engaged = self.voice_requested();
             match self.consent.microphone(engaged, allowed) {
                 MicAction::Ignore => {}
                 MicAction::Mute => self.stop_voice(rx, pipes)?,

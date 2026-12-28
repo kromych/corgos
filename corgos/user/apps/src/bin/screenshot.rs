@@ -15,7 +15,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::cap::{CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
 use corgos_abi::ipc::IpcMsg;
-use corgos_abi::posix::{O_CREAT, O_TRUNC, O_WRONLY};
 use corgos_abi::vm::VmPerms;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
@@ -100,21 +99,7 @@ pub fn capture_to_png_file(source: u64, out_path: &str) -> Result<(u32, u32, usi
     if png.is_empty() {
         return Err("PNG encoding failed");
     }
-    let fd = posix::open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-    if fd < 0 {
-        return Err("failed to open output file");
-    }
-    let mut off = 0usize;
-    while off < png.len() {
-        let chunk = (png.len() - off).min(32768);
-        let w = posix::write(fd, &png[off..off + chunk]);
-        if w <= 0 {
-            let _ = posix::close(fd);
-            return Err("write failed");
-        }
-        off += w as usize;
-    }
-    let _ = posix::close(fd);
+    corgos_apps::blocking_io::save_png(out_path, &png).map_err(|_| "cannot save PNG")?;
     Ok((width, height, png.len()))
 }
 

@@ -303,16 +303,61 @@ impl MmioSpace for SimXps8970DbcHw {
             } else if target == 0 {
                 // `Bulk-OUT` doorbell: host delivers queued USB3 GDB RSP packet into `arena.rx_buf`.
                 if let Some(pkt) = self.host_tx_pending.borrow_mut().pop_front() {
-                    let len = pkt.len().min(512);
+                    let capacity = (arena.out_ring[0].status & 0x1FFFF) as usize;
+                    let len = pkt.len().min(capacity);
                     arena.rx_buf[..len].copy_from_slice(&pkt[..len]);
                     let trb_ptr = &arena.out_ring[0] as *const Trb as u64;
-                    let residual = (512 - len) as u32;
+                    let residual = (capacity - len) as u32;
                     self.emit_event(trb_ptr, 2, residual);
                 }
             }
         }
         let _ = DBC_DCERDP;
     }
+}
+
+#[test]
+fn dbc_flush_retains_unsent_bytes_and_rearms_short_receives() {
+    let mut dma = vec![0u8; DMA_BYTES + 4096];
+    let aligned = (dma.as_mut_ptr() as usize + 4095) & !4095;
+    let hw = SimXps8970DbcHw::new(0x400, aligned);
+    // SAFETY: The zeroed allocation keeps DMA_BYTES alive at this aligned address until drop.
+    let mut dbc = unsafe { XhciDbc::init(&hw, hw.dbc_off, aligned, aligned as u64) };
+    hw.push_host_usb_packet(vec![42]);
+    hw.push_host_usb_packet(vec![17, 23]);
+    let mut transport = XhciDbcTransport::new(&mut dbc, &hw);
+    transport.write_byte(37).unwrap();
+    let ctrl = (hw.dbc_off + DBC_DCCTRL) / 4;
+    hw.regs.borrow_mut()[ctrl] &= !1;
+    assert_eq!(transport.flush(), Err(TransportError));
+    assert!(hw.host_rx_captured.borrow().is_empty());
+    hw.regs.borrow_mut()[ctrl] |= 1;
+    transport.flush().unwrap();
+    assert_eq!(*hw.host_rx_captured.borrow(), [37]);
+    for byte in [42, 17, 23] {
+        assert_eq!(transport.try_read_byte(), Some(byte));
+    }
+    assert_eq!(transport.try_read_byte(), None);
+}
+
+#[test]
+fn dbc_partial_flush_retries_only_the_unsubmitted_suffix() {
+    let mut dma = vec![0u8; DMA_BYTES + 4096];
+    let aligned = (dma.as_mut_ptr() as usize + 4095) & !4095;
+    let hw = SimXps8970DbcHw::new(0x400, aligned);
+    // SAFETY: The zeroed allocation keeps DMA_BYTES alive at this aligned address until drop.
+    let mut dbc = unsafe { XhciDbc::init(&hw, hw.dbc_off, aligned, aligned as u64) };
+    assert_eq!(dbc.write_bytes(&hw, &[0; 4090]), 4090);
+    let mut transport = XhciDbcTransport::new(&mut dbc, &hw);
+    for &b in b"hello world" {
+        transport.write_byte(b).unwrap();
+    }
+    assert_eq!(transport.flush(), Err(TransportError));
+    assert_eq!(&hw.host_rx_captured.borrow()[4090..], b"hello ");
+    let first = aligned + core::mem::offset_of!(DbcDmaArena, in_ring);
+    hw.emit_event(first as u64, 3, 0);
+    transport.flush().unwrap();
+    assert_eq!(&hw.host_rx_captured.borrow()[4090..], b"hello world");
 }
 
 #[test]

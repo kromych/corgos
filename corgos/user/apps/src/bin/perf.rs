@@ -314,8 +314,7 @@ impl ProfileAgg {
         if fd < 0 {
             return Err(fd);
         }
-        let mut lines = 0usize;
-        for ((comm, frames), &hits) in &self.stacks {
+        let result = self.stacks.iter().try_for_each(|((comm, frames), &hits)| {
             let mut row = String::from(comm);
             if frames.first().is_some_and(|pc| pc & PERF_PC_KERNEL != 0) {
                 row.push_str(&format!(";kernel_id={}", syms.kernel_id));
@@ -325,11 +324,24 @@ impl ProfileAgg {
                 row.push_str(&syms.resolve(comm, pc, index != 0));
             }
             row.push_str(&format!(" {hits}\n"));
-            let _ = posix::write(fd, row.as_bytes());
-            lines += 1;
+            corgos_apps::blocking_io::write_all(fd, row.as_bytes())
+        });
+        corgos_apps::blocking_io::finish_output(fd, result)?;
+        Ok(self.stacks.len())
+    }
+
+    fn export(&self, syms: &mut SymbolCache, path: Option<&str>) -> i32 {
+        let Some(path) = path else { return 0 };
+        match self.write_folded_stacks(syms, path) {
+            Ok(n) => {
+                pprintln!("[perf] Wrote {n} folded stack traces to {path}");
+                0
+            }
+            Err(e) => {
+                pprintln!("[perf] Failed to write {path}: errno={e}");
+                1
+            }
         }
-        posix::close(fd);
-        Ok(lines)
     }
 }
 
@@ -445,13 +457,7 @@ fn cmd_record_or_stacks(args: &[String]) -> i32 {
 
     let mut syms = SymbolCache::new();
     agg.render_report(&mut syms, opts.top_k, opts.hz, elapsed_ms);
-    if let Some(ref path) = opts.out_path {
-        match agg.write_folded_stacks(&mut syms, path) {
-            Ok(n) => pprintln!("[perf] Wrote {n} folded stack traces to {path}"),
-            Err(e) => pprintln!("[perf] Failed to write {path}: errno={e}"),
-        }
-    }
-    0
+    agg.export(&mut syms, opts.out_path.as_deref())
 }
 
 fn cmd_top(args: &[String]) -> i32 {
@@ -505,13 +511,7 @@ fn cmd_report(args: &[String]) -> i32 {
     drain_all_cpus(cpu_count, &mut cursors, &mut scratch, &mut agg);
     let mut syms = SymbolCache::new();
     agg.render_report(&mut syms, opts.top_k, hdr.sample_hz, 0);
-    if let Some(ref path) = opts.out_path {
-        match agg.write_folded_stacks(&mut syms, path) {
-            Ok(n) => pprintln!("[perf] Wrote {n} folded stack traces to {path}"),
-            Err(e) => pprintln!("[perf] Failed to write {path}: errno={e}"),
-        }
-    }
-    0
+    agg.export(&mut syms, opts.out_path.as_deref())
 }
 
 #[no_mangle]

@@ -13,63 +13,14 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::posix::{AF_INET, IPPROTO_TCP, O_CREAT, O_TRUNC, O_WRONLY, SOCK_STREAM};
 use corgos_abi::tz::validate_timezone_name;
 use corgos_net::geoip::{lookup_offline_ipv4, parse_geoip_json, GeoIpInfo};
-use corgos_net::http::{http_get_stream_with_options, HttpConnector, HttpError, HttpStream};
-use corgos_apps::load_system_trust_store;
+use corgos_net::http::{http_get_stream_with_options, HttpError};
+use corgos_apps::{load_system_trust_store, net_client::Connector};
 use corgos_net::pki::{TlsVerifyMode, TrustStore};
 use corgos_net::tls;
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
-
-struct PosixTcp(i32);
-
-impl Drop for PosixTcp {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            posix::close(self.0);
-        }
-    }
-}
-
-impl HttpStream for PosixTcp {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
-        let n = posix::read(self.0, buf);
-        if n < 0 { Err(HttpError::IoError) } else { Ok(n as usize) }
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
-        let mut off = 0;
-        while off < buf.len() {
-            let n = posix::write(self.0, &buf[off..]);
-            if n <= 0 {
-                return Err(HttpError::IoError);
-            }
-            off += n as usize;
-        }
-        Ok(())
-    }
-}
-
-struct Connector;
-
-impl HttpConnector for Connector {
-    type Stream = PosixTcp;
-
-    fn connect(&mut self, host: &str, port: u16) -> Result<Self::Stream, HttpError> {
-        let ip = posix::dns_resolve(host).map_err(|_| HttpError::ConnectFailed)?;
-        let fd = posix::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if fd < 0 {
-            return Err(HttpError::ConnectFailed);
-        }
-        if posix::connect(fd, ip, port) != 0 {
-            posix::close(fd);
-            return Err(HttpError::ConnectFailed);
-        }
-        Ok(PosixTcp(fd))
-    }
-}
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut it = s.split('.');
@@ -97,9 +48,10 @@ fn fetch_json(url: &str, store: &TrustStore, verify_mode: TlsVerifyMode) -> Resu
         &[],
         |_, _, _| Ok(()),
         |chunk| {
-            if body.len() + chunk.len() <= 32768 {
-                body.extend_from_slice(chunk);
+            if chunk.len() > 32768 - body.len() {
+                return Err(HttpError::BadResponse);
             }
+            body.extend_from_slice(chunk);
             Ok(())
         },
     )?;
@@ -209,16 +161,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("geoip: timezone '{}' is not in built-in table; skipping --set-tz", info.timezone);
             posix::exit(1);
         }
-        let fd = posix::open("/etc/timezone", O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-        if fd < 0 {
-            pprintln!("geoip: cannot write /etc/timezone (err={fd})");
+        if let Err(e) = corgos_apps::set_system_timezone(&info.timezone) {
+            pprintln!("geoip: cannot update /etc/timezone ({e})");
             posix::exit(1);
         }
-        let line = format!("{}\n", info.timezone);
-        let _ = posix::write(fd, line.as_bytes());
-        posix::close(fd);
-        let _ = posix::chmod("/etc/timezone", 0o644);
-        let _ = posix::sync();
         pprintln!("updated /etc/timezone -> {}", info.timezone);
     }
     posix::exit(0);

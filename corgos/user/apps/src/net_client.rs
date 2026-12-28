@@ -12,6 +12,15 @@ pub struct TcpStream(i32);
 pub type TlsStream = TlsHttpStream<TcpStream>;
 
 impl TcpStream {
+    /// Accept a ready listener and own the resulting descriptor.
+    pub fn accept(listener: i32) -> Result<Self, HttpError> {
+        let fd = posix::accept(listener);
+        if fd < 0 {
+            return Err(HttpError::IoError);
+        }
+        Ok(Self(fd))
+    }
+
     pub fn fd(&self) -> i32 {
         self.0
     }
@@ -29,14 +38,14 @@ impl TcpStream {
         }
     }
 
-    fn wait_until(&self, events: i16, deadline_ms: u64) -> Result<(), HttpError> {
+    fn remaining_ms(deadline_ms: u64) -> Result<i32, HttpError> {
         let left = deadline_ms
             .saturating_sub(sys::clock_ns() / 1_000_000)
             .min(15_000);
-        if left == 0 || !self.ready(events, left as i32)? {
+        if left == 0 {
             return Err(HttpError::IoError);
         }
-        Ok(())
+        Ok(left as i32)
     }
 
     /// Poll and attempt a single nonblocking transfer. A stale readiness
@@ -45,19 +54,27 @@ impl TcpStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        loop {
-            self.wait_until(POLLIN, deadline_ms)?;
-            match posix::try_recv(self.0, buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e == -corgos_abi::posix::EAGAIN => continue,
-                Err(_) => return Err(HttpError::IoError),
+        self.read_timeout(buf, Self::remaining_ms(deadline_ms)?)?.ok_or(HttpError::IoError)
+    }
+
+    /// Read one complete field, including fragmented TCP replies, without
+    /// extending the caller's deadline on each partial read.
+    pub fn read_exact_until(&self, mut buf: &mut [u8], deadline_ms: u64) -> Result<(), HttpError> {
+        while !buf.is_empty() {
+            let n = self.read_until(buf, deadline_ms)?;
+            if n == 0 {
+                return Err(HttpError::IoError);
             }
+            buf = &mut buf[n..];
         }
+        Ok(())
     }
 
     pub fn write_until(&self, mut buf: &[u8], deadline_ms: u64) -> Result<(), HttpError> {
         while !buf.is_empty() {
-            self.wait_until(POLLOUT, deadline_ms)?;
+            if !self.ready(POLLOUT, Self::remaining_ms(deadline_ms)?)? {
+                return Err(HttpError::IoError);
+            }
             let n = posix::try_send(self.0, buf);
             if n == -(corgos_abi::posix::EAGAIN as isize) {
                 continue;
@@ -71,16 +88,25 @@ impl TcpStream {
     }
 
     /// A quiet socket returns None. EOF and socket errors end the transfer.
-    pub fn read_timeout(&self, buf: &mut [u8], ms: i32) -> Result<Option<usize>, HttpError> {
+    pub fn read_timeout(&self, buf: &mut [u8], mut ms: i32) -> Result<Option<usize>, HttpError> {
         if buf.is_empty() {
             return Ok(Some(0));
         }
-        if !self.ready(POLLIN, ms)? {
-            return Ok(None);
+        let deadline = sys::clock_ns() / 1_000_000 + ms.max(0) as u64;
+        while self.ready(POLLIN, ms)? {
+            match posix::try_recv(self.0, buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(e) if e == -corgos_abi::posix::EAGAIN => {}
+                Err(_) => return Err(HttpError::IoError),
+            }
+            if ms >= 0 {
+                ms = deadline.saturating_sub(sys::clock_ns() / 1_000_000) as i32;
+                if ms == 0 {
+                    break;
+                }
+            }
         }
-        usize::try_from(posix::read(self.0, buf))
-            .map(Some)
-            .map_err(|_| HttpError::IoError)
+        Ok(None)
     }
 }
 
@@ -95,19 +121,8 @@ impl HttpStream for TcpStream {
         self.read_timeout(buf, 15_000)?.ok_or(HttpError::IoError)
     }
 
-    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), HttpError> {
-        while !buf.is_empty() {
-            if !self.ready(POLLOUT, 15_000)? {
-                return Err(HttpError::IoError);
-            }
-            // One IPC per readiness check. write() retries partial sends internally.
-            let n = posix::sendto(self.0, buf, 0, 0);
-            if n <= 0 || n as usize > buf.len() {
-                return Err(HttpError::IoError);
-            }
-            buf = &buf[n as usize..];
-        }
-        Ok(())
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), HttpError> {
+        self.write_until(buf, sys::clock_ns() / 1_000_000 + 15_000)
     }
 }
 

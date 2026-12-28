@@ -1995,7 +1995,15 @@ impl<D: BlockDevice> ExtFs<D> {
         Ok(ino)
     }
 
-    fn remove_dir_entry(&mut self, dir_ino: u32, target_name: &str, expected_ino: u32) -> Result<u8, i32> {
+    /// Remove a name, or switch an existing name in place during a staged rename.
+    /// Return its previous type and the directory block that was edited.
+    fn edit_dir_entry(
+        &mut self,
+        dir_ino: u32,
+        target_name: &str,
+        expected_ino: u32,
+        replacement: Option<(u32, u8)>,
+    ) -> Result<(u8, u32), i32> {
         let dir = self.read_inode(dir_ino)?;
         let num_blks = dir.directory_blocks()?;
         let mut blk = [0u8; BLOCK_SIZE];
@@ -2024,7 +2032,10 @@ impl<D: BlockDevice> ExtFs<D> {
                             if ino != expected_ino {
                                 return Err(-EIO);
                             }
-                            if let Some(poff) = prev_off {
+                            if let Some((new_ino, kind)) = replacement {
+                                w32(&mut blk, off, new_ino);
+                                blk[off + 7] = kind;
+                            } else if let Some(poff) = prev_off {
                                 let prev_len = r16(&blk, poff + 4) as usize;
                                 w16(&mut blk, poff + 4, (prev_len + rec_len) as u16);
                             } else {
@@ -2033,7 +2044,7 @@ impl<D: BlockDevice> ExtFs<D> {
                                 blk[off + 7] = 0;
                             }
                             self.dev.write_block(pb, &blk)?;
-                            return Ok(ftype);
+                            return Ok((ftype, pb));
                         }
                     }
                 }
@@ -2070,23 +2081,43 @@ impl<D: BlockDevice> ExtFs<D> {
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<(), i32> {
-        self.unlink_inner(path, false)
+        self.remove_name(path, false)
     }
 
-    fn unlink_inner(&mut self, path: &str, allow_dir: bool) -> Result<(), i32> {
+    pub fn rmdir(&mut self, path: &str) -> Result<(), i32> {
+        self.remove_name(path, true)
+    }
+
+    fn remove_name(&mut self, path: &str, directory: bool) -> Result<(), i32> {
         let (parent_path, target_name) = Self::split_parent(path)?;
         if matches!(target_name, "." | "..") {
             return Err(-EINVAL);
         }
-        let parent_ino = self.resolve_path(parent_path)?;
-        let ino = self.resolve_path_nofollow(path)?;
+        let parent = self.resolve_inode(parent_path, 0)?;
+        let ino = self.lookup_child(&parent, target_name)?.ok_or(-ENOENT)?;
+        self.unlink_inner(parent.ino, target_name, ino, directory, None).map(|_| ())
+    }
+
+    // Resolve both rename parents before editing either directory. The
+    // source can itself be a symlink on the path to the destination.
+    fn unlink_inner(
+        &mut self,
+        parent_ino: u32,
+        target_name: &str,
+        ino: u32,
+        directory: bool,
+        replacement: Option<(u32, u8)>,
+    ) -> Result<u32, i32> {
         let mut inode = self.read_inode(ino)?;
         let is_dir = (inode.mode as u32 & S_IFMT) == S_IFDIR;
-        if !allow_dir && is_dir {
-            return Err(-EISDIR);
+        if directory != is_dir {
+            return Err(if is_dir { -EISDIR } else { -ENOTDIR });
         }
         if ino <= 10 || inode.links_count == 0 {
             return Err(-EIO);
+        }
+        if is_dir {
+            self.directory_parent(ino, true)?;
         }
         if inode.uses_extents() {
             return Err(-EACCES);
@@ -2107,13 +2138,16 @@ impl<D: BlockDevice> ExtFs<D> {
             updated.file_acl = 0;
             updated.raw_block.fill(0);
         }
-        let ftype = self.remove_dir_entry(parent_ino, target_name, ino)?;
+        let (ftype, block) = self.edit_dir_entry(parent_ino, target_name, ino, replacement)?;
         if let Err(e) = self.write_inode(&updated) {
-            self.add_dir_entry(parent_ino, ino, ftype, target_name)?;
+            // Replacement edits are private to a rename transaction.
+            if replacement.is_none() {
+                self.add_dir_entry(parent_ino, ino, ftype, target_name)?;
+            }
             return Err(e);
         }
         if updated.links_count != 0 {
-            return Ok(());
+            return Ok(block);
         }
         self.free_all_inode_blocks(&mut inode)?;
         if let Some(mut block) = xattr {
@@ -2130,16 +2164,6 @@ impl<D: BlockDevice> ExtFs<D> {
             self.groups[g].used_dirs_count = self.groups[g].used_dirs_count.saturating_sub(1);
             self.flush_meta(g)?;
         }
-        Ok(())
-    }
-
-    pub fn rmdir(&mut self, path: &str) -> Result<(), i32> {
-        let ino = self.resolve_path_nofollow(path)?;
-        let inode = self.read_inode(ino)?;
-        if (inode.mode as u32 & S_IFMT) != S_IFDIR {
-            return Err(-ENOTDIR);
-        }
-        self.directory_parent(ino, true)?;
-        self.unlink_inner(path, true)
+        Ok(block)
     }
 }

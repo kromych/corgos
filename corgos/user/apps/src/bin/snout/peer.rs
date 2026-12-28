@@ -112,7 +112,7 @@ pub(super) fn setup(
 }
 
 pub(super) struct Socket {
-    interrupt: Option<fn() -> Result<()>>,
+    pub(super) interrupt: Option<fn() -> Result<()>>,
     pub(super) fd: i32,
     pub(crate) deadline: u64,
     pub(crate) expires: u64,

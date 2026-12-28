@@ -4,9 +4,8 @@
 //! Uses 16 KiB (4 contiguous 4 KiB DMA pages) for DbC Context, String Descriptors, ERST,
 //! Event Ring, Bulk `OUT` Ring, Bulk `IN` Ring, and TX/RX DMA staging buffers.
 //!
-//! Limitations: `write_bytes` wraps a single 4 KiB TX staging buffer without checking whether
-//! previous TRBs have completed (`tx_completed`), and `drain_events` assumes each Bulk `OUT`
-//! transfer was posted with a 1024-byte length at offset 0 of `rx_buf`.
+//! Bulk `IN` writes are non-blocking and may be partial. Poll `drain_events`
+//! to recover transmit space. Only one Bulk `OUT` receive may be pending.
 
 use crate::descriptors::{encode_usb_langid_desc, encode_usb_string_desc};
 use crate::xhci::MmioSpace;
@@ -163,6 +162,8 @@ pub struct XhciDbc {
     in_ring: RingCursor,
     out_ring: RingCursor,
     tx_buf_pos: usize,
+    tx_pending: usize,
+    rx_pending: Option<(usize, usize)>,
     pub tx_submitted: u64,
     pub tx_completed: u64,
     pub rx_bytes: u64,
@@ -268,6 +269,8 @@ impl XhciDbc {
             in_ring: RingCursor::new(),
             out_ring: RingCursor::new(),
             tx_buf_pos: 0,
+            tx_pending: 0,
+            rx_pending: None,
             tx_submitted: 0,
             tx_completed: 0,
             rx_bytes: 0,
@@ -319,7 +322,7 @@ impl XhciDbc {
     }
 
     /// Enqueue bytes onto the Bulk `IN` ring (CorgOS -> Debug Host) and ring `DCDB_TARGET_IN`.
-    /// Non-blocking: submits TRBs without waiting for host completion events.
+    /// Returns the accepted prefix. The caller retains the suffix until a later poll.
     pub fn write_bytes<M: MmioSpace>(&mut self, mmio: &M, data: &[u8]) -> usize {
         if data.is_empty() || !self.is_connected(mmio) {
             return 0;
@@ -328,8 +331,11 @@ impl XhciDbc {
         let arena_pa = self.arena_pa;
         let tx_base_off = core::mem::offset_of!(DbcDmaArena, tx_buf) as u64;
 
-        while sent < data.len() {
-            let chunk = (data.len() - sent).min(1024);
+        // Both queues are FIFO. A short write can run out of descriptors
+        // before running out of staging bytes, or vice versa.
+        let limit = data.len().min(4096 - self.tx_pending);
+        while sent < limit && self.tx_submitted - self.tx_completed < (RING_TRBS - 1) as u64 {
+            let chunk = (limit - sent).min(1024);
             let slot_off = self.tx_buf_pos;
             let chunk = chunk.min(4096 - slot_off);
             // SAFETY: `&mut self` guarantees exclusive access to `self.arena_va` for this iteration.
@@ -342,16 +348,20 @@ impl XhciDbc {
             sent += chunk;
         }
 
-        fence(Ordering::SeqCst);
-        mmio.write32(self.dbc_offset + DBC_DCDB, DCDB_TARGET_IN);
+        if sent > 0 {
+            self.tx_pending += sent;
+            fence(Ordering::SeqCst);
+            mmio.write32(self.dbc_offset + DBC_DCDB, DCDB_TARGET_IN);
+        }
         sent
     }
 
     /// Post a Bulk `OUT` RX TRB (Debug Host -> CorgOS) and ring `DCDB_TARGET_OUT`.
     pub fn post_rx_buffer<M: MmioSpace>(&mut self, mmio: &M, buf_offset: usize, len: u32) {
-        if buf_offset + (len as usize) > 4096 {
+        if self.rx_pending.is_some() || len == 0 || len as usize > 4096usize.saturating_sub(buf_offset) {
             return;
         }
+        self.rx_pending = Some((buf_offset, len as usize));
         let rx_base_off = core::mem::offset_of!(DbcDmaArena, rx_buf) as u64;
         let pa = self.arena_pa + rx_base_off + buf_offset as u64;
         // SAFETY: `&mut self` guarantees exclusive access to `self.arena_va` for this call.
@@ -383,19 +393,28 @@ impl XhciDbc {
                 TRB_TYPE_TRANSFER_EVENT => {
                     // EP ID in `control[20:16]`: 2 = Bulk `OUT` (RX), 3 = Bulk `IN` (TX)
                     let ep_id = (trb.control >> 16) & 0x1F;
-                    if ep_id == 3 {
-                        self.tx_completed += 1;
+                    if ep_id == 3 && self.tx_completed < self.tx_submitted {
+                        // This endpoint posts one IOC transfer per normal TRB.
+                        // Release its entire reserved span, even on a short completion.
+                        let next = (self.tx_completed % (RING_TRBS - 1) as u64) as usize;
+                        let offset = core::mem::offset_of!(DbcDmaArena, in_ring)
+                            + next * core::mem::size_of::<Trb>();
+                        if trb.param == self.arena_pa + offset as u64 {
+                            // SAFETY: Completed TRBs remain intact until their slot is reclaimed.
+                            let posted = unsafe { Self::arena_from(self.arena_va).in_ring[next] };
+                            self.tx_pending -= (posted.status & 0x1ffff) as usize;
+                            self.tx_completed += 1;
+                        }
                     } else if ep_id == 2 {
-                        let residual = trb.residual_len() as usize;
-                        let got = 1024usize.saturating_sub(residual).min(4096);
-                        if got > 0 {
-                            self.rx_bytes += got as u64;
-                            let mut tmp = [0u8; 1024];
-                            let take = got.min(tmp.len());
-                            // SAFETY: `&mut self` guarantees exclusive access to `self.arena_va`; copy before callback.
-                            let rx_slice = unsafe { &Self::arena_from(self.arena_va).rx_buf[..take] };
-                            tmp[..take].copy_from_slice(rx_slice);
-                            on_rx(&tmp[..take]);
+                        if let Some((offset, len)) = self.rx_pending.take() {
+                            if matches!(trb.completion_code(), 1 | 13) {
+                                // Successful or short transfer. Residual is relative to the posted length.
+                                let got = len.saturating_sub(trb.residual_len() as usize);
+                                self.rx_bytes += got as u64;
+                                // SAFETY: DMA completed and the posted span was checked against rx_buf.
+                                let rx = unsafe { &Self::arena_from(self.arena_va).rx_buf[offset..offset + got] };
+                                on_rx(rx);
+                            }
                         }
                     }
                 }
@@ -487,6 +506,39 @@ mod tests {
     }
 
     #[test]
+    fn dbc_delayed_completions_protect_outstanding_dma() {
+        let ctrl = MockXhciController::new_xps8970_synopsys();
+        // SAFETY: The arena consists of plain integer fields and accepts an all-zero initial state.
+        let mut arena = Box::new(unsafe { core::mem::zeroed::<DbcDmaArena>() });
+        let va = arena.as_mut() as *mut DbcDmaArena as usize;
+        let pa = 0x0020_0000;
+        // SAFETY: The test owns this aligned, zeroed arena until the controller drops.
+        let mut dbc = unsafe { XhciDbc::init(&ctrl, 0x1030, va, pa) };
+        ctrl.simulate_host_connect(0x1030);
+        let mut bytes = [42u8; 5120];
+        bytes[4096..].fill(99);
+        assert_eq!(dbc.write_bytes(&ctrl, &bytes), 4096);
+        assert_eq!(dbc.write_bytes(&ctrl, b"busy"), 0);
+        assert_eq!(arena.tx_buf, [42; 4096]);
+        assert_eq!(*ctrl.doorbell_in_hits.borrow(), 1);
+
+        // Only the first 1 KiB can be reused. A duplicate event cannot
+        // accidentally release the second transfer's bytes.
+        let first = Trb {
+            param: pa + core::mem::offset_of!(DbcDmaArena, in_ring) as u64,
+            status: 1 << 24,
+            control: (TRB_TYPE_TRANSFER_EVENT << 10) | (3 << 16) | TRB_FLAG_CYCLE,
+        };
+        arena.event_ring[..2].fill(first);
+        assert_eq!(dbc.drain_events(&ctrl, |_| unreachable!()), 2);
+        assert_eq!(dbc.tx_completed, 1);
+        assert_eq!(dbc.write_bytes(&ctrl, &bytes[4096..]), 1024);
+        assert_eq!(dbc.write_bytes(&ctrl, b"busy"), 0);
+        assert_eq!(arena.tx_buf[..1024], [99; 1024]);
+        assert_eq!(arena.tx_buf[1024..], [42; 3072]);
+    }
+
+    #[test]
     fn test_xps8970_xhci_dbc_probe_tx_rx_and_ring_wraparound() {
         let ctrl = MockXhciController::new_xps8970_synopsys();
         let caps = probe_xhci_caps(&ctrl).expect("probe xHCI");
@@ -514,7 +566,21 @@ mod tests {
         assert!(dbc.is_connected(&ctrl));
 
         // Write 80 chunks to force TRB ring wraparound across the Link TRB (63 usable slots flips cycle bit).
+        let in_pa = arena_pa + core::mem::offset_of!(DbcDmaArena, in_ring) as u64;
         for i in 0..80 {
+            if i == RING_TRBS - 1 {
+                let original = arena.in_ring;
+                assert_eq!(dbc.write_bytes(&ctrl, b"busy"), 0);
+                assert_eq!(arena.in_ring, original);
+                for (slot, event) in arena.event_ring[..17].iter_mut().enumerate() {
+                    *event = Trb {
+                        param: in_pa + (slot * core::mem::size_of::<Trb>()) as u64,
+                        status: 1 << 24,
+                        control: (TRB_TYPE_TRANSFER_EVENT << 10) | (3 << 16) | TRB_FLAG_CYCLE,
+                    };
+                }
+                assert_eq!(dbc.drain_events(&ctrl, |_| unreachable!()), 17);
+            }
             let msg = format!("CorgOS-XPS8970-line-{i}\n");
             assert_eq!(dbc.write_bytes(&ctrl, msg.as_bytes()), msg.len());
         }
@@ -530,13 +596,13 @@ mod tests {
         dbc.post_rx_buffer(&ctrl, 0, 1024);
         assert_eq!(*ctrl.doorbell_out_hits.borrow(), 1);
         arena.rx_buf[..6].copy_from_slice(b"uname\n");
-        arena.event_ring[0] = Trb {
+        arena.event_ring[17] = Trb {
             param: arena_pa,
             status: (1 << 24) | (1024 - 6), // Success, residual = 1018 (6 bytes received)
             control: (TRB_TYPE_TRANSFER_EVENT << 10) | (2 << 16) | TRB_FLAG_CYCLE,
         };
-        arena.event_ring[1] = Trb {
-            param: arena_pa,
+        arena.event_ring[18] = Trb {
+            param: in_pa + 17 * core::mem::size_of::<Trb>() as u64,
             status: 1 << 24,
             control: (TRB_TYPE_TRANSFER_EVENT << 10) | (3 << 16) | TRB_FLAG_CYCLE,
         };
@@ -545,7 +611,20 @@ mod tests {
         let evs = dbc.drain_events(&ctrl, |bytes| received.extend_from_slice(bytes));
         assert_eq!(evs, 2);
         assert_eq!(received, b"uname\n");
-        assert_eq!(dbc.tx_completed, 1);
+        assert_eq!(dbc.tx_completed, 18);
         assert_eq!(dbc.rx_bytes, 6);
+
+        // Repeated polling must not replace the in-flight transfer. A short
+        // completion uses its requested span, including a nonzero offset.
+        dbc.post_rx_buffer(&ctrl, 7, 8);
+        dbc.post_rx_buffer(&ctrl, 0, 512);
+        assert_eq!(*ctrl.doorbell_out_hits.borrow(), 2);
+        arena.rx_buf[7..10].copy_from_slice(b"abc");
+        arena.event_ring[19] = Trb {
+            status: (13 << 24) | 5,
+            ..arena.event_ring[17]
+        };
+        assert_eq!(dbc.drain_events(&ctrl, |bytes| assert_eq!(bytes, b"abc")), 1);
+        assert_eq!(dbc.rx_bytes, 9);
     }
 }

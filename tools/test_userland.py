@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -47,6 +48,53 @@ desktop --theme nord --calendar --view /sample.png --smoke --frames 1 --screensh
 date -I
 view --info /desktop.png
 sync"""
+
+
+def file_fixtures(fixtures: Path) -> None:
+    note = tarfile.TarInfo("note.txt")
+    note.mode = 0o600
+    body = b"original archive payload\n"
+    note.size = len(body)
+    header = note.tobuf(format=tarfile.USTAR_FORMAT)
+    (fixtures / "good.tar").write_bytes(header + body.ljust(512, b"\0") + bytes(1024))
+    (fixtures / "cut.tar").write_bytes(header + b"partial")
+    link = tarfile.TarInfo("bin")
+    link.type, link.linkname = tarfile.SYMTYPE, "usr/bin"
+    note.name = "usr/bin/note"
+    (fixtures / "merged.tar").write_bytes(link.tobuf() + note.tobuf() + body.ljust(512, b"\0") + bytes(1024))
+    (fixtures / "input.sh").write_text("# first line\necho café-pipe\nfalse", encoding="utf-8")
+    tree = fixtures / "tree"
+    tree.mkdir()
+    for i in range(25):
+        (tree / f"member-{i:02}").write_text(f"member contents {i}\n")
+    (tree / ("a" * 70)).write_text("long ISO name survives\n")
+
+
+def check_files(send, expect, prompt: bytes) -> None:
+    def check(command: str, *lines: str) -> None:
+        send(command)
+        out = expect(prompt).decode(errors="replace").splitlines()
+        if any(line not in out for line in lines):
+            raise RuntimeError(f"{command}: expected {lines!r}, got {out[-8:]!r}")
+
+    check("pkgget --untar /fixtures/good.tar -C /fixtures/out --strip bad || echo INVALID_STRIP", "INVALID_STRIP")
+    check("pkgget --sha256-file /fixtures/good.tar --expect || echo MISSING_DIGEST", "MISSING_DIGEST")
+    check("cd /fixtures && pkgget --untar good.tar -C out ; cd /")
+    check("pkgget --untar /fixtures/cut.tar -C /fixtures/out || echo CUT_REJECTED", "CUT_REJECTED")
+    check("cat /fixtures/out/note.txt", "original archive payload")
+    check("jail create merged /fixtures/merged.tar && echo JAIL_CREATED", "JAIL_CREATED")
+    check("cat /jails/merged/bin/note", "original archive payload")
+    check("echo test | dd bs=2 count=2 | xxd -p", "74657374")
+    check("echo test | dd of=/fixtures/out/note.txt seek=bad || echo INVALID_SEEK", "INVALID_SEEK")
+    check("cat /fixtures/out/note.txt", "original archive payload")
+    check("echo false | sh || echo PIPE_STATUS", "PIPE_STATUS")
+    check("sh < /fixtures/input.sh || echo SCRIPT_STATUS", "café-pipe", "SCRIPT_STATUS")
+    check("grep original /fixtures/out/note.txt /missing || echo GREP_ERROR",
+          "GREP_ERROR")
+    check("iso pack /fixtures/tree /tmp/pack.iso && iso unpack /tmp/pack.iso /unpacked && echo ISO_OK", "ISO_OK")
+    check("cat /unpacked/" + "a" * 70, "long ISO name survives")
+    check("cat /unpacked/member-24", "member contents 24")
+    print("Archive, jail, dd, xxd, shell, grep and ISO checks passed")
 
 
 def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
@@ -173,6 +221,7 @@ def run_console(cmd: list[str], log: Path, keyboard: str) -> int:
             expect(b"acquired: no")
             expect(prompt)
             print(f"{keyboard} Alt+2 released the desktop and the serial shortcut restored tty1")
+            check_files(send, expect, prompt)
             for command in COMMANDS.splitlines():
                 send(command)
                 expect(prompt)
@@ -193,6 +242,7 @@ def exercise(work: Path, ps2: bool) -> None:
     )
     root = work / "target" / "rootfs-x86_64"
     shutil.copytree(ROOT / "corgos/net/tests/fixtures/social", root / "fixtures")
+    file_fixtures(root / "fixtures")
     (root / "fixtures/seat.sh").write_text("sleep 1\ncat /proc/gfx\n" * 12)
     shutil.copyfile(ROOT / "docs/screenshots/screensaver.png", root / "sample.png")
     run.mkext2.build_ext2_image(root, disk, size_mib=64)

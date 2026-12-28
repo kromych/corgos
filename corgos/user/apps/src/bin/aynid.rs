@@ -493,6 +493,7 @@ pub struct AudioStream {
 }
 
 struct AudioHost {
+    input: u64,
     ready: bool,
     stream_open: bool,
     rate: u32,
@@ -505,6 +506,7 @@ struct AudioHost {
 }
 
 static AUDIO: SyncCell<AudioHost> = SyncCell::new(AudioHost {
+    input: 0,
     ready: false,
     stream_open: false,
     rate: 22_050,
@@ -531,7 +533,8 @@ pub extern "C" fn InitAudioDevice() {
         if a.ready {
             return;
         }
-        if query_audio_info().is_none() {
+        let input = u64::from(posix::getpid());
+        if input == 0 || query_audio_info().is_none() {
             return;
         }
         // Pre-map 2 shared pages (8 KiB) for zero-allocation 1024-frame PCM submissions.
@@ -539,6 +542,7 @@ pub extern "C" fn InitAudioDevice() {
         let Some((cap, va)) = map_shm(pages) else {
             return;
         };
+        a.input = input;
         a.shm_cap = cap;
         a.shm_va = va;
         a.shm_pages = pages as u64;
@@ -612,13 +616,14 @@ pub extern "C" fn rlStreamProcessed(_stream: *const AudioStream) -> i32 {
         let t0 = sys::clock_ns();
         let req = IpcMsg {
             tag: AUDIO_OP_GET_QUEUED,
+            words: [0, 0, 0, 0, 0, a.input],
             ..IpcMsg::default()
         };
-        let queued = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
-            .map_or(u64::MAX, |r| r.words[0]);
+        let ready = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+            .is_ok_and(|r| r.words[0] < 4800 && r.words[1] != 0);
         a.audio_ns += sys::clock_ns().saturating_sub(t0);
         // Keep ~100 ms (~4800 frames @ 48 kHz) buffered in `audiod` for glitch-free playback.
-        i32::from(queued < 4800)
+        i32::from(ready)
     })
 }
 
@@ -649,6 +654,7 @@ pub extern "C" fn rlSubmitStream(
         }
         let mut req = IpcMsg {
             tag: AUDIO_OP_WRITE_PCM,
+            words: [0, 0, 0, 0, 0, a.input],
             ..IpcMsg::default()
         };
         req.words[0] = bytes as u64;
@@ -656,8 +662,9 @@ pub extern "C" fn rlSubmitStream(
         req.words[2] = a.channels as u64;
         req.caps[0] = a.shm_cap;
         req.cap_count = 1;
-        let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
-        a.chunks_sent += 1;
+        if sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).is_ok_and(|r| r.words[0] == bytes as u64) {
+            a.chunks_sent += 1;
+        }
         a.audio_ns += sys::clock_ns().saturating_sub(t0);
     });
 }
@@ -1217,13 +1224,9 @@ pub extern "C" fn aynid_host_draw_frame() {
                     } else {
                         encode_argb_png(&h.fallback_fb, h.fallback_w, h.fallback_h)
                     };
-                    if !png.is_empty() {
-                        let fd = posix::open(&path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-                        if fd >= 0 {
-                            let _ = posix::write(fd, &png);
-                            let _ = posix::close(fd);
-                            pprintln!("[aynid] saved screenshot {} ({} bytes)", path, png.len());
-                        }
+                    match corgos_apps::blocking_io::save_png(&path, &png) {
+                        Ok(()) => pprintln!("[aynid] saved screenshot {} ({} bytes)", path, png.len()),
+                        Err(e) => pprintln!("[aynid] cannot save screenshot {path} ({e})"),
                     }
                 }
                 h.should_quit = true;

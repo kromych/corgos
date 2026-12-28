@@ -75,10 +75,8 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
     } else {
         return Err(HttpError::InvalidUrl);
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
+    let rest = rest.split_once('#').map_or(rest, |(url, _)| url);
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
     if authority.is_empty() {
         return Err(HttpError::InvalidUrl);
     }
@@ -99,7 +97,7 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
         https,
         host: String::from(host),
         port,
-        path: String::from(path),
+        path: if path.starts_with('/') { String::from(path) } else { format!("/{path}") },
     })
 }
 
@@ -120,7 +118,11 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, HttpErro
     if location.starts_with('/') {
         return Ok(format!("{scheme}://{host_part}{location}"));
     }
-    let dir = match base.path.rfind('/') {
+    let path = base.path.split_once('?').map_or(base.path.as_str(), |(path, _)| path);
+    if location.starts_with('?') {
+        return Ok(format!("{scheme}://{host_part}{path}{location}"));
+    }
+    let dir = match path.rfind('/') {
         Some(idx) => &base.path[..=idx],
         None => "/",
     };
@@ -396,10 +398,13 @@ struct ParsedHeaders {
 fn parse_content_range(val: &str) -> Option<(u64, u64)> {
     let rest = val.trim().strip_prefix("bytes ")?.trim();
     let (range_part, total_part) = rest.split_once('/')?;
-    let (start_s, _end_s) = range_part.split_once('-')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
     let total = total_part.trim().parse::<u64>().ok()?;
-    Some((start, total))
+    // Our sole range request is open-ended. A shortened range must not
+    // mark an incomplete file as a finished resume.
+    (start <= end && end.checked_add(1)? == total).then_some((start, total))
 }
 
 fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
@@ -431,16 +436,23 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
                 content_length = Some(len);
             } else if key.eq_ignore_ascii_case("content-type") {
                 content_type = Some(String::from(val));
-            } else if key.eq_ignore_ascii_case("content-range") {
-                content_range = parse_content_range(val);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
+            } else if key.eq_ignore_ascii_case("content-range") && status == 206 {
+                if content_range.is_some() {
+                    return Err(HttpError::BadResponse);
+                }
+                content_range = Some(parse_content_range(val).ok_or(HttpError::BadResponse)?);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if chunked || !val.eq_ignore_ascii_case("chunked") {
+                    return Err(HttpError::BadResponse);
+                }
                 chunked = true;
             } else if key.eq_ignore_ascii_case("location") {
                 location = Some(String::from(val));
             }
         }
+    }
+    if chunked && content_length.is_some() {
+        return Err(HttpError::BadResponse);
     }
     Ok(ParsedHeaders {
         status,
@@ -452,22 +464,36 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, HttpError> {
     })
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
+fn read_headers(stream: &mut impl HttpStream, tmp: &mut [u8]) -> Result<(ParsedHeaders, Vec<u8>, usize), HttpError> {
+    const MAX: usize = 65536;
+    let mut buf = Vec::with_capacity(4096);
+    while buf.len() < MAX {
+        let from = buf.len().saturating_sub(3);
+        let want = tmp.len().min(MAX - buf.len());
+        let n = stream.read(&mut tmp[..want])?;
+        if n == 0 {
+            return Err(HttpError::BadResponse);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = from + pos;
+            return Ok((parse_response_headers(&buf[..end])?, buf, end + 4));
+        }
+    }
+    Err(HttpError::BadResponse)
 }
 
 fn stream_chunked_body<S: HttpStream, F>(
     stream: &mut S,
     mut leftover: Vec<u8>,
     on_chunk: &mut F,
-) -> Result<u64, HttpError>
+) -> Result<(), HttpError>
 where
     F: FnMut(&[u8]) -> Result<(), HttpError>,
 {
     let mut tmp = vec![0u8; 16384];
-    let mut total = 0u64;
+    let mut trailers = false;
+    let mut trailer_bytes = 0;
 
     loop {
         // Ensure we have the chunk-size line ending in `\r\n`.
@@ -488,6 +514,17 @@ where
             }
             leftover.extend_from_slice(&tmp[..n]);
         };
+        if trailers {
+            if crlf == 0 {
+                return Ok(());
+            }
+            trailer_bytes += crlf + 2;
+            if trailer_bytes > 65536 || !leftover[..crlf].contains(&b':') {
+                return Err(HttpError::BadResponse);
+            }
+            leftover.drain(..crlf + 2);
+            continue;
+        }
         let size_line = core::str::from_utf8(&leftover[..crlf])
             .map_err(|_| HttpError::BadResponse)?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
@@ -495,7 +532,8 @@ where
         leftover.drain(..crlf + 2);
 
         if chunk_len == 0 {
-            return Ok(total);
+            trailers = true;
+            continue;
         }
 
         let mut remaining = chunk_len;
@@ -505,7 +543,6 @@ where
                 on_chunk(&leftover[..take])?;
                 leftover.drain(..take);
                 remaining -= take;
-                total += take as u64;
                 continue;
             }
             let want = remaining.min(tmp.len());
@@ -515,7 +552,6 @@ where
             }
             on_chunk(&tmp[..n])?;
             remaining -= n;
-            total += n as u64;
         }
 
         // Consume trailing `\r\n` after chunk payload.
@@ -888,23 +924,7 @@ where
             write_body(&mut stream, data.len, &mut tmp, &mut data.read)?;
         }
 
-        // Read until end of HTTP response headers (`\r\n\r\n`).
-        let mut hdr_buf = Vec::with_capacity(4096);
-        let hdr_end = loop {
-            if let Some(pos) = find_header_end(&hdr_buf) {
-                break pos;
-            }
-            if hdr_buf.len() > 65536 {
-                return Err(HttpError::BadResponse);
-            }
-            let n = stream.read(&mut tmp)?;
-            if n == 0 {
-                return Err(HttpError::BadResponse);
-            }
-            hdr_buf.extend_from_slice(&tmp[..n]);
-        };
-
-        let headers = parse_response_headers(&hdr_buf[..hdr_end - 4])?;
+        let (headers, hdr_buf, hdr_end) = read_headers(&mut stream, &mut tmp)?;
         let leftover = hdr_buf[hdr_end..].to_vec();
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
@@ -927,24 +947,17 @@ where
             }
             continue;
         }
-        let resumed = if resume_offset > 0 && headers.status == 206 {
-            match headers.content_range {
-                Some((start, _total)) if start == resume_offset => true,
-                _ => return Err(HttpError::BadResponse),
+        let resumed = resume_offset > 0 && headers.status == 206;
+        let full_size = if resumed {
+            let (start, total) = headers.content_range.ok_or(HttpError::BadResponse)?;
+            if start != resume_offset || headers.content_length.is_some_and(|n| n != total - start) {
+                return Err(HttpError::BadResponse);
             }
+            Some(total)
         } else if headers.status == 200 {
-            false
+            headers.content_length
         } else {
             return Err(HttpError::HttpStatus(headers.status));
-        };
-
-        let full_size = if resumed {
-            headers
-                .content_range
-                .map(|(_, total)| total)
-                .or_else(|| headers.content_length.map(|cl| cl.saturating_add(resume_offset)))
-        } else {
-            headers.content_length
         };
         if matches!(resource, Resource::Static) {
             if headers.chunked || headers.content_length.is_none() {
@@ -954,42 +967,39 @@ where
         }
         on_headers(headers.status, full_size, resumed)?;
 
-        let total_bytes = if headers.chunked {
-            stream_chunked_body(&mut stream, leftover, &mut on_chunk)?
-        } else if let Some(cl) = headers.content_length {
-            let mut got = 0u64;
-            if !leftover.is_empty() {
-                let take = (cl as usize).min(leftover.len());
-                on_chunk(&leftover[..take])?;
-                got += take as u64;
+        // A resumed transfer has an exact size even with chunked or
+        // close-delimited framing. Enforce it before writing to the caller.
+        let expected = full_size.map(|len| if resumed { len - resume_offset } else { len });
+        let mut total_bytes = 0u64;
+        let mut deliver = |bytes: &[u8]| {
+            total_bytes = total_bytes.checked_add(bytes.len() as u64).ok_or(HttpError::BadResponse)?;
+            if expected.is_some_and(|limit| total_bytes > limit) {
+                return Err(HttpError::BadResponse);
             }
-            while got < cl {
-                let want = ((cl - got) as usize).min(tmp.len());
-                let n = stream.read(&mut tmp[..want])?;
-                if n == 0 {
-                    return Err(HttpError::IoError);
-                }
-                on_chunk(&tmp[..n])?;
-                got += n as u64;
-            }
-            got
+            on_chunk(bytes)
+        };
+        if headers.chunked {
+            stream_chunked_body(&mut stream, leftover, &mut deliver)?;
         } else {
-            let mut got = 0u64;
-            if !leftover.is_empty() {
-                on_chunk(&leftover)?;
-                got += leftover.len() as u64;
+            let mut left = headers.content_length.unwrap_or(u64::MAX);
+            let take = left.min(leftover.len() as u64) as usize;
+            if take > 0 {
+                deliver(&leftover[..take])?;
+                left -= take as u64;
             }
-            loop {
-                let n = stream.read(&mut tmp)?;
+            while left > 0 {
+                let want = left.min(tmp.len() as u64) as usize;
+                let n = stream.read(&mut tmp[..want])?;
                 if n == 0 {
                     break;
                 }
-                on_chunk(&tmp[..n])?;
-                got += n as u64;
+                deliver(&tmp[..n])?;
+                left -= n as u64;
             }
-            got
-        };
-
+        }
+        if expected.is_some_and(|size| size != total_bytes) {
+            return Err(HttpError::IoError);
+        }
         return Ok(HttpResponseMeta {
             status: headers.status,
             content_type: headers.content_type,
@@ -1063,21 +1073,7 @@ where
     let mut buf = vec![0u8; 65536];
     write_body(&mut stream, content_length, &mut buf, read_body)?;
 
-    let mut hdr_buf = Vec::with_capacity(4096);
-    let hdr_end = loop {
-        if let Some(pos) = find_header_end(&hdr_buf) {
-            break pos;
-        }
-        if hdr_buf.len() > 65536 {
-            return Err(HttpError::BadResponse);
-        }
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            return Err(HttpError::BadResponse);
-        }
-        hdr_buf.extend_from_slice(&buf[..n]);
-    };
-    let headers = parse_response_headers(&hdr_buf[..hdr_end - 4])?;
+    let (headers, hdr_buf, hdr_end) = read_headers(&mut stream, &mut buf)?;
     // Many uploads may finish at once. Keep a fixed bound on each worker's
     // acknowledgement, even if the peer omits Content-Length and never closes.
     const MAX_ACK: usize = 64 * 1024;

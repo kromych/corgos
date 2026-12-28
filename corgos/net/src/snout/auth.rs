@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) const PROTOCOL: &[u8] = b"snout/1";
 pub(super) const DUPLEX: &[u8] = b"snout/2";
+pub(super) const VOICE: &[u8] = b"snout-voice/1";
 pub(super) const BENCHMARK: &[u8] = b"snout-test/1";
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 

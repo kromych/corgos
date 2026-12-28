@@ -25,7 +25,7 @@ use core::cell::Cell;
 use corgos_abi::elf64::{EM_AARCH64, EM_X86_64};
 use corgos_abi::kernel_image::KernelImage;
 use corgos_abi::posix::{
-    validate_hostname, EEXIST, EIO, ENOENT, EROFS, O_RDONLY, O_RDWR, SEEK_SET, S_IFBLK, S_IFDIR, S_IFLNK,
+    validate_hostname, EEXIST, EIO, ENOENT, EROFS, O_RDONLY, O_RDWR, SEEK_END, S_IFBLK, S_IFDIR, S_IFLNK,
     S_IFMT, S_IFREG,
 };
 use corgos_elf_posix::auth::install::{self, Accounts};
@@ -40,8 +40,10 @@ use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE};
 use libcorgo::sys;
 use libposix::{self as posix, pprint, pprintln};
 
-const SECTOR_SIZE: usize = 512;
-const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
+#[path = "install/device.rs"]
+mod device;
+use device::{read_exact_at, write_exact_at, FdBlockDev, SECTORS_PER_BLOCK, SECTOR_SIZE};
+
 // Only these nodes expose writable whole disks. AHCI and NVMe export a
 // partition window or, for an unselected NVMe namespace, read-only data.
 const CANDIDATE_DISKS: [&str; 9] = [
@@ -56,94 +58,8 @@ const CANDIDATE_DISKS: [&str; 9] = [
     "/dev/usb7",
 ];
 
-/// Bounded 4 KiB-block view over a single validated GPT partition inside a raw disk fd.
-struct PartitionFdBlockDev {
-    fd: i32,
-    start_lba: u64,
-    total_blocks: u64,
-}
-
-impl PartitionFdBlockDev {
-    fn new(fd: i32, bounds: GptPartitionBounds) -> Self {
-        Self {
-            fd,
-            start_lba: bounds.first_lba,
-            total_blocks: bounds.sector_count / SECTORS_PER_BLOCK,
-        }
-    }
-
-    fn byte_offset(&self, blk_num: u32, count: usize) -> Result<u64, i32> {
-        let start = blk_num as u64;
-        let end = start.checked_add(count as u64).ok_or(-EIO)?;
-        if end > self.total_blocks {
-            return Err(-EIO);
-        }
-        self.start_lba
-            .checked_mul(SECTOR_SIZE as u64)
-            .and_then(|b| b.checked_add(start.checked_mul(BLOCK_SIZE as u64)?))
-            .ok_or(-EIO)
-    }
-}
-
-impl BlockDevice for PartitionFdBlockDev {
-    fn block_count(&self) -> u64 {
-        self.total_blocks
-    }
-
-    fn read_block(&self, blk_num: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<(), i32> {
-        read_exact_at(self.fd, self.byte_offset(blk_num, 1)?, dst)
-    }
-
-    fn write_block(&mut self, blk_num: u32, src: &[u8; BLOCK_SIZE]) -> Result<(), i32> {
-        self.write_blocks(blk_num, core::slice::from_ref(src))
-    }
-
-    fn write_blocks(&mut self, start_blk: u32, blocks: &[[u8; BLOCK_SIZE]]) -> Result<(), i32> {
-        if blocks.is_empty() {
-            return Ok(());
-        }
-        let off = self.byte_offset(start_blk, blocks.len())?;
-        write_exact_at(self.fd, off, blocks.as_flattened())
-    }
-
-    fn flush(&mut self) -> Result<(), i32> {
-        match posix::fsync(self.fd) {
-            0 => Ok(()),
-            err => Err(err),
-        }
-    }
-}
-
-fn read_exact_at(fd: i32, byte_off: u64, dst: &mut [u8]) -> Result<(), i32> {
-    let off = i64::try_from(byte_off).map_err(|_| -EIO)?;
-    if posix::lseek(fd, off, SEEK_SET) != off {
-        return Err(-EIO);
-    }
-    let mut got = 0usize;
-    while got < dst.len() {
-        let n = posix::read(fd, &mut dst[got..]);
-        if n <= 0 {
-            return Err(-EIO);
-        }
-        got += n as usize;
-    }
-    Ok(())
-}
-
-fn write_exact_at(fd: i32, byte_off: u64, src: &[u8]) -> Result<(), i32> {
-    let off = i64::try_from(byte_off).map_err(|_| -EIO)?;
-    if posix::lseek(fd, off, SEEK_SET) != off {
-        return Err(-EIO);
-    }
-    let mut sent = 0usize;
-    while sent < src.len() {
-        let n = posix::write(fd, &src[sent..]);
-        if n <= 0 {
-            return Err(-EIO);
-        }
-        sent += n as usize;
-    }
-    Ok(())
+fn partition(fd: i32, bounds: GptPartitionBounds) -> FdBlockDev {
+    FdBlockDev::new(fd, bounds.first_lba, bounds.sector_count)
 }
 
 fn mounted_sources() -> Vec<String> {
@@ -194,6 +110,10 @@ fn open_disk_gpt(dev: &str, flags: u32) -> Result<(i32, u64, GptTable), String> 
     if fd < 0 {
         return Err(format!("cannot open {dev} (err={fd})"));
     }
+    if posix::lseek(fd, 0, SEEK_END) != st.st_size {
+        posix::close(fd);
+        return Err(format!("{dev}: cannot confirm size on open disk"));
+    }
     match read_open_gpt(fd, total_sectors) {
         Ok(table) => Ok((fd, total_sectors, table)),
         Err(e) => {
@@ -206,7 +126,7 @@ fn open_disk_gpt(dev: &str, flags: u32) -> Result<(i32, u64, GptTable), String> 
 /// Bound advisory discovery even when reading a long or cyclic FAT chain.
 /// Charge cache hits too, since the FAT reader builds directory entries in memory.
 struct EspProbe {
-    dev: CachedBlockDev<PartitionFdBlockDev>,
+    dev: CachedBlockDev<FdBlockDev>,
     reads_left: Cell<usize>,
 }
 
@@ -228,7 +148,7 @@ impl BlockDevice for EspProbe {
 /// Names are hints only. Never print a vendor-supplied path or follow it outside /EFI.
 fn report_boot_managers(fd: i32, bounds: GptPartitionBounds) {
     let probe = EspProbe {
-        dev: CachedBlockDev::new(PartitionFdBlockDev::new(fd, bounds), 32),
+        dev: CachedBlockDev::new(partition(fd, bounds), 32),
         reads_left: Cell::new(512),
     };
     let Ok(mut fat) = Fat32Fs::mount(probe) else {
@@ -396,7 +316,7 @@ fn prepare_account(
 }
 
 fn write_account(
-    ext: &mut ExtFs<CachedBlockDev<PartitionFdBlockDev>>,
+    ext: &mut ExtFs<CachedBlockDev<FdBlockDev>>,
     account: &Accounts,
 ) -> Result<(), i32> {
     ext.mkdir_owned(&account.home, 0o700, account.uid, account.gid)?;
@@ -414,7 +334,7 @@ fn write_account(
 }
 
 fn copy_tree_to_ext(
-    ext: &mut ExtFs<CachedBlockDev<PartitionFdBlockDev>>,
+    ext: &mut ExtFs<CachedBlockDev<FdBlockDev>>,
     src_dir: &str,
     files_copied: &mut usize,
     bytes_copied: &mut u64,
@@ -493,33 +413,7 @@ fn copy_tree_to_ext(
     Ok(())
 }
 
-fn fat_write_whole(
-    fat: &mut Fat32Fs<CachedBlockDev<PartitionFdBlockDev>>,
-    path: &str,
-    data: &[u8],
-) -> Result<(), String> {
-    if fat.stat_path(path).is_ok() {
-        fat.truncate_file(path)
-            .map_err(|e| format!("ESP truncate {path} failed (err={e})"))?;
-    } else {
-        fat.create_file(path)
-            .map_err(|e| format!("ESP create {path} failed (err={e})"))?;
-    }
-    let mut off = 0usize;
-    while off < data.len() {
-        let end = (off + 65536).min(data.len());
-        let w = fat
-            .write_file(path, off, &data[off..end])
-            .map_err(|e| format!("ESP write {path} failed (err={e})"))?;
-        if w == 0 {
-            return Err(format!("ESP short write on {path}"));
-        }
-        off += w;
-    }
-    Ok(())
-}
-
-type EspFs = Fat32Fs<CachedBlockDev<PartitionFdBlockDev>>;
+type EspFs = Fat32Fs<CachedBlockDev<FdBlockDev>>;
 
 #[derive(Clone, Copy)]
 struct BootTarget {
@@ -631,7 +525,7 @@ fn prepare_esp(
         return Err(String::from("invalid boot INI root selector"));
     }
 
-    let esp_dev = PartitionFdBlockDev::new(fd, esp_bounds);
+    let esp_dev = partition(fd, esp_bounds);
     let cached = CachedBlockDev::new(esp_dev, 512);
     let mut fat = Fat32Fs::mount(cached)
         .map_err(|e| format!("target ESP is not a valid FAT32 filesystem (err={e})"))?;
@@ -687,17 +581,18 @@ fn install_to_esp(esp: PreparedEsp) -> Result<(), String> {
 
     let corgos_efi = format!("/EFI/CORGOS/{}", target.efi_name);
     let corgos_ini = format!("/EFI/CORGOS/{}", target.ini_name);
-    fat_write_whole(&mut fat, &corgos_efi, &efi_bytes)?;
-    fat_write_whole(&mut fat, "/EFI/CORGOS/corgos", &kern_bytes)?;
-    fat_write_whole(&mut fat, &corgos_ini, &ini_bytes)?;
+    let mut install = |path: &str, data: &[u8]| {
+        fat.replace_file(path, data)
+            .map_err(|e| format!("ESP write {path} failed (err={e})"))
+    };
+    install(&corgos_efi, &efi_bytes)?;
+    install("/EFI/CORGOS/corgos", &kern_bytes)?;
+    install(&corgos_ini, &ini_bytes)?;
 
     let fallback_efi = target.fallback_path();
     if let Some(path) = &fallback_efi {
-        fat_write_whole(&mut fat, path, &efi_bytes)?;
+        install(path, &efi_bytes)?;
     }
-    fat.device_mut()
-        .flush_all()
-        .map_err(|e| format!("ESP flush failed (err={e})"))?;
     if let Some(path) = fallback_efi {
         pprintln!("  Installed default UEFI loader: {path}");
     }
@@ -1031,11 +926,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 posix::exit(1);
             }
         };
-        if let Err(e) = write_exact_at(fd, upd.primary_entries_lba * 512, &upd.entries)
-            .and_then(|()| write_exact_at(fd, 512, &upd.primary_hdr))
-            .and_then(|()| write_exact_at(fd, upd.backup_entries_lba * 512, &upd.entries))
-            .and_then(|()| write_exact_at(fd, upd.backup_hdr_lba * 512, &upd.backup_hdr))
-        {
+        if let Err(e) = upd.write_to(
+            |lba, data| write_exact_at(fd, lba.checked_mul(512).ok_or(-EIO)?, data),
+            || device::flush(fd),
+        ) {
             posix::close(fd);
             pprintln!("install: failed writing GPT tables to {target_disk} (err={e})");
             posix::exit(1);
@@ -1049,7 +943,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "[2/4] Formatting root partition ({} MiB) as ext2...",
         (root_bounds.sector_count * 512) >> 20
     );
-    let mut root_dev = PartitionFdBlockDev::new(fd, root_bounds);
+    let mut root_dev = partition(fd, root_bounds);
     let stats = match format_ext2(&mut root_dev, CORGOS_ROOT_LABEL, now_unix) {
         Ok(s) => s,
         Err(e) => {

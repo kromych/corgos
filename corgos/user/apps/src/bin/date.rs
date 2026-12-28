@@ -18,7 +18,6 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use corgos_abi::posix::{O_CREAT, O_TRUNC, O_WRONLY};
 use corgos_abi::time::{CivilTime, ClockSource};
 use corgos_abi::tz::{local_civil_time, resolve_timezone, validate_timezone_name, TIMEZONES};
 use libposix::{self as posix, pprintln};
@@ -110,16 +109,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("date: unknown timezone '{new_tz}' (use 'date --list-tz' or UTC+/-HH:MM)");
             posix::exit(1);
         }
-        let fd = posix::open("/etc/timezone", O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-        if fd < 0 {
-            pprintln!("date: cannot write /etc/timezone (err={fd})");
+        if let Err(e) = corgos_apps::set_system_timezone(new_tz) {
+            pprintln!("date: cannot update /etc/timezone ({e})");
             posix::exit(1);
         }
-        let line = format!("{}\n", new_tz.trim());
-        let _ = posix::write(fd, line.as_bytes());
-        posix::close(fd);
-        let _ = posix::chmod("/etc/timezone", 0o644);
-        let _ = posix::sync();
         pprintln!("timezone set to {}", new_tz.trim());
     }
 

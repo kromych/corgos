@@ -58,7 +58,11 @@ fn set_mute(op: u64) -> Option<(u32, bool)> {
     Some((rep.words[0] as u32, rep.words[1] != 0))
 }
 
-fn play_test_beep() {
+fn play_test_beep() -> bool {
+    let input = u64::from(posix::getpid());
+    if input == 0 {
+        return false;
+    }
     // Generate 250 ms of a gentle 440 Hz triangle wave @ 22,050 Hz stereo (5,512 frames = 22,048 bytes).
     let rate = 22_050u32;
     let frames = 5_512usize;
@@ -66,7 +70,7 @@ fn play_test_beep() {
     let pages = byte_len.div_ceil(4096);
     let Ok((shm_cap, _)) = sys::frame_alloc(pages) else {
         pprintln!("volume: failed to allocate PCM SHM");
-        return;
+        return false;
     };
     let va = heap::reserve_va_range((pages * 4096) as u64);
     if sys::vm_map(
@@ -79,7 +83,7 @@ fn play_test_beep() {
     .is_err()
     {
         let _ = sys::cap_delete(shm_cap);
-        return;
+        return false;
     }
 
     let mut pcm = vec![0u8; byte_len];
@@ -114,6 +118,7 @@ fn play_test_beep() {
 
     let mut req = IpcMsg {
         tag: AUDIO_OP_WRITE_PCM,
+        words: [0, 0, 0, 0, 0, input],
         ..IpcMsg::default()
     };
     req.words[0] = byte_len as u64;
@@ -121,10 +126,11 @@ fn play_test_beep() {
     req.words[2] = 2;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
-    let _ = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req);
+    let sent = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+        .is_ok_and(|r| r.words[0] == byte_len as u64);
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
     let _ = sys::cap_delete(shm_cap);
-    posix::nanosleep(300_000_000);
+    sent
 }
 
 #[no_mangle]
@@ -139,7 +145,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 info.hw_present,
                 info.volume_pct
             );
-            play_test_beep();
+            if !play_test_beep() {
+                pprintln!("volume: cannot play test tone, mixer busy or unavailable");
+                posix::exit(1);
+            }
+            posix::nanosleep(300_000_000);
             if let Some(after) = query_info() {
                 pprintln!(
                     "Done: frames_played={}, irqs={}, underruns={}",

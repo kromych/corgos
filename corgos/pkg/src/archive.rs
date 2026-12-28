@@ -55,28 +55,44 @@ pub fn parse_ar(data: &[u8]) -> Result<Vec<(&str, &[u8])>, PkgError> {
     Ok(out)
 }
 
-fn parse_tar_octal(field: &[u8]) -> u64 {
-    // Handle GNU base-256 binary encoding (high bit set on first byte).
-    if !field.is_empty() && (field[0] & 0x80) != 0 {
-        let mut val = 0u64;
-        for &b in &field[1..] {
-            val = (val << 8) | (b as u64);
-        }
-        return val;
+fn parse_tar_number(field: &[u8]) -> Result<u64, PkgError> {
+    let invalid = || PkgError::InvalidFormat(String::from("invalid tar number"));
+    // GNU base-256. Lengths and modes must be nonnegative and fit in u64.
+    if let Some(bytes) = field.strip_prefix(&[0x80]) {
+        return bytes.iter().try_fold(0u64, |n, &b| {
+            n.checked_mul(256).and_then(|n| n.checked_add(b as u64)).ok_or_else(invalid)
+        });
     }
-    let mut val = 0u64;
-    for &b in field {
+    let mut value = 0u64;
+    let mut ended = false;
+    for &b in field.trim_ascii_start() {
         if b == 0 || b == b' ' {
-            if val != 0 {
-                break;
-            }
-            continue;
-        }
-        if (b'0'..=b'7').contains(&b) {
-            val = (val << 3) | ((b - b'0') as u64);
+            ended = true;
+        } else if !ended && (b'0'..=b'7').contains(&b) {
+            value = value * 8 + u64::from(b - b'0');
+        } else {
+            return Err(invalid());
         }
     }
-    val
+    Ok(value)
+}
+
+/// Finish only after both the payload and its record padding arrived.
+/// A failed read drops the unpublished handle even for a mid-member EOF.
+fn copy_member<R: ByteSource, S: FsSink>(
+    reader: &mut R, sink: &mut S, mut file: S::FileHandle,
+    buf: &mut [u8], mut remaining: u64, padding: u64,
+) -> Result<(), PkgError> {
+    while remaining != 0 {
+        let n = buf.len().min(remaining as usize);
+        if reader.read_exact_or_eof(&mut buf[..n])? != n {
+            return Err(PkgError::InvalidFormat(String::from("truncated archive member")));
+        }
+        sink.write_file(&mut file, &buf[..n])?;
+        remaining -= n as u64;
+    }
+    reader.skip_exact(padding)?;
+    sink.finish_file(file)
 }
 
 fn cstr_trim(field: &[u8]) -> &str {
@@ -172,9 +188,17 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
             return Err(PkgError::InvalidFormat(String::from("tar entry limit exceeded")));
         }
 
+        let stored = parse_tar_number(&hdr[148..156])?;
+        hdr[148..156].fill(b' ');
+        if stored != hdr.iter().map(|&b| u64::from(b)).sum::<u64>() {
+            return Err(PkgError::InvalidFormat(String::from("tar header checksum mismatch")));
+        }
         let typeflag = hdr[156];
-        let size = next_pax_size.take().unwrap_or_else(|| parse_tar_octal(&hdr[124..136]));
-        let mode = (parse_tar_octal(&hdr[100..108]) as u32) & 0o7777;
+        let size = match next_pax_size.take() {
+            Some(n) => n,
+            None => parse_tar_number(&hdr[124..136])?,
+        };
+        let mode = (parse_tar_number(&hdr[100..108])? as u32) & 0o7777;
         let pad = (512 - (size % 512)) % 512;
         let size_with_pad = size
             .checked_add(pad)
@@ -255,20 +279,9 @@ pub fn extract_tar_stream<R: ByteSource, S: FsSink>(
                         sink.mkdir_p(pdir, 0o755)?;
                     }
                 }
-                let mut fh = sink.create_file(&host_path, if mode == 0 { 0o644 } else { mode })?;
-                let mut rem = size;
-                while rem > 0 {
-                    let want = (rem as usize).min(copy_buf.len());
-                    let n = reader.read(&mut copy_buf[..want])?;
-                    if n == 0 {
-                        return Err(PkgError::InvalidFormat(String::from("truncated tar file")));
-                    }
-                    sink.write_file(&mut fh, &copy_buf[..n])?;
-                    rem -= n as u64;
-                    total_bytes = total_bytes.saturating_add(n as u64);
-                }
-                sink.finish_file(fh)?;
-                reader.skip_exact(pad)?;
+                let fh = sink.create_file(&host_path, if mode == 0 { 0o644 } else { mode })?;
+                copy_member(reader, sink, fh, &mut copy_buf, size, pad)?;
+                total_bytes += size;
                 extracted += 1;
             }
             b'2' => {
@@ -442,20 +455,9 @@ pub fn extract_cpio_stream<R: ByteSource, S: FsSink>(
                     sink.mkdir_p(pdir, 0o755)?;
                 }
             }
-            let mut fh = sink.create_file(&host_path, mode & 0o7777)?;
-            let mut rem = filesize;
-            while rem > 0 {
-                let want = (rem as usize).min(copy_buf.len());
-                let n = reader.read(&mut copy_buf[..want])?;
-                if n == 0 {
-                    return Err(PkgError::InvalidFormat(String::from("truncated cpio file")));
-                }
-                sink.write_file(&mut fh, &copy_buf[..n])?;
-                rem -= n as u64;
-                total_bytes = total_bytes.saturating_add(n as u64);
-            }
-            sink.finish_file(fh)?;
-            reader.skip_exact(data_pad as u64)?;
+            let fh = sink.create_file(&host_path, mode & 0o7777)?;
+            copy_member(reader, sink, fh, &mut copy_buf, filesize, data_pad as u64)?;
+            total_bytes += filesize;
             extracted += 1;
         } else {
             reader.skip_exact(filesize + data_pad as u64)?;

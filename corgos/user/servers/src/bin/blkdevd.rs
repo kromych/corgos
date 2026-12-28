@@ -327,10 +327,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::BlkRead as u64 || op == PosixOp::BlkWrite as u64 {
                     let is_write = op == PosixOp::BlkWrite as u64;
                     let lba = msg.words[0];
-                    let sector_count = (msg.words[1] as usize).min(MAX_SECTORS_PER_REQ);
-                    let bytes = sector_count * SECTOR_SIZE;
+                    let sector_count = msg.words[1] as usize;
                     let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
-                    if client_shm == 0 || sector_count == 0 {
+                    if client_shm == 0 || !(1..=MAX_SECTORS_PER_REQ).contains(&sector_count)
+                        || (capacity_sectors != 0 && msg.words[1] > capacity_sectors.saturating_sub(lba))
+                    {
                         if client_shm != 0 {
                             let _ = sys::cap_delete(client_shm);
                         }
@@ -340,6 +341,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                         continue;
                     }
 
+                    let bytes = sector_count * SECTOR_SIZE;
                     if ramdisk_va != 0 {
                         let byte_off = (lba as usize).saturating_mul(SECTOR_SIZE);
                         let mut reply = IpcMsg::default();

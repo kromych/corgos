@@ -8,9 +8,10 @@
 
 extern crate alloc;
 
-use alloc::string::String;
+use alloc::format;
 use alloc::vec::Vec;
 use corgos_abi::posix::O_RDONLY;
+use corgos_apps::blocking_io::{for_each_line, read, write_all};
 use corgos_elf_posix::cli_tools::{format_xxd, reverse_xxd};
 use libposix::{self as posix, pprintln};
 
@@ -22,124 +23,158 @@ fn parse_num(s: &str) -> Option<usize> {
     }
 }
 
-fn read_all_fd(fd: i32, limit: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = posix::read(fd, &mut buf);
-        if n <= 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n as usize]);
-        if out.len() >= limit {
-            break;
+fn fail(reason: &str) -> ! {
+    let _ = write_all(2, format!("xxd: {reason}\n").as_bytes());
+    posix::exit(1)
+}
+
+fn reverse(fd: i32, plain: bool) -> Result<(), i32> {
+    let mut out = Vec::with_capacity(8192);
+    if plain {
+        // Hex byte pairs can straddle both newlines and individual reads.
+        let mut high = None;
+        let mut buf = [0; 8192];
+        loop {
+            let n = read(fd, &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            for &b in &buf[..n] {
+                if let Some(digit) = (b as char).to_digit(16) {
+                    if let Some(h) = high.take() {
+                        out.push(h | digit as u8);
+                    } else {
+                        high = Some((digit as u8) << 4);
+                    }
+                }
+            }
+            write_all(1, &out)?;
+            out.clear();
         }
     }
-    out
+    for_each_line(fd, 8 * 1024 * 1024, |line| {
+        out.extend_from_slice(&reverse_xxd(line, false));
+        if out.len() >= 8192 {
+            write_all(1, &out)?;
+            out.clear();
+        }
+        Ok(true)
+    })?;
+    write_all(1, &out)
+}
+
+#[derive(Default)]
+struct Dump {
+    cols: usize,
+    group: usize,
+    plain: bool,
+    uppercase: bool,
+    skip: usize,
+    limit: Option<usize>,
+}
+
+impl Dump {
+    fn render(&self, fd: i32) -> Result<(), i32> {
+        let mut buf = [0; 8192];
+        let mut skip = self.skip;
+        while skip > 0 {
+            let take = skip.min(buf.len());
+            let n = read(fd, &mut buf[..take])?;
+            if n == 0 {
+                return Ok(());
+            }
+            skip -= n;
+        }
+        let mut at = self.skip as u64;
+        let mut left = self.limit.unwrap_or(usize::MAX);
+        let row = if self.plain { 30 } else { self.cols };
+        let mut kept = 0;
+        loop {
+            let end = kept + left.min(buf.len() - kept);
+            let n = if left == 0 {
+                0
+            } else {
+                read(fd, &mut buf[kept..end])?
+            };
+            left -= n;
+            let total = kept + n;
+            let take = if n == 0 { total } else { total - total % row };
+            if take > 0 {
+                let text = format_xxd(
+                    &buf[..take],
+                    at,
+                    self.cols,
+                    self.group,
+                    self.plain,
+                    self.uppercase,
+                );
+                write_all(1, text.as_bytes())?;
+                at += take as u64;
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            buf.copy_within(take..total, 0);
+            kept = total - take;
+        }
+    }
 }
 
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
-    let mut cols: usize = 16;
-    let mut group: usize = 2;
-    let mut max_len: Option<usize> = None;
-    let mut seek_off: usize = 0;
-    let mut plain = false;
-    let mut reverse = false;
-    let mut uppercase = false;
-    let mut path: Option<String> = None;
-
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut dump = Dump {
+        cols: 16,
+        group: 2,
+        ..Default::default()
+    };
+    let mut revert = false;
+    let mut path = None;
+    let mut args = args.iter().skip(1).map(|a| a.as_str());
+    while let Some(arg) = args.next() {
+        match arg {
             "-h" | "--help" => {
-                pprintln!("usage: xxd [-c cols] [-g group] [-l len] [-s offset] [-p] [-r] [-u] [file]");
+                pprintln!(
+                    "usage: xxd [-c cols] [-g group] [-l len] [-s offset] [-p] [-r] [-u] [file]"
+                );
                 posix::exit(0);
             }
-            "-c" if i + 1 < args.len() => {
-                cols = parse_num(&args[i + 1]).unwrap_or(16).clamp(1, 256);
-                i += 2;
+            "-c" | "-g" | "-l" | "-s" => {
+                let n = args
+                    .next()
+                    .and_then(parse_num)
+                    .unwrap_or_else(|| fail("expected a number"));
+                match arg {
+                    "-c" if (1..=256).contains(&n) => dump.cols = n,
+                    "-g" if n <= 64 => dump.group = n,
+                    "-l" => dump.limit = Some(n),
+                    "-s" => dump.skip = n,
+                    _ => fail("column or group size out of range"),
+                }
             }
-            "-g" if i + 1 < args.len() => {
-                group = parse_num(&args[i + 1]).unwrap_or(2).clamp(0, 64);
-                i += 2;
-            }
-            "-l" if i + 1 < args.len() => {
-                max_len = parse_num(&args[i + 1]);
-                i += 2;
-            }
-            "-s" if i + 1 < args.len() => {
-                seek_off = parse_num(&args[i + 1]).unwrap_or(0);
-                i += 2;
-            }
-            "-p" | "-ps" | "-plain" => {
-                plain = true;
-                i += 1;
-            }
-            "-r" | "-revert" => {
-                reverse = true;
-                i += 1;
-            }
-            "-u" => {
-                uppercase = true;
-                i += 1;
-            }
-            other if !other.starts_with('-') => {
-                path = Some(String::from(other));
-                i += 1;
-            }
-            other => {
-                pprintln!("xxd: unknown option '{other}'");
-                posix::exit(1);
-            }
+            "-p" | "-ps" | "-plain" => dump.plain = true,
+            "-r" | "-revert" => revert = true,
+            "-u" => dump.uppercase = true,
+            p if path.is_none() && (p == "-" || !p.starts_with('-')) => path = Some(p),
+            _ => fail(&format!("unexpected argument '{arg}'")),
         }
     }
-
-    let raw = if let Some(ref p) = path {
-        let fd = posix::open(p, O_RDONLY, 0);
-        if fd < 0 {
-            pprintln!("xxd: cannot open '{p}' (err={fd})");
-            posix::exit(1);
-        }
-        let data = read_all_fd(fd, 8 * 1024 * 1024);
-        posix::close(fd);
-        data
+    let file = path.filter(|p| *p != "-");
+    let fd = file.map_or(0, |p| posix::open(p, O_RDONLY, 0));
+    if fd < 0 {
+        fail(&format!("cannot open input ({fd})"));
+    }
+    let result = if revert {
+        reverse(fd, dump.plain)
     } else {
-        read_all_fd(0, 8 * 1024 * 1024)
+        dump.render(fd)
     };
-
-    if reverse {
-        let text = core::str::from_utf8(&raw).unwrap_or("");
-        let decoded = reverse_xxd(text, plain);
-        let mut off = 0usize;
-        while off < decoded.len() {
-            let take = (decoded.len() - off).min(65536);
-            let n = posix::write(1, &decoded[off..off + take]);
-            if n <= 0 {
-                break;
-            }
-            off += n as usize;
-        }
-        posix::exit(0);
+    if file.is_some() && posix::close(fd) < 0 {
+        fail("close failed");
     }
-
-    let start = seek_off.min(raw.len());
-    let end = match max_len {
-        Some(l) => start.saturating_add(l).min(raw.len()),
-        None => raw.len(),
-    };
-    let rendered = format_xxd(&raw[start..end], start as u64, cols, group, plain, uppercase);
-    let bytes = rendered.as_bytes();
-    let mut off = 0usize;
-    while off < bytes.len() {
-        let take = (bytes.len() - off).min(65536);
-        let n = posix::write(1, &bytes[off..off + take]);
-        if n <= 0 {
-            break;
-        }
-        off += n as usize;
+    if let Err(e) = result {
+        fail(&format!("conversion failed ({e})"));
     }
     posix::exit(0);
 }

@@ -247,15 +247,11 @@ pub fn handle_linux_read(
             let Some(pipe) = st.pipes.get_mut(&pipe_id) else {
                 return Some(-EBADF as i64);
             };
-            if !pipe.buf.is_empty() || pipe.writers == 0 {
-                let take = max_len.min(pipe.buf.len());
-                let mut tmp = vec![0u8; take];
-                st.pipe_poll_pending |= take != 0 && pipe.buf.len() == PIPE_BUF_CAP;
-                let got = pipe.pop_into_slice(&mut tmp);
-                if got > 0 && sys::vm_write(aspace, dst_va, &tmp[..got]).is_err() {
-                    return Some(-EFAULT as i64);
-                }
-                Some(got as i64)
+            if max_len == 0 || !pipe.buf.is_empty() || pipe.writers == 0 {
+                let full = pipe.buf.len() == PIPE_BUF_CAP;
+                let got = pipe.read_linux(max_len, aspace, dst_va);
+                st.pipe_poll_pending |= full && got > 0;
+                Some(got)
             } else if is_nonblock {
                 Some(-EAGAIN as i64)
             } else if has_pending_chld {

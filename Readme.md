@@ -41,6 +41,7 @@ Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-wa
   - [System Administration, Time, and Networking](#system-administration-time-and-networking)
   - [Web Browser](#web-browser)
   - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
+  - [DNS and network throughput](#dns-and-network-throughput)
   - [Included Commands](#included-commands)
   - [Users, Limits, PKI, and Jails](#users-limits-pki-and-jails)
   - [System Diagnostics and Recovery](#system-diagnostics-and-recovery)
@@ -48,6 +49,7 @@ Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-wa
 - **[Developer Manual](#developer-manual)**
   - [Build Host Setup](#build-host-setup)
   - [Workspace Layout](#workspace-layout)
+  - [Development plans](#development-plans)
   - [Building, Running, and Media Generation](#building-running-and-media-generation)
   - [Verification Gates and Coding Standards](#verification-gates-and-coding-standards)
   - [Bare-Metal Verification](#bare-metal-verification)
@@ -222,9 +224,15 @@ Run [`snout --preview`](docs/snout.md#preview-before-saving) to frame a photo. P
 
 For a [two-way video call on a LAN](docs/snout.md#video-calls-on-a-lan), run `snout --identity snout.key` on each CorgOS console. Exchange the displayed fingerprints over a trusted channel. Start `--answer` on one console and `--call` on the other. Both people confirm locally before TLS 1.3 authenticates both devices and the cameras start. Snout targets 30 fps and shows the measured rate. Press **Q** to hang up or the call ends after one minute. For one-way snapshots use `--receive` and `--send`.
 
+For [direct voice calls](docs/snout.md#direct-voice-calls), use `snout --voice-answer` and `snout --voice-call` with the same verified fingerprints. Press **M** and enter the local challenge to talk. Use headphones to avoid echo.
+
 For [unencrypted two-way video](docs/snout.md#unencrypted-calls-on-one-subnet) on a trusted subnet, select **LAN** in Snout Camera or use `snout --lan-call` and `snout --lan-answer`. Enter the other machine’s IPv4 address and the same port at both ends. Both users confirm on the console. **UNENCRYPTED** stays visible during the call. Others on the network could view or alter the video.
 
 Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
+
+Up to eight audio inputs can play together. Each Bark process has its own queue. Volume and mute are shared. Run `sudo cat /proc/audio` to check `active_inputs` and `mixed_frames`. The latter counts frames with nonzero samples from at least two inputs while unmuted.
+
+For a private voice note, run `record --seconds 10 note.wav` or `snout --record --seconds 15 note.mp3` on the active local console. Enter the displayed four digits to start. [Voice recordings](docs/snout.md#voice-notes) require a supported HDA input.
 
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
 
@@ -248,7 +256,7 @@ Open **Start > Snout Camera** and press **M**. Enter the homeserver and room ID.
 snout --matrix-join-secure chat.example.org --token matrix/session matrix '!room:example.org'
 ```
 
-Both capture devices start off. Press **C**, then **Y** to share the camera. Press **M** and enter the displayed code to speak. The microphone prompt stops an active camera. Voice is half duplex, so press **M** again to mute and listen. Each grant lasts up to 60 seconds. Press **Q** to hang up.
+Both capture devices start off. Press **C**, then **Y** to share the camera. Press **M** and enter the displayed code to speak. The microphone prompt stops an active camera. You can speak and listen at the same time. Press **M** again to mute. Use headphones to avoid echo. Each grant lasts up to 60 seconds. Press **Q** to hang up.
 
 The default mode requires a verified device and end-to-end encrypted media. **F6** selects [unencrypted rooms](docs/snout.md#join-wait-or-ring-in-an-unencrypted-room) using `~/matrix.token`. The media server can access those calls and Snout keeps physical capture off. Both modes need a LiveKit server reachable over secure WebSockets and UDP at the same IPv4 address. See [supported deployments](docs/snout.md#supported-deployments) for the tested versions and limits.
 
@@ -348,7 +356,15 @@ mail read imap.example.org alice 42
 mail send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
 ```
 
+See the [cloud storage and desktop mail estimates](docs/cloud_and_desktop_mail.md) for provider requirements and proposed features.
+
 ![CorgOS console showing a detached session, leap day, feeds and Matrix messages from offline test files](docs/screenshots/terminal.png)
+
+### DNS and network throughput
+
+Use `nslookup example.org` for an address or `nslookup -type=MX example.org` for mail servers. An optional final IPv4 address selects a specific DNS server.
+
+To measure one TCP stream between two machines, run `iperf -s -1` on the receiver and `iperf -c 192.0.2.1 -t 10` on the sender, substituting the receiver's address. Add `-R` on the client to reverse direction. Either side can use the standard iperf3 program. The CorgOS shell accepts `iperf3`, `ipperf` and `nslokkup` as aliases.
 
 ### Included Commands
 
@@ -360,10 +376,10 @@ mail send smtp.example.org alice alice@example.org bob@example.org 'Test message
 | Hardware and firmware | `lspci`, `lsusb`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
-| Networking and SSH | `ip`, `ping`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
+| Networking and SSH | `ip`, `ping`, `nslookup`, `iperf`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
 | Web, feeds, chat, and mail | `sniff`, `feeds`, `irc`, `matrix`, `mail` |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
-| Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
+| Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `record`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `posixtest`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
@@ -495,6 +511,11 @@ The Cargo workspace separates hardware-independent logic into host-testable `no_
 
 The planned system Rust compiler is [badc](https://github.com/kromych/badc) once its Rust frontend, currently on `exp/rust`, is ready. The current build uses `rustc` and the installed `rust-src` component.
 
+### Development plans
+
+- [Cloud storage and desktop mail](docs/cloud_and_desktop_mail.md) covers provider support, shared desktop work and acceptance tests.
+- [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) covers the X1 and 9370 controllers, keyboards, headphones, headset voice and AirDrop feasibility.
+
 ### Building, Running, and Media Generation
 
 Use `run.py -a` to build and boot one target under QEMU. The `-b` option builds both architectures without launching QEMU.
@@ -547,6 +568,13 @@ python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
+Use the release binaries for these audio and network checks. The mixing test needs FFmpeg and a local Freedoom IWAD containing `DEMO1`. Bark plays a calibration tone on tty1. On tty2 a second player plays a different tone, then DOOM runs with sound effects. The test checks the mixer counters and the captured HDA waveform for both pairs. The network test uses loopback DNS fixtures and a local `iperf3` executable for both client and server tests. Add `-a aarch64` to test ARM64.
+
+```sh
+python3 tools/test_bark_doom.py --wad /path/to/freedoom1.wad
+python3 tools/test_net_tools.py
+```
+
 The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The default uses VirtIO-Net. Pass `--usb-net` to exercise two CDC-ECM adapters through `xhcid` and `netd`. The server waits for all 32 transfers and deliberately sends one wrong byte count in a later run to check failure handling.
@@ -556,6 +584,8 @@ The [Snout guest tests](docs/snout.md#test-native-matrix-video-and-voice) exerci
 The [host TCP benchmark](docs/perf_parallel_scp.md#shared-nic-queues) runs eight uploads and eight downloads through the shared NIC ring used by Wi-Fi, USB and Realtek Ethernet. It checks every byte and reports elapsed time and peak queued frames.
 
 ### Verification Gates and Coding Standards
+
+The [reliability review](docs/reliability_review.md) records filesystem interruption tests, bounded storage and network models, known limits and reproduction commands.
 
 Enable the repository hooks once per clone with `python3 tools/gate.py --install-hooks`. The hooks run the commit and push gates automatically. To run either gate manually, use its corresponding command.
 

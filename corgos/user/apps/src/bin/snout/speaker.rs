@@ -2,7 +2,7 @@
 //! Keep the current call viewable if the output is busy or revoked.
 use super::posix;
 use corgos_abi::posix::EAGAIN;
-use corgos_rtc::Receiver;
+use corgos_rtc::{playout::Reader, Receiver};
 
 #[derive(Default)]
 pub(super) struct Speaker {
@@ -21,20 +21,6 @@ pub(super) struct Speaker {
 }
 
 impl Speaker {
-    /// Half duplex until we can measure acoustic echo and route headsets.
-    pub fn suspend(&mut self, rx: &mut Receiver, ms: u64) {
-        self.stream = None;
-        self.status = None;
-        self.pending_drain = false;
-        if let Some(mut buffer) = rx.playout(ms) {
-            for _ in 0..8 {
-                if buffer.pop().is_none() {
-                    break;
-                }
-            }
-        }
-    }
-
     fn observe(&mut self, status: posix::AudioStatus) {
         let drains = status
             .underruns
@@ -45,8 +31,8 @@ impl Speaker {
         self.status = Some(status);
     }
 
-    fn pump(&mut self, rx: &mut Receiver, now: u64) -> Result<(), i32> {
-        let Some(mut buffer) = rx.playout(now) else {
+    fn pump(&mut self, source: Option<Reader<'_>>, now: u64) -> Result<(), i32> {
+        let Some(mut buffer) = source else {
             self.stream = None;
             self.status = None;
             self.pending_drain = false;
@@ -67,7 +53,6 @@ impl Speaker {
         }
         // Batch adjacent blocks into one IPC, including at most 120 ms
         // across the driver, pending DMA and this write.
-        self.scratch.clear();
         let queued = self.status.map_or(0, |s| s.queued_frames);
         let before = buffer.dtx();
         let mut resumed = false;
@@ -87,10 +72,7 @@ impl Speaker {
                 self.stream = Some(posix::AudioStream::open()?);
             }
             let sink = self.stream.as_mut().unwrap();
-            let result = sink.try_write(&self.scratch);
-            self.scratch.fill(0);
-            core::hint::black_box(&self.scratch);
-            match result {
+            match sink.try_write(&self.scratch) {
                 Ok(status) => {
                     self.frames += (self.scratch.len() / 2) as u64;
                     self.observe(status);
@@ -119,8 +101,13 @@ impl Speaker {
         Ok(())
     }
 
-    pub fn update(&mut self, rx: &mut Receiver, now: u64) {
-        if self.pump(rx, now).is_err() {
+    pub fn update(&mut self, source: Option<Reader<'_>>, now: u64) {
+        let result = self.pump(source, now);
+        // Opening the output can fail after decoding a whole batch.
+        self.scratch.fill(0);
+        core::hint::black_box(&self.scratch);
+        self.scratch.clear();
+        if result.is_err() {
             self.stream = None;
             self.status = None;
             self.failed = true;

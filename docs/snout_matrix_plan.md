@@ -22,7 +22,7 @@ listening, viewing and sending a generated chart. They never enable capture.
 | E. Sound | A [bounded Opus queue](../corgos/rtc/src/playout.rs) feeds revocable 48 kHz PCM playback. Sender reports and queued audio guide video timing. Snout can also play an audio-only call. | [LiveKit guest](../tools/test_livekit_guest.py) with `--audio` or `--audio-only`, plus [driver tests](../tools/test_audio.py). |
 | F. Protection | [Device state](../corgos/matrix_device/src) records pinned keys, Olm sessions, bounded inbound Megolm sessions and a sync cursor. The [protected profile](../corgos/user/apps/src/bin/matrix/secure.rs) binds frame keys to a single participant. | [Device tests](../tools/test_matrix_device.py) exercise trust, ownership, replay, policy change and revocation. A stock browser verifies the return chart after a key change. |
 | G. Camera | A generated moving chart exercises publishing, pause and resume. **C** then **Y** authorizes an MJPEG camera for up to a minute in a verified call. | The browser decodes the chart. The guest checks rejection of a camera request. Live camera acceptance still needs a person at each laptop. |
-| H. Voice | The [microphone service](../corgos/user/servers/src/microphone.rs) requires a fresh local challenge. Snout sends Opus in half duplex and releases input on mute. | [Microphone tests](../tools/test_mic.py) cover cancellation, expiry, exit and console switch. Chromium receives encrypted audio from emulated HDA. |
+| H. Voice | The [microphone service](../corgos/user/servers/src/microphone.rs) requires a fresh local challenge. Snout plays incoming audio while sending Opus and releases input on mute. | [Microphone tests](../tools/test_mic.py) cover cancellation, expiry, exit and console switch. Chromium receives encrypted audio from emulated HDA. |
 | I. Controls | [Ringing](../corgos/user/apps/src/bin/matrix/ringing.rs) uses authenticated notifications and declines for encrypted two-person rooms. [Ordinary controls](../corgos/user/apps/src/bin/matrix/control.rs) handle unencrypted rooms. | [Browser controls](../tools/test_element_controls.py) exercise both callers, both declines, membership and authorization. Guest fixtures include missed calls and another device answering. |
 
 ## Interoperability boundary
@@ -159,7 +159,7 @@ local stop within 500 ms.
 Further profiles need separate interoperability tests. These include
 cross-signing and SAS, encrypted sticky membership, reconnect with fresh
 authorization, TURN, multiple media servers and group calls. General
-encrypted chat and full-duplex speakerphone operation are outside the
+encrypted chat and acoustic echo cancellation are outside the
 current implementation.
 
 Protocol references include [Element Call modes](https://github.com/element-hq/element-call/blob/v0.30.2/docs/matrix_rtc_modes.md),

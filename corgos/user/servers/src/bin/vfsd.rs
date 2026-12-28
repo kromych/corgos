@@ -2874,10 +2874,10 @@ impl VfsState {
         Ok(0)
     }
 
-    fn rename_tmp(&mut self, old: &str, new: &str) -> Result<u64, i32> {
+    fn rename_tmp(&mut self, old: &str, new: &str) -> Result<bool, i32> {
         let dir = self.tmpfs.get(old).ok_or(-ENOENT)?.is_dir();
         if old == new {
-            return Ok(0);
+            return Ok(false);
         }
         let prefix = format!("{old}/");
         if dir && new.starts_with(&prefix) {
@@ -2908,7 +2908,55 @@ impl VfsState {
                 self.tmpfs.insert(format!("{new}{}", &key[old.len()..]), child);
             }
         }
-        Ok(0)
+        Ok(true)
+    }
+
+    // Report no-op renames to keep descriptors on both paths attached. Flush
+    // only the affected mount: ext2 already completes writeback with undo data.
+    fn rename_paths(&mut self, old: &str, new: &str, strict: bool) -> Result<bool, i32> {
+        if strict && old.rsplit_once('/').map(|p| p.0) != new.rsplit_once('/').map(|p| p.0) {
+            return Err(-EXDEV);
+        }
+        if old == "/tmp" || new == "/tmp" {
+            return Err(-EBUSY);
+        }
+        if self.find_iso_mount(new).is_some() || self.find_ntfs_mount_sub(new).is_some() {
+            return Err(-EROFS);
+        }
+        match (old.strip_prefix("/tmp/"), new.strip_prefix("/tmp/")) {
+            (Some(src), Some(dst)) => return self.rename_tmp(src, dst),
+            (None, None) => (),
+            _ => return Err(-EXDEV),
+        }
+        match (self.find_fat_mount_sub(old), self.find_fat_mount_sub(new)) {
+            (Some((i, src)), Some((j, dst))) if i == j => {
+                if strict {
+                    return Err(-EOPNOTSUPP);
+                }
+                let fs = &mut self.fat_mounts[i].fs;
+                let changed = fs.rename_changed(src, dst)?;
+                if changed {
+                    fs.device().flush_dirty_blocks()?;
+                }
+                return Ok(changed);
+            }
+            (None, None) => (),
+            _ => return Err(-EXDEV),
+        }
+        match (self.find_ext_mount_sub(old), self.find_ext_mount_sub(new)) {
+            (Some((i, src)), Some((j, dst))) if i == j => {
+                self.ext_mounts[i].fs.rename_changed(src, dst)
+            }
+            (None, None) => self.ext2.as_mut().ok_or(-ENOENT)?.rename_changed(old, new),
+            _ => Err(-EXDEV),
+        }
+    }
+
+    // Link operations are implemented only by ext filesystems. Never
+    // direct a link to a hidden directory beneath another mount.
+    fn unsupported_link_path(&self, path: &str) -> bool {
+        virtual_path(path) || self.find_fat_mount_sub(path).is_some()
+            || self.find_iso_mount(path).is_some() || self.find_ntfs_mount_sub(path).is_some()
     }
 
     fn handle_mutate_ops(&mut self, op: u64, path: &str, msg: &IpcMsg, data_shm: u32) -> IpcMsg {
@@ -3059,6 +3107,8 @@ impl VfsState {
             x if x == PosixOp::ReadLink as u64 => {
                 let res = if let Some((idx, sub)) = self.find_ntfs_mount_sub(path) {
                     self.ntfs_mounts[idx].fs.read_symlink(sub)
+                } else if self.unsupported_link_path(path) {
+                    Err(-EINVAL)
                 } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     self.ext_mounts[idx].fs.readlink_path(sub)
                 } else {
@@ -3083,7 +3133,9 @@ impl VfsState {
                     return reply;
                 }
                 let (uid, gid) = unpack_owner(msg.words[3]);
-                let res = if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
+                let res = if self.unsupported_link_path(path) {
+                    Err(-EOPNOTSUPP)
+                } else if let Some((idx, sub)) = self.find_ext_mount_sub(path) {
                     ext_mount_meta_dirty = Some(idx);
                     self.ext_mounts[idx]
                         .fs
@@ -3105,6 +3157,10 @@ impl VfsState {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
                 if new_path.is_empty() || new_path.len() as u64 != msg.words[1] {
                     reply.words[0] = (-EIO as i64) as u64;
+                    return reply;
+                }
+                if self.unsupported_link_path(path) || self.unsupported_link_path(&new_path) {
+                    reply.words[0] = (-EXDEV as i64) as u64;
                     return reply;
                 }
                 let res = match (
@@ -3137,61 +3193,11 @@ impl VfsState {
                     return reply;
                 }
                 let strict = x == PosixOp::RenameAtomic as u64;
-                let res: Result<u64, i32> = if strict
-                    && path.rsplit_once('/').map(|p| p.0) != new_path.rsplit_once('/').map(|p| p.0)
-                {
-                    Err(-EXDEV)
-                } else if path == "/tmp" || new_path == "/tmp" {
-                    Err(-EBUSY)
-                } else if let (Some(old_sub), Some(new_sub)) =
-                    (path.strip_prefix("/tmp/"), new_path.strip_prefix("/tmp/"))
-                {
-                    self.rename_tmp(old_sub, new_sub)
-                } else if path.starts_with("/tmp/") || new_path.starts_with("/tmp/") {
-                    Err(-EXDEV)
-                } else if let (Some((i1, s1)), Some((i2, s2))) = (
-                    self.find_fat_mount_sub(path),
-                    self.find_fat_mount_sub(&new_path),
-                ) {
-                    if strict {
-                        Err(-EOPNOTSUPP)
-                    } else if i1 == i2 {
-                        fat_mount_meta_dirty = Some(i1);
-                        self.fat_mounts[i1].fs.rename(s1, s2).map(|()| 0)
-                    } else {
-                        Err(-EXDEV)
-                    }
-                } else {
-                    match (
-                        self.find_ext_mount_sub(path),
-                        self.find_ext_mount_sub(&new_path),
-                    ) {
-                        (Some((i1, s1)), Some((i2, s2))) if i1 == i2 => {
-                            self.ext_mounts[i1].fs.rename_changed(s1, s2).map(|changed| {
-                                reply.words[1] = u64::from(!changed);
-                                0
-                            })
-                        }
-                        (Some(_), _) | (_, Some(_)) => Err(-EXDEV),
-                        (None, None) => match self.ext2.as_mut() {
-                            Some(fs) => fs.rename_changed(path, &new_path).map(|changed| {
-                                reply.words[1] = u64::from(!changed);
-                                0
-                            }),
-                            None => Err(-ENOENT),
-                        },
-                    }
-                };
-                reply.words[0] = match res {
-                    Ok(v) => v,
-                    Err(e) => (e as i64) as u64,
-                };
-                // ext2 has completed writeback with undo data still held.
-                // A later error flushing an unrelated root must not turn a
-                // successful rename into a failure at the POSIX layer.
-                if fat_mount_meta_dirty.is_none() {
-                    return reply;
+                match self.rename_paths(path, &new_path, strict) {
+                    Ok(changed) => reply.words[1] = u64::from(!changed),
+                    Err(e) => reply.words[0] = (e as i64) as u64,
                 }
+                return reply;
             }
 
             x if x == PosixOp::Truncate as u64 => {
@@ -3567,11 +3573,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             || st
                 .ext_mounts
                 .iter()
-                .any(|m| m.fs.device().has_dirty() || m.fs.device().needs_device_flush())
+                .any(|m| m.fs.device().needs_device_flush())
             || st
                 .fat_mounts
                 .iter()
-                .any(|m| m.fs.device().has_dirty() || m.fs.device().needs_device_flush());
+                .any(|m| m.fs.device().needs_device_flush());
         wait_items[0].triggered_badge = 0;
         let timeout_ns = if needs_flush { 500_000_000 } else { 0 };
         let wait_res = sys::event_wait(&mut wait_items, timeout_ns);

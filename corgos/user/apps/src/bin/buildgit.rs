@@ -3,7 +3,7 @@
 //! Orders `GIT_SOURCE_DAG` (`expat -> zlib -> openssl -> curl -> pcre2 -> git`)
 //! with `corgos_abi::toposort::topo_sort`, fetches and extracts source tarballs
 //! via `/bin/pkgget`, and builds each package inside the `/linux` chroot jail.
-//! Pass `--plan` or `--verify` to print the resolved build order and exit.
+//! Pass `--plan` to print the build order or `--verify` to check the installed git.
 //!
 //! Known limitations:
 //! - Requires a Linux C/Rust toolchain already installed under `/linux` (e.g.,
@@ -16,34 +16,64 @@
 
 extern crate alloc;
 
-use alloc::format;
+use alloc::{format, vec::Vec};
 use corgos_abi::boot::is_x86_64_arch;
+use corgos_abi::posix::{EINTR, O_CREAT, O_TRUNC, O_WRONLY};
 use corgos_abi::toposort::{topo_sort, BuildSystem, GIT_SOURCE_DAG, MAX_PACKAGES};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln};
 
 fn run_cmd(path: &str, args: &[&str]) -> i32 {
     let pid = posix::fork();
+    if pid < 0 {
+        return 1;
+    }
     if pid == 0 {
         posix::execve(path, args);
         posix::exit(127);
-    } else if pid > 0 {
-        if let Ok((_, status)) = posix::waitpid(pid, 0) {
-            return (status >> 8) & 0xFF;
+    }
+    loop {
+        match posix::waitpid(pid, 0) {
+            Err(e) if e == -EINTR => continue,
+            Ok((child, status)) if child == pid as u32 && status & 0xff == 0 => {
+                return (status >> 8) & 0xff;
+            }
+            _ => return 1,
         }
     }
-    -1
 }
 
 fn run_in_jail(cmd: &str) -> i32 {
     run_cmd("/linux/bin/sh", &["/bin/sh", "-c", cmd])
 }
 
+fn verify_git() {
+    if run_in_jail("/usr/local/bin/git --version") != 0 {
+        pprintln!("[buildgit] ERROR: installed git failed verification");
+        posix::exit(7);
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start(arg0: u64) -> ! {
-    let args = posix::read_args(arg0);
-    let plan_only = args.iter().any(|a| a == "--plan" || a == "--verify");
+    let argv = posix::read_args(arg0);
+    let args: Vec<_> = argv.iter().skip(1).map(|arg| arg.as_str()).collect();
+    let plan_only = match args.as_slice() {
+        [] => false,
+        ["--plan"] => true,
+        ["--verify"] => {
+            verify_git();
+            posix::exit(0);
+        }
+        [op @ "--fetch", src, flag @ "-o", dst] | [op @ "--untar", src, flag @ "-C", dst] => {
+            posix::exit(run_cmd("/bin/pkgget", &["pkgget", op, src, flag, dst]));
+        }
+        _ => {
+            pprintln!("usage: buildgit [--plan | --verify | --fetch URL -o OUT | --untar ARCHIVE -C DIR]");
+            posix::exit(2);
+        }
+    };
 
     let mut order = [0usize; MAX_PACKAGES];
     let count = match topo_sort(GIT_SOURCE_DAG, &mut order) {
@@ -117,7 +147,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     for step in 0..count {
         let pkg = GIT_SOURCE_DAG[order[step]];
         let done_stamp = format!("/linux/var/lib/corgos-build/{}-{}.built", pkg.name, pkg.version);
-        if posix::stat(&done_stamp).is_ok() {
+        if posix::stat(&done_stamp).is_ok_and(|s| s.st_size == 3)
+            && posix::read_file_bytes(&done_stamp).as_deref() == Ok(b"ok\n")
+        {
+            if pkg.name == "git" {
+                verify_git();
+            }
             pprintln!("[buildgit] [{}/{}] {}-{} already built (cached)", step + 1, count, pkg.name, pkg.version);
             continue;
         }
@@ -178,17 +213,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let _ = posix::sync();
             posix::exit(6);
         }
-        let fd = posix::open(&done_stamp, corgos_abi::posix::O_CREAT | corgos_abi::posix::O_WRONLY, 0o644);
-        if fd >= 0 {
-            let _ = posix::write(fd, b"ok\n");
-            posix::close(fd);
+        if pkg.name == "git" {
+            verify_git();
         }
-        let _ = posix::sync();
+        let fd = posix::open(&done_stamp, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+        let written = fd >= 0 && posix::write(fd, b"ok\n") == 3;
+        if fd < 0 || posix::close(fd) != 0 || !written || posix::sync() != 0 {
+            pprintln!("[buildgit] cannot save {done_stamp}");
+            posix::exit(5);
+        }
         pprintln!("[buildgit] [{}/{}] SUCCESS: {}-{} installed to /usr/local!", step + 1, count, pkg.name, pkg.version);
     }
 
-    pprintln!("[buildgit] ALL 6 PACKAGES (expat -> zlib -> openssl -> curl -> pcre2 -> git) BUILT FROM SOURCE!");
-    let _ = run_in_jail("/usr/local/bin/git --version");
-    let _ = posix::sync();
+    pprintln!("[buildgit] ALL {count} PACKAGES BUILT FROM SOURCE!");
     posix::exit(0);
 }

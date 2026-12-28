@@ -14,3 +14,4 @@ pub mod hda;
 pub mod mixer;
 pub mod mp3;
 pub mod protocol;
+pub mod record;

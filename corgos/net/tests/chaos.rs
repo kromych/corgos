@@ -163,6 +163,35 @@ fn tcp_loss_recovery(watermark: usize) {
 }
 
 #[test]
+fn overlapping_pings_expire_independently_and_link_loss_clears_names() {
+    let (mut a, mut b) = endpoints();
+    let mut now = 0;
+    // Both processes use sequence one. Only the first request has a peer.
+    a.begin_ping(1, SERVER, 1, now);
+    a.begin_ping(2, [10, 0, 2, 99], 1, now);
+    for _ in 0..10 {
+        tick(&mut a, &mut b, &mut now);
+    }
+    assert_eq!(a.ping_result(2, 1), None);
+    assert_eq!(a.ping_result(1, 1), Some(true));
+    assert_eq!(a.ping_result(1, 1), Some(false));
+    a.poll(corgos_net::stack::PING_TIMEOUT_NS);
+    assert_eq!(a.ping_result(2, 1), Some(false));
+    now = corgos_net::stack::PING_TIMEOUT_NS + 1;
+    a.begin_ping(2, SERVER, 1, now);
+    for _ in 0..10 {
+        tick(&mut a, &mut b, &mut now);
+    }
+    assert_eq!(a.ping_result(2, 1), Some(true));
+    a.begin_ping(3, SERVER, 1, now);
+    a.dns_cache_insert("peer.local", u32::from_be_bytes(SERVER), now);
+    a.deactivate_external_link();
+    assert_eq!(a.ping_result(3, 1), Some(false));
+    assert_eq!(a.dns_lookup_cached("peer.local", now), None);
+    assert!(a.dns_servers().is_empty());
+}
+
+#[test]
 fn chaos_canceled_dns_batches_stop_retransmitting() {
     fn drop_queries(stack: &mut CorgosNetStack) -> usize {
         let mut count = 0;

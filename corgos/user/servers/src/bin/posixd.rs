@@ -606,6 +606,7 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let nonblock = proc.and_then(|p| p.fd_nonblock.get(fd)).copied().unwrap_or(false);
             match kind {
                 None | Some(FdKind::PipeWrite(_)) => reply.words[0] = (-EBADF as i64) as u64,
+                Some(_) if max_len == 0 => reply.words[0] = 0,
                 Some(FdKind::NullDev) => reply.words[0] = 0,
                 Some(FdKind::ZeroDev) => reply.words[0] = st.write_client_bytes(shm0, &vec![0u8; max_len]) as u64,
                 Some(FdKind::RandomDev) => {
@@ -621,13 +622,14 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                 }
                 Some(FdKind::VirtualFile { content, offset }) => {
                     let take = content.len().saturating_sub(offset).min(max_len);
-                    if take > 0 {
-                        st.write_client_bytes(shm0, &content[offset..offset + take]);
+                    if take > 0 && st.write_client_bytes(shm0, &content[offset..offset + take]) != take {
+                        reply.words[0] = (-EFAULT as i64) as u64;
+                    } else {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.fds[fd] = Some(FdKind::VirtualFile { content, offset: offset + take });
+                        }
+                        reply.words[0] = take as u64;
                     }
-                    if let Some(p) = st.procs.get_mut(&pid) {
-                        p.fds[fd] = Some(FdKind::VirtualFile { content, offset: offset + take });
-                    }
-                    reply.words[0] = take as u64;
                 }
                 Some(FdKind::SerialTty(tty)) => {
                     let tty_len = max_len.min(4096);
@@ -1400,7 +1402,8 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 return (reply, false, false);
             }
             let mut req = msg;
-            req.words[2] = 1;
+            req.words[2] = 1; // submit once, subsequent polls only collect
+            req.words[3] = pid as u64;
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
                     st.deferred_io.push(DeferredIo::NetPing {
@@ -1408,6 +1411,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         dst_ip: msg.words[0] as u32,
                         seq: msg.words[1] as u16,
                         reply_cap,
+                        deadline_ns: sys::clock_ns().saturating_add(corgos_net::stack::PING_TIMEOUT_NS),
                     });
                     deferred = true;
                 }

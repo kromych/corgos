@@ -4,10 +4,10 @@ NAME
     iso - inspect, unpack, or pack ISO 9660 images
 
 SYNOPSIS
-    iso <list <file.iso> | unpack <file.iso> <dest> | pack [--label VOLID] [--efi efi.img] <src_dir> <out.iso>>
+    iso <ls <file.iso> [path] | unpack <file.iso> <dest> | pack [--label VOLID] [--efi efi.img] <src_dir> <out.iso>>
 
 DESCRIPTION
-    Lists contents, extracts files, or builds bootable El Torito ISO 9660 images on disk.
+    Lists contents, extracts files, or builds bootable El Torito ISO 9660 images on disk. Pack accepts individual names up to 159 bytes. Unpack publishes each complete file separately.
 
 OPTIONS
     --label VOLID

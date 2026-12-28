@@ -222,7 +222,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::exit(1);
         }
         let ghdr = encode_pcap_global_header(filter.snaplen as u32);
-        let _ = posix::write(fd, &ghdr);
+        if let Err(e) = corgos_apps::blocking_io::write_all(fd, &ghdr) {
+            posix::close(fd);
+            pprintln!("tcpdump: header write failed ({e})");
+            posix::exit(1);
+        }
         fd
     } else {
         -1
@@ -284,7 +288,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut consumed: u64 = 0;
     let mut consumed_bytes: u64 = 0;
 
-    loop {
+    let mut output = Ok(());
+    'capture: loop {
         let mut batch_done = 0usize;
         while let Some((rec, len)) = ring.pop_packet(&mut payload) {
             consumed += 1;
@@ -303,7 +308,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 pcap_buf.extend_from_slice(&phdr);
                 pcap_buf.extend_from_slice(&payload[..len]);
                 if pcap_buf.len() >= 49152 {
-                    let _ = posix::write(out_fd, &pcap_buf);
+                    output = corgos_apps::blocking_io::write_all(out_fd, &pcap_buf);
+                    if output.is_err() {
+                        break 'capture;
+                    }
                     pcap_buf.clear();
                 }
             } else if !quiet {
@@ -376,10 +384,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
 
     if out_fd >= 0 {
-        if !pcap_buf.is_empty() {
-            let _ = posix::write(out_fd, &pcap_buf);
-        }
-        posix::close(out_fd);
+        output = output.and_then(|()| corgos_apps::blocking_io::write_all(out_fd, &pcap_buf));
+        output = corgos_apps::blocking_io::finish_output(out_fd, output);
     }
 
     ring.deactivate();
@@ -395,5 +401,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, ring_va, CAP_RING_PAGES as u64);
     let _ = sys::cap_delete(ring_cap);
     let _ = sys::cap_delete(notif_cap);
+    if let Err(e) = output {
+        pprintln!("tcpdump: output incomplete ({e})");
+        posix::exit(1);
+    }
     posix::exit(0);
 }

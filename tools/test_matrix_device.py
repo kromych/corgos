@@ -226,7 +226,7 @@ def exercise(proc, lab):
     for program in ["matrix", "snout"]:
         help_text = b"\n".join(console.command(program + " --help"))
         for control in (b"join-secure", b"wait-secure", b"start-secure", b"generated chart",
-                        b"C then Y", b"four-digit", b"half-duplex"):
+                        b"C then Y", b"four-digit", b"full-duplex"):
             assert control in help_text, (program, control)
     lab.lost = True
     check(external + " init", b"delivery unknown", PUBLISH)

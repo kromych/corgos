@@ -42,6 +42,7 @@ use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
 };
 use corgos_elf_posix::linux_abi::*;
+use corgos_elf_posix::pipe;
 use crate::jail_mgr::JailManager;
 use crate::{
     serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_AUDIO_EP, SLOT_GFX_EP,
@@ -161,37 +162,50 @@ impl Pipe {
             pty_echo: true,
         }
     }
-    /// Bulk-append as many bytes of `src` as fit within `PIPE_BUF_CAP` using slice copies.
-    pub fn push_slice(&mut self, src: &[u8]) -> usize {
-        let avail = PIPE_BUF_CAP.saturating_sub(self.buf.len());
-        let n = src.len().min(avail);
-        if n > 0 {
-            // Jump directly to `PIPE_BUF_CAP` on bulk writes (>= 16 KiB) to avoid repeated
-            // geometric `VecDeque` reallocations while keeping small command pipes tiny.
-            if n >= 16384 && self.buf.capacity() < PIPE_BUF_CAP {
-                self.buf.reserve_exact(PIPE_BUF_CAP - self.buf.len());
+    pub fn read_linux(&mut self, limit: usize, aspace: CapId, dst_va: u64) -> i64 {
+        let result = pipe::read(&mut self.buf, limit, |first, second| {
+            let mut addr = dst_va;
+            for part in [first, second] {
+                if !part.is_empty() {
+                    if sys::vm_write(aspace, addr, part).ok() != Some(part.len()) {
+                        return Err(-EFAULT);
+                    }
+                    addr = addr.checked_add(part.len() as u64).ok_or(-EFAULT)?;
+                }
             }
-            self.buf.extend(&src[..n]);
-        }
-        n
+            Ok(())
+        });
+        result.map_or_else(i64::from, |n| n as i64)
     }
 
-    /// Bulk-pop up to `dst.len()` bytes from the pipe ring into `dst` using at most two memcpys.
-    pub fn pop_into_slice(&mut self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.buf.len());
-        if n == 0 {
-            return 0;
+    fn write(&mut self, data: &[u8]) -> Result<(usize, Option<i32>), i32> {
+        if self.readers == 0 {
+            return Err(-EPIPE);
         }
-        let (s1, s2) = self.buf.as_slices();
-        let n1 = n.min(s1.len());
-        dst[..n1].copy_from_slice(&s1[..n1]);
-        let n2 = n - n1;
-        if n2 > 0 {
-            dst[n1..n].copy_from_slice(&s2[..n2]);
-        }
-        self.buf.drain(..n);
-        n
+        pipe::write(&mut self.buf, PIPE_BUF_CAP, data, self.is_pty && self.pty_canonical)
     }
+}
+
+/// Return a byte count only after the caller's window accepted the data.
+/// A mapping failure must neither imply EOF nor consume queued input.
+pub fn read_queue_to_shm(
+    buf: &mut VecDeque<u8>, limit: usize, shm: CapId, scratch_va: u64,
+) -> i64 {
+    let result = pipe::read(buf, limit.min(IPC_SHM_MAX), |first, second| {
+        if shm == 0 {
+            return Err(-EFAULT);
+        }
+        let n = first.len() + second.len();
+        let pages = n.div_ceil(4096) as u64;
+        sys::vm_map(CAP_SELF_ASPACE, shm, scratch_va, VmPerms::READ | VmPerms::WRITE, pages)
+            .map_err(|_| -EFAULT)?;
+        // SAFETY: scratch_va is mapped RW for at least n bytes until unmap.
+        let dst = unsafe { core::slice::from_raw_parts_mut(scratch_va as *mut u8, n) };
+        dst[..first.len()].copy_from_slice(first);
+        dst[first.len()..].copy_from_slice(second);
+        sys::vm_unmap(CAP_SELF_ASPACE, scratch_va, pages).map_err(|_| -EIO)
+    });
+    result.map_or_else(i64::from, |n| n as i64)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -216,7 +230,7 @@ pub enum DeferredIo {
     NetConnect { pid: u32, sid: u32, reply_cap: CapId, deadline_ns: u64 },
     NetSend { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, dst_ip: u32, dst_port: u16 },
     NetRecv { pid: u32, sid: u32, reply_cap: CapId, shm_cap: CapId, max_len: usize },
-    NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId },
+    NetPing { pid: u32, dst_ip: u32, seq: u16, reply_cap: CapId, deadline_ns: u64 },
     NetDns { pid: u32, reply_cap: CapId, shm_cap: CapId, len: usize, deadline_ns: u64 },
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
@@ -996,6 +1010,7 @@ impl PosixState {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. }
                     if *deadline_ns != u64::MAX && now_ns >= *deadline_ns =>
@@ -1020,7 +1035,7 @@ impl PosixState {
             best = Some(rem);
         }
         if self.has_timed_futexes() {
-            best = Some(5_000_000);
+            best = Some(best.map_or(5_000_000, |b| b.min(5_000_000)));
         }
         for item in &self.deferred_io {
             match item {
@@ -1029,6 +1044,7 @@ impl PosixState {
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
                 DeferredIo::PollWait { deadline_ns, .. }
+                | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
                     let rem = deadline_ns.saturating_sub(now_ns).max(1_000_000);
@@ -1822,100 +1838,50 @@ impl PosixState {
     }
 
     /// Zero-allocation pipe read directly from `Pipe::buf` into `client_shm`.
-    pub fn pipe_read_to_shm(&mut self, pipe_id: u64, max_len: usize, client_shm: CapId) -> usize {
+    pub fn pipe_read_to_shm(&mut self, pipe_id: u64, max_len: usize, client_shm: CapId) -> i64 {
         let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
-            return 0;
+            return -EBADF as i64;
         };
-        let take = max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
-        if take == 0 || client_shm == 0 {
-            return 0;
-        }
-        let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-        if sys::vm_map(
-            CAP_SELF_ASPACE,
-            client_shm,
-            self.scratch_va,
-            VmPerms::READ | VmPerms::WRITE,
-            pages,
-        )
-        .is_ok()
-        {
-            // SAFETY: `self.scratch_va` maps `client_shm` RW for `pages * 4096 >= take` bytes.
-            let dst = unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take) };
-            // Even a partial read makes a previously full pipe writable.
-            self.pipe_poll_pending |= pipe.buf.len() == PIPE_BUF_CAP;
-            let got = pipe.pop_into_slice(dst);
-            let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-            return got;
-        }
-        0
+        let full = pipe.buf.len() == PIPE_BUF_CAP;
+        let got = read_queue_to_shm(&mut pipe.buf, max_len, client_shm, self.scratch_va);
+        self.pipe_poll_pending |= full && got > 0;
+        got
     }
 
-    /// Zero-allocation pipe write directly from `client_shm` into `Pipe::buf`, then wakes readers.
+    /// Unmap the source before notifying readers that reuse the same scratch VA.
     pub fn pipe_write_from_shm(&mut self, pipe_id: u64, client_shm: CapId, len: usize) -> i64 {
-        let n = len.min(IPC_SHM_MAX);
-        let mut pty_sig: Option<i32> = None;
-        let res = match self.pipes.get_mut(&pipe_id) {
-            None => Err(-EBADF),
-            Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
-            Some(pipe) => {
-                let avail = PIPE_BUF_CAP.saturating_sub(pipe.buf.len());
-                let to_copy = n.min(avail);
-                if to_copy == 0 {
-                    if n > 0 {
-                        Err(-EAGAIN)
-                    } else {
-                        Ok(0)
-                    }
-                } else if client_shm != 0 {
-                    let pages = to_copy.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-                    if sys::vm_map(CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages)
-                        .is_ok()
-                    {
-                        // SAFETY: `self.scratch_va` maps `client_shm` RO for `pages * 4096 >= to_copy` bytes.
-                        let src = unsafe {
-                            core::slice::from_raw_parts(self.scratch_va as *const u8, to_copy)
-                        };
-                        let written = if pipe.is_pty && pipe.pty_canonical {
-                            let mut filtered = Vec::with_capacity(src.len());
-                            for &b in src {
-                                if b == 0x03 {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGINT);
-                                } else if b == 0x1A {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGTSTP);
-                                } else {
-                                    filtered.push(b);
-                                }
-                            }
-                            if !filtered.is_empty() {
-                                let _ = pipe.push_slice(&filtered);
-                            }
-                            to_copy
-                        } else {
-                            pipe.push_slice(src)
-                        };
-                        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-                        Ok(written)
-                    } else {
-                        Err(-EIO)
-                    }
-                } else {
-                    Ok(0)
-                }
-            }
+        let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
+            return -EBADF as i64;
         };
-        if let Some(sig) = pty_sig {
-            let _ = self.signal_pty_foreground(pipe_id, sig);
+        if pipe.readers == 0 {
+            return -EPIPE as i64;
         }
-        if res.is_ok() {
-            self.flush_pipe_readers(pipe_id);
+        let n = len.min(IPC_SHM_MAX).min(PIPE_BUF_CAP.saturating_sub(pipe.buf.len()));
+        if n == 0 {
+            return if len == 0 { 0 } else { -EAGAIN as i64 };
         }
-        match res {
-            Ok(w) => w as i64,
+        let pages = n.div_ceil(4096) as u64;
+        if client_shm == 0 || sys::vm_map(
+            CAP_SELF_ASPACE, client_shm, self.scratch_va, VmPerms::READ, pages,
+        ).is_err() {
+            return -EFAULT as i64;
+        }
+        // SAFETY: self.scratch_va maps the caller's n bytes read-only until unmap.
+        let src = unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, n) };
+        let result = pipe.write(src);
+        let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
+        self.finish_pipe_write(pipe_id, result)
+    }
+
+    fn finish_pipe_write(&mut self, pipe_id: u64, result: Result<(usize, Option<i32>), i32>) -> i64 {
+        match result {
+            Ok((written, signal)) => {
+                if let Some(sig) = signal {
+                    let _ = self.signal_pty_foreground(pipe_id, sig);
+                }
+                self.flush_pipe_readers(pipe_id);
+                written as i64
+            }
             Err(e) => e as i64,
         }
     }
@@ -1982,7 +1948,7 @@ impl PosixState {
             if let Some(oid) = out_pipe_id {
                 let echo: &[u8] = if sig == SIGTSTP { b"^Z\n" } else { b"^C\n" };
                 if let Some(op) = self.pipes.get_mut(&oid) {
-                    let _ = op.push_slice(echo);
+                    let _ = pipe::write(&mut op.buf, PIPE_BUF_CAP, echo, false);
                 }
                 self.flush_pipe_readers(oid);
             }
@@ -2149,36 +2115,15 @@ impl PosixState {
         self.pipe_poll_pending = true;
         while !pipe.waiting_reads.is_empty() && (!pipe.buf.is_empty() || pipe.writers == 0) {
             let pr = pipe.waiting_reads.pop_front().unwrap();
-            let take = pr.max_len.min(pipe.buf.len()).min(IPC_SHM_MAX);
-            if take > 0 {
-                let pages = take.div_ceil(4096).clamp(1, IPC_SHM_PAGES) as u64;
-                if let Some((aspace, dst_va)) = pr.linux_dst {
-                    let mut tmp = vec![0u8; take];
-                    let got = pipe.pop_into_slice(&mut tmp);
-                    let _ = sys::vm_write(aspace, dst_va, &tmp[..got]);
-                } else if pr.shm_cap != 0
-                    && sys::vm_map(
-                        CAP_SELF_ASPACE,
-                        pr.shm_cap,
-                        self.scratch_va,
-                        VmPerms::READ | VmPerms::WRITE,
-                        pages,
-                    )
-                    .is_ok()
-                {
-                    // SAFETY: `self.scratch_va` maps `pr.shm_cap` RW for `pages * 4096 >= take` bytes.
-                    let dst = unsafe {
-                        core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, take)
-                    };
-                    let _ = pipe.pop_into_slice(dst);
-                    let _ = sys::vm_unmap(CAP_SELF_ASPACE, self.scratch_va, pages);
-                }
-            }
+            let got = match pr.linux_dst {
+                Some((aspace, dst_va)) => pipe.read_linux(pr.max_len, aspace, dst_va),
+                None => read_queue_to_shm(&mut pipe.buf, pr.max_len, pr.shm_cap, self.scratch_va),
+            };
             if pr.shm_cap != 0 {
                 let _ = sys::cap_delete(pr.shm_cap);
             }
             let mut reply = IpcMsg::default();
-            reply.words[0] = take as u64;
+            reply.words[0] = got as u64;
             let _ = sys::ipc_reply(pr.reply_cap, &reply);
         }
     }
@@ -3846,9 +3791,13 @@ impl PosixState {
                         });
                     }
                 }
-                DeferredIo::NetPing { pid, dst_ip, seq, reply_cap } => {
+                item @ DeferredIo::NetPing { pid, dst_ip, seq, reply_cap, deadline_ns } => {
+                    if now_ns >= deadline_ns {
+                        let _ = sys::ipc_reply(reply_cap, &IpcMsg::default());
+                        continue;
+                    }
                     if !do_net {
-                        self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
+                        self.deferred_io.push(item);
                         continue;
                     }
                     let mut req = IpcMsg {
@@ -3857,10 +3806,10 @@ impl PosixState {
                     };
                     req.words[0] = dst_ip as u64;
                     req.words[1] = seq as u64;
-                    req.words[2] = 1;
+                    req.words[3] = pid as u64;
                     match crate::ipc_call_resilient(SLOT_NET_EP, &req) {
                         Ok(r) if (r.words[0] as i64) == (-EAGAIN as i64) => {
-                            self.deferred_io.push(DeferredIo::NetPing { pid, dst_ip, seq, reply_cap });
+                            self.deferred_io.push(item);
                         }
                         Ok(r) => { let _ = sys::ipc_reply(reply_cap, &r); }
                         Err(_) => {
@@ -4022,50 +3971,8 @@ impl PosixState {
             }
             Some(FdKind::VfsFile(fid)) => self.vfs_file_write(fid, None, data),
             Some(FdKind::PipeWrite(pipe_id)) => {
-                let mut pty_sig: Option<i32> = None;
-                let res = match self.pipes.get_mut(&pipe_id) {
-                    None => Err(-EBADF),
-                    Some(pipe) if pipe.readers == 0 => Err(-EPIPE),
-                    Some(pipe) => {
-                        let written = if pipe.is_pty && pipe.pty_canonical {
-                            let mut filtered = Vec::with_capacity(data.len());
-                            for &b in data {
-                                if b == 0x03 {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGINT);
-                                } else if b == 0x1A {
-                                    pipe.buf.clear();
-                                    filtered.clear();
-                                    pty_sig = Some(SIGTSTP);
-                                } else {
-                                    filtered.push(b);
-                                }
-                            }
-                            if !filtered.is_empty() {
-                                let _ = pipe.push_slice(&filtered);
-                            }
-                            data.len()
-                        } else {
-                            pipe.push_slice(data)
-                        };
-                        if written == 0 && !data.is_empty() {
-                            Err(-EAGAIN)
-                        } else {
-                            Ok(written)
-                        }
-                    }
-                };
-                if let Some(sig) = pty_sig {
-                    let _ = self.signal_pty_foreground(pipe_id, sig);
-                }
-                if res.is_ok() {
-                    self.flush_pipe_readers(pipe_id);
-                }
-                match res {
-                    Ok(n) => n as i64,
-                    Err(e) => e as i64,
-                }
+                let result = self.pipes.get_mut(&pipe_id).ok_or(-EBADF).and_then(|p| p.write(data));
+                self.finish_pipe_write(pipe_id, result)
             }
             Some(FdKind::Socket(sid)) => {
                 let jid = self.procs.get(&pid).map_or(0, |p| p.jail_id);

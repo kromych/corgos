@@ -1,0 +1,21 @@
+RECORD(1)                   CorgOS Manual                   RECORD(1)
+
+NAME
+    record - save a private voice recording
+
+SYNOPSIS
+    record [--seconds N] FILE.wav|FILE.mp3
+
+DESCRIPTION
+    Use the active local console and a supported HDA microphone. Type the four digits shown by the console and press Enter to start. Press Q to cancel the prompt. The microphone closes before saving. Switching consoles or losing input discards the recording. Existing files are never replaced.
+
+OPTIONS
+    --seconds N
+        Record 1 to 59 seconds, default 10. Each recording requires a fresh grant.
+    FILE.wav
+        Save uncompressed 48 kHz mono 16-bit PCM with mode 0600.
+    FILE.mp3
+        Save 48 kHz mono MPEG-1 Layer III voice at 192 kbit/s with mode 0600. The encoder pads the final frame.
+
+SEE ALSO
+    snout(1), bark(1), volume(1)

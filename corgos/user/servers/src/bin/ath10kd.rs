@@ -2528,7 +2528,7 @@ impl StaDriver {
         hw.ce_drain_src(4);
         let tid = if has_ht { 0 } else { HTT_TX_EXT_TID_NON_QOS };
         let mut batch = 0usize;
-        let mut drained = 0usize;
+        let mut drained = false;
         while hw.ce4_has_tx_capacity() {
             let seq = self.seq;
             let Some(sent) = self.ring.pop_tx_with(|eth| {
@@ -2536,11 +2536,12 @@ impl StaDriver {
             }) else {
                 break;
             };
+            // The shared slot is free even if conversion rejected the frame.
+            drained = true;
             if sent {
                 self.seq = (seq + 1) & 0x0FFF;
                 self.tx_pkts += 1;
                 batch += 1;
-                drained += 1;
                 if batch >= 32 {
                     hw.ce_kick_src(4);
                     batch = 0;
@@ -2551,7 +2552,7 @@ impl StaDriver {
         if batch > 0 {
             hw.ce_kick_src(4);
         }
-        if drained > 0 && self.ring.take_tx_blocked() {
+        if drained && self.ring.take_tx_blocked() {
             let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 1);
         }
     }

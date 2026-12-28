@@ -37,16 +37,17 @@ def build(arch: str, example: str = "snoutbench") -> Path:
 class Guest:
     prompt = b"corgos:/home/corgi$ "
 
-    def __init__(self, arch: str, work: Path, program: Path, link: socket.socket, number: int,
+    def __init__(self, arch: str, work: Path, program: Path | None, link: socket.socket, number: int,
                  second: socket.socket | None = None, *, synthetic_input: bool = False):
         cfg = run.ARCH_CONFIG[arch]
         addr = f"192.168.100.{number}/{24 if number == 1 else 25}"
         esp, ovmf, disk = run.assemble_images(
             arch, True, True, output_dir=work, rc_cmd=f"ip addr add eth0 {addr}",
         )
-        root = work / "target" / f"rootfs-{arch}"
-        shutil.copy(program, root / "bin" / program.name)
-        run.mkext2.build_ext2_image(root, disk, size_mib=64)
+        if program is not None:
+            root = work / "target" / f"rootfs-{arch}"
+            shutil.copy(program, root / "bin" / program.name)
+            run.mkext2.build_ext2_image(root, disk, size_mib=64)
         fd = link.fileno()
         cmd = [
             f"qemu-system-{arch}", "-nodefaults", "-machine", cfg["machine"], "-cpu", cfg["cpu"],

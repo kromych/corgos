@@ -2327,7 +2327,7 @@ fn drain_netd_tx(
         uprintln!("[iwlwifid] Sent TX ADDBA Request tid=0 ssn={} buf=64", *tx_addba_ssn);
     }
     // Wake `netd` promptly when draining freed TX ring slots from a backpressure watermark.
-    if ring.tx_used() < 192 && (ring_was_high || ring.take_tx_blocked()) {
+    if ring.tx_used() < 192 && (ring.take_tx_blocked() || ring_was_high) {
         let _ = sys::notify_signal(SLOT_NIC0_RX_NOTIF, 2);
     }
 }

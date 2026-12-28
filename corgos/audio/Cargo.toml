@@ -7,3 +7,4 @@ edition = "2021"
 
 [dependencies]
 sori-mp3-dec.workspace = true
+sori-mp3-core = { version = "0.1.1", default-features = false, features = ["alloc"] }

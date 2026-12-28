@@ -263,6 +263,7 @@ dependencies = [
 name = "corgos_audio"
 version = "0.2.7"
 dependencies = [
+ "sori-mp3-core",
  "sori-mp3-dec",
 ]
 
@@ -279,6 +280,8 @@ version = "0.2.7"
 dependencies = [
  "corgos_abi",
  "corgos_elf_posix",
+ "corgos_fs",
+ "corgos_net",
  "corgos_nvme",
  "loom",
  "miniz_oxide",

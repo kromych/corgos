@@ -7,7 +7,7 @@ use corgos_abi::posix::{PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 use corgos_rtc::protected::{bridge, VerifiedKey};
 
 const CONTROL: i32 = 3;
-use corgos_net::matrix::{Lease, MAX_FRAME as LIMIT, MAX_GRANT, MAX_PEERS};
+use corgos_net::matrix::{consent::CallKey, Lease, MAX_FRAME as LIMIT, MAX_GRANT, MAX_PEERS};
 const INVALID: &str = "invalid Matrix session";
 const ENDED: &str = "Matrix session ended";
 
@@ -23,7 +23,7 @@ pub(super) struct Session {
     jwt: String,
     participants: Vec<String>,
     input: Vec<u8>,
-    pending: Option<u8>,
+    pending: Option<CallKey>,
     room: Option<String>,
     generation: u64,
     expires: u64,
@@ -159,10 +159,9 @@ impl Session {
         if !self.lease.owned_by(posix::getppid()) || posix::console_idle_timeout().is_none() {
             return Err(ENDED);
         }
-        match preview::key(0)? {
-            Some(b'q') => return Err(ENDED),
-            Some(key) if self.pending.is_none() => self.pending = Some(key),
-            _ => {}
+        self.pending = preview::call_key(0, self.pending)?;
+        if self.pending == Some(CallKey::Single(b'q')) {
+            return Err(ENDED);
         }
         let mut fds = [PollFd {
             fd: CONTROL,
@@ -221,7 +220,7 @@ impl Session {
     pub(super) fn stop_requested(&self) -> bool {
         self.pending.is_some() || !self.lease.active(now())
     }
-    pub(super) fn command(&mut self) -> Option<u8> {
+    pub(super) fn command(&mut self) -> Option<CallKey> {
         self.pending.take()
     }
 

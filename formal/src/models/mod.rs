@@ -8,6 +8,8 @@ pub mod cow_refcount;
 pub mod daemon_supervision;
 pub mod elf_layout;
 pub mod event_driver_ring;
+#[cfg(test)]
+mod filesystem;
 pub mod fork;
 pub mod jail_path;
 #[cfg(test)]
@@ -15,6 +17,8 @@ mod matrix_call;
 #[cfg(test)]
 mod matrix_capture;
 pub mod microkernel_ipc;
+#[cfg(test)]
+mod network;
 #[cfg(test)]
 mod nvme_completions;
 pub mod pack_publication;

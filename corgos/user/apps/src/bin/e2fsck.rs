@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use corgos_abi::posix::{EIO, EROFS, O_RDONLY, SEEK_SET};
+use corgos_abi::posix::{EIO, EROFS, O_RDONLY, SEEK_END, SEEK_SET};
 use corgos_fs::{BlockDevice, ExtFs, BLOCK_SIZE};
 use libposix::{self as posix, pprintln};
 
@@ -44,12 +44,16 @@ impl BlockDevice for Image {
 }
 
 fn check_image(path: &str, root: bool) -> Result<i32, i32> {
-    let blocks = posix::stat(path)?.st_size.max(0) as u64 / BLOCK_SIZE as u64;
     let fd = posix::open(path, O_RDONLY, 0);
     if fd < 0 {
         return Err(fd);
     }
-    let fs = ExtFs::mount(Image { fd, blocks })?;
+    let bytes = posix::lseek(fd, 0, SEEK_END);
+    if bytes < 0 {
+        posix::close(fd);
+        return Err(bytes as i32);
+    }
+    let fs = ExtFs::mount(Image { fd, blocks: bytes as u64 / BLOCK_SIZE as u64 })?;
     let report = if root {
         fs.check_root()
     } else {

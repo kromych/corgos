@@ -1,6 +1,6 @@
 //! Real TLS 1.3 between two in-process endpoints. No host network or camera.
 #![cfg(all(feature = "tls", unix))]
-use corgos_net::snout::{Call, Frame, Identity, Wire, LIMIT_MS, MAX_JPEG};
+use corgos_net::snout::{Call, Frame, Identity, Wire, LIMIT_MS, MAX_JPEG, VOICE_PACKET};
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -123,6 +123,7 @@ fn duplex_peers_exchange_independent_frames_across_record_boundaries() {
         let mut buf = vec![0; MAX_JPEG];
         assert!(c.await_request().is_err());
         assert!(c.send(frame(4), &[1; 4]).is_err());
+        assert!(c.exchange_voice(&[], &mut [0; VOICE_PACKET]).is_err());
         for (i, len) in sizes.into_iter().enumerate() {
             let f = Frame {
                 elapsed_ms: i as u32 * 34,
@@ -185,4 +186,51 @@ fn synthetic_protocol_is_incompatible_with_camera_sessions_and_requires_matching
         assert!(answer.is_err());
         assert!(caller.join().unwrap());
     }
+}
+
+#[test]
+fn voice_is_independent_of_video_and_mute_is_per_direction() {
+    let (a, b) = pair();
+    let server = thread::spawn(move || {
+        let mut call = Call::open_voice(a, true, id(1), id(2).fingerprint()).unwrap();
+        let mut buf = [0; VOICE_PACKET];
+        assert_eq!(call.exchange_voice(&[17; VOICE_PACKET], &mut buf), Ok(0));
+        assert_eq!(call.exchange_voice(&[9; 37], &mut buf), Ok(VOICE_PACKET));
+        assert_eq!(buf, [42; VOICE_PACKET]);
+        assert!(call
+            .exchange_voice(&[0; VOICE_PACKET + 1], &mut buf)
+            .is_err());
+    });
+    let mut call = Call::open_voice(b, false, id(2), id(1).fingerprint()).unwrap();
+    let mut buf = [0; VOICE_PACKET];
+    assert!(call.exchange(frame(5), &[0; 5], &mut buf).is_err());
+    assert_eq!(call.exchange_voice(&[], &mut buf), Ok(VOICE_PACKET));
+    assert_eq!(buf, [17; VOICE_PACKET]);
+    assert_eq!(call.exchange_voice(&[42; VOICE_PACKET], &mut buf), Ok(37));
+    assert_eq!(buf[..37], [9; 37]);
+    server.join().unwrap();
+    let (a, b) = pair();
+    let server =
+        thread::spawn(move || Call::open_duplex(a, true, id(1), id(2).fingerprint()).is_err());
+    assert!(Call::open_voice(b, false, id(2), id(1).fingerprint()).is_err());
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn muted_voice_turns_still_count_toward_the_call_limit() {
+    let (a, b) = pair();
+    let run = |wire, answering, me, peer| {
+        let mut call = Call::open_voice(wire, answering, id(me), id(peer).fingerprint()).unwrap();
+        let mut buf = [0; VOICE_PACKET];
+        for _ in 0..LIMIT_MS / 20 {
+            assert_eq!(call.exchange_voice(&[], &mut buf), Ok(0));
+        }
+        assert_eq!(
+            call.exchange_voice(&[], &mut buf),
+            Err("invalid Snout frame or sequence")
+        );
+    };
+    let server = thread::spawn(move || run(a, true, 1, 2));
+    run(b, false, 2, 1);
+    server.join().unwrap();
 }

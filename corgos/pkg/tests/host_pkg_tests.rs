@@ -75,6 +75,30 @@ fn make_tar_entry(name: &str, typeflag: u8, data: &[u8], linkname: &str) -> Vec<
     out
 }
 
+#[test]
+fn incomplete_or_corrupt_member_never_replaces_previous_file() {
+    use corgos_pkg::{archive::extract_tar_stream, decompress::AutoDecompressor};
+    let path = "/jail/note";
+    let mut fs = MemJailFs::default();
+    fs.files.insert(path.into(), b"keep".to_vec());
+    let mut entry = make_tar_entry("note", b'0', b"change", "");
+    for end in 1..entry.len() {
+        let mut reader = AutoDecompressor::Raw(&entry[..end]);
+        assert!(extract_tar_stream(&mut reader, "/jail", 0, &mut fs).is_err(), "cut {end}");
+        assert_eq!(fs.files[path], b"keep");
+    }
+    for i in [0, 100, 124, 148, 156, 500] {
+        entry[i] ^= 1;
+        let mut reader = AutoDecompressor::Raw(&entry);
+        assert!(extract_tar_stream(&mut reader, "/jail", 0, &mut fs).is_err());
+        assert_eq!(fs.files[path], b"keep");
+        entry[i] ^= 1;
+    }
+    let mut reader = AutoDecompressor::Raw(&entry);
+    assert_eq!(extract_tar_stream(&mut reader, "/jail", 0, &mut fs).unwrap(), 1);
+    assert_eq!(fs.files[path], b"change");
+}
+
 fn make_ar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = b"!<arch>\n".to_vec();
     for &(name, payload) in members {

@@ -21,6 +21,7 @@ Limitations:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -35,49 +36,24 @@ USER_X64_SYSROOT = ROOT / "target" / "sysroot-user-x64"
 K_LDS = ROOT / "build" / "kernel.lds"
 U_LDS = ROOT / "build" / "user.lds"
 
-HOST_CRATES = [
-    ("corgos/abi", "corgos_abi"),
-    ("corgos/boot/loader", "boot_loader"),
-    ("corgos/boot/logger", "boot_logger"),
-    ("corgos/audio", "corgos_audio"),
-    ("corgos/fs", "corgos_fs"),
-    ("corgos/usb", "corgos_usb"),
-    ("corgos/wifi", "corgos_wifi"),
-    ("corgos/net", "corgos_net"),
-    ("corgos/rtc", "corgos_rtc"),
-    ("corgos/matrix_device", "corgos_matrix_device"),
-    ("corgos/nvme", "corgos_nvme"),
-    ("corgos/pkg", "corgos_pkg"),
-    ("corgos/elf_posix", "corgos_elf_posix"),
-    ("corgos/gdb", "corgos_gdb"),
-    ("corgos/gfx", "corgos_gfx"),
-    ("corgos/git", "corgos_git"),
-    ("formal", "corgos_formal"),
-    ("support/page_bitmap", "page_bitmap"),
-    ("support/ini_file", "ini_file"),
-    ("support/sha1", "corgos_sha1"),
-    ("support/uefi_guids", "uefi_guids"),
-]
+# Cross-only crates are covered by the kernel and userspace checks below.
+CROSS_ONLY = {
+    "corgos/kernel/start", "corgos/user/apps", "corgos/user/servers",
+    "corgos/user/libcorgo", "corgos/user/libposix",
+}
 
 
-def workspace_members() -> set[str]:
-    """Read active workspace member paths from Cargo.toml so intermediate commits can be gated."""
-    cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    members: set[str] = set()
-    in_members = False
-    for raw in cargo_toml.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line.startswith("members") and "[" in line:
-            in_members = True
-            continue
-        if in_members:
-            if "]" in line:
-                in_members = False
-                continue
-            token = line.strip().strip(",").strip('"').strip("'")
-            if token:
-                members.add(token)
-    return members
+def workspace_members() -> dict[str, str]:
+    """Let Cargo resolve workspace member paths, exclusions and package names."""
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--frozen", "--no-deps", "--format-version", "1"], cwd=ROOT
+    ))
+    root = Path(metadata["workspace_root"])
+    active = set(metadata["workspace_members"])
+    return {
+        Path(pkg["manifest_path"]).parent.relative_to(root).as_posix(): pkg["name"]
+        for pkg in metadata["packages"] if pkg["id"] in active
+    }
 
 
 def run_step(name: str, cmd: list[str], rustflags: str | None = None) -> None:
@@ -94,22 +70,6 @@ def run_step(name: str, cmd: list[str], rustflags: str | None = None) -> None:
         raise SystemExit(f"[gate] FAIL: {name} exited with {proc.returncode}")
 
 
-def ensure_sysroots(members: set[str]) -> None:
-    needs_cross = bool(
-        members & {"corgos/boot/loader", "corgos/kernel/start", "corgos/user/servers", "corgos/user/apps"}
-    )
-    if not needs_cross:
-        return
-    if not (
-        (SYSROOT / "lib" / "rustlib" / "x86_64-unknown-uefi" / "lib" / "liballoc.rlib").exists()
-        and (KERNEL_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        and (KERNEL_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none-softfloat" / "lib" / "liballoc.rlib").exists()
-        and (USER_ARM_SYSROOT / "lib" / "rustlib" / "aarch64-unknown-none" / "lib" / "liballoc.rlib").exists()
-        and (USER_X64_SYSROOT / "lib" / "rustlib" / "x86_64-unknown-linux-none" / "lib" / "liballoc.rlib").exists()
-    ):
-        run_step("Build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
-
-
 def run_commit_gate() -> None:
     members = workspace_members()
 
@@ -119,8 +79,10 @@ def run_commit_gate() -> None:
     run_step("Vendored crate checksums", [sys.executable, str(ROOT / "tools" / "check_vendor.py")])
 
     # 2. Clippy (-D warnings) across every workspace target present in this revision.
-    ensure_sysroots(members)
-    host_pkgs = [pkg for rel, pkg in HOST_CRATES if rel in members and (ROOT / rel / "Cargo.toml").exists()]
+    if members.keys() & (CROSS_ONLY | {"corgos/boot/loader"}):
+        run_step("Check or build custom no_std sysroots", [sys.executable, str(ROOT / "tools" / "build_sysroot.py")])
+    # Cargo also includes in-tree path dependencies such as vendor/aynid.
+    host_pkgs = [name for path, name in members.items() if path not in CROSS_ONLY and not path.startswith("vendor/")]
     if host_pkgs:
         cmd = ["cargo", "clippy", "--frozen", "--tests"]
         for pkg in host_pkgs:
@@ -210,6 +172,7 @@ def run_commit_gate() -> None:
     if man_test.exists():
         run_step("Inbox manual page coverage check", [sys.executable, str(man_test)])
 
+    run_step("Offline build and console checks", [sys.executable, str(ROOT / "tools" / "test_build_tools.py")])
     run_step("Generated root filesystem modes", [sys.executable, str(ROOT / "tools" / "test_rootfs_modes.py")])
     run_step("Offline network firmware packaging", [sys.executable, str(ROOT / "tools" / "test_wifi_firmware.py")])
     run_step("Offline crash symbols", [sys.executable, str(ROOT / "tools" / "test_symbolize_crash.py")])

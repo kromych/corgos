@@ -1,0 +1,28 @@
+IPERF(1)                   CorgOS Manual                   IPERF(1)
+
+NAME
+    iperf - measure TCP throughput with an iperf3 peer
+
+SYNOPSIS
+    iperf -c HOST [-p PORT] [-t SECONDS] [-R]
+    iperf -s [-p PORT] [-1]
+
+DESCRIPTION
+    Measure one IPv4 TCP stream and report sender and receiver throughput. Run a server on a trusted network and connect from the other machine. The shell also accepts iperf3 and ipperf. The iperf2 protocol, UDP and parallel tests are unsupported.
+
+OPTIONS
+    -c HOST
+        Connect to the server and send data.
+    -R
+        Reverse the data flow so the server sends.
+    -t SECONDS
+        Test for 1 to 3600 seconds, default 10.
+    -p PORT
+        Use a TCP port other than 5201 on both peers.
+    -s
+        Listen for tests. The server exits after five minutes idle.
+    -1
+        Exit after one server test.
+
+SEE ALSO
+    ip(8), netstat(1), ping(1)
