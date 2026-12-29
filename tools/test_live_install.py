@@ -6,13 +6,14 @@ Tests on x86_64 UEFI (OVMF):
    occupy the entire disk (0 MiB unallocated) and verifies `/bin/install` refuses to
    shrink any partition and leaves the disk SHA-256 unchanged. Repeats the check on
    a disk with free unpartitioned space but a full ESP and a stale FSInfo hint.
-   Also rejects internal disk targets, malformed boot settings and a duplicate root
-   selector before writing.
+   Also rejects unselected internal partitions, a Live USB marker on the ESP,
+   malformed boot settings and a duplicate root selector before writing.
 2. Live UEFI installation: boots the Live ISO with a 144 MiB GPT disk containing only
    a pre-existing 48 MiB FAT32 ESP and 95 MiB of unallocated space; runs
-   `sudo install` from the Live corgi account, then creates an administrator and group.
+   `sudo install` from the Live corgi account. Checks failed and cancelled account
+   setup before installing with independent root and administrator passwords.
 3. Installed disk boot: detaches the Live ISO completely, boots UEFI directly from the
-   installed GPT disk, and verifies `/etc/hostname`, `/bin/man`, `/bin/find`, `/bin/grep`,
+   installed GPT disk, and verifies both logins, sudo, `/etc/hostname`, `/bin/man`, `/bin/find`, `/bin/grep`,
    `/bin/xxd`, `/bin/date`, `/bin/geoip`, `/bin/ulimit`, `/bin/minesweeper`, `/bin/tetris`,
    and `/bin/loderunner`.
 4. Pre-created root: installs into slot 33 behind another CorgOS filesystem,
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import mmap
 import re
 import shutil
 import struct
@@ -276,6 +278,11 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def password_dialogue(password: str, confirm: str | None = None) -> list[tuple[str, str]]:
+    """Respond only to the installer's two no-echo terminal prompts."""
+    return [("New password:", password), ("Retype new password:", password if confirm is None else confirm)]
+
+
 def run_qemu_uefi(
     ovmf_code: Path,
     ovmf_vars_src: Path,
@@ -289,10 +296,18 @@ def run_qemu_uefi(
     test_identity: bool = False,
     reuse_vars: bool = False,
     try_b: bool = False,
+    *,
+    internal: str | None = None,
 ) -> str:
     vars_copy = work_dir / "ovmf_vars.fd"
     if not reuse_vars:
         shutil.copy2(ovmf_vars_src, vars_copy)
+    bootindex = 2 if iso_path is not None else 1
+    target = {
+        None: "virtio-blk-pci,drive=tgt0,disable-legacy=on",
+        "ahci": f"ide-hd,bus=ide.0,drive=tgt0,bootindex={bootindex}",
+        "nvme": f"nvme,serial=corgos-test,drive=tgt0,bootindex={bootindex}",
+    }[internal]
     cmd = [
         "qemu-system-x86_64",
         "-device", "virtio-rng-pci",
@@ -320,7 +335,7 @@ def run_qemu_uefi(
         "-drive",
         f"file={disk_path},format=raw,if=none,id=tgt0",
         "-device",
-        "virtio-blk-pci,drive=tgt0,disable-legacy=on",
+        target,
         "-device",
         "isa-debug-exit",
     ]
@@ -338,7 +353,7 @@ def run_qemu_uefi(
             "-drive",
             f"file={iso_path},media=cdrom,readonly=on,if=none,id=cd0",
             "-device",
-            "ide-cd,drive=cd0,bootindex=1",
+            "ide-cd,bus=ide.1,drive=cd0,bootindex=1" if internal == "ahci" else "ide-cd,drive=cd0,bootindex=1",
         ])
     if usb_boot is not None:
         cmd.extend([
@@ -390,7 +405,9 @@ def run_qemu_uefi(
                 if not out_buf[last_response:].rstrip().endswith(prompt.encode()):
                     continue
                 last_response = len(out_buf)
-                line = (response + "\r").encode()
+                # Ctrl-D interrupts raw password entry without a trailing
+                # carriage return that could reach the parent shell.
+                line = b"\x04" if response == "\x04" else (response + "\r").encode()
                 for off in range(0, len(line), 8):
                     proc.stdin.write(line[off : off + 8])
                     proc.stdin.flush()
@@ -405,9 +422,51 @@ def run_qemu_uefi(
         proc.kill()
         proc.wait(timeout=5)
     if dialogue and cmd_idx != len(dialogue):
-        raise SystemExit(f"[e2e-install] FAIL: expected {dialogue[cmd_idx][0]!r}, tail {out_buf[-450:]!r}")
+        tail = out_buf[-450:]
+        for prompt, response in dialogue:
+            if prompt.lower().endswith("password:") and response:
+                tail = tail.replace(response.encode(), b"<redacted>")
+        raise SystemExit(f"[e2e-install] FAIL: expected {dialogue[cmd_idx][0]!r}, tail {tail!r}")
     return out_buf.decode("utf-8", errors="replace")
 
+
+def check_cancelled_install(ovmf_code: Path, ovmf_vars: Path, tmp: Path, inst_iso: Path,
+                            target_disk: Path, kvm: bool) -> None:
+    root_password = uuid.uuid4().hex
+    password = uuid.uuid4().hex
+    local = ":/home/corgi$"
+    # Every failure below has a valid disk and boot payload. Even --yes
+    # must stop before the GPT, root partition or ESP can be touched.
+    before_sha = sha256_file(target_disk)
+    rejected = run_qemu_uefi(
+        ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=kvm,
+        dialogue=[
+            ("login:", "corgi"), ("Password:", ""),
+            (local, "sudo install --disk /dev/vda --user corgi --group root --yes"),
+            (local, "sudo install --disk /dev/vda --yes"),
+            *password_dialogue(""),
+            (local, "sudo install --disk /dev/vda --yes"),
+            *password_dialogue(root_password, "\x04"),
+            (local, "sudo install --disk /dev/vda --yes"),
+            *password_dialogue(root_password, password),
+            (local, "sudo install --disk /dev/vda --user corgi --group staff --yes"),
+            *password_dialogue(root_password), *password_dialogue(password, root_password),
+            (local, "sudo install --disk /dev/vda"),
+            ("New administrator username (empty for root only):", ""),
+            *password_dialogue(root_password),
+            ("Type YES to continue:", "NO"),
+            (local, "sudo poweroff"),
+        ],
+    )
+    if (sha256_file(target_disk) != before_sha or "[1/4]" in rejected
+            or "invalid or reserved primary group" not in rejected
+            or "password must contain" not in rejected
+            or "password entry cancelled" not in rejected
+            or rejected.count("passwords must match") != 2
+            or "aborted without modifying disk" not in rejected
+            or root_password in rejected or password in rejected):
+        raise SystemExit("[e2e-install] FAIL: rejected account setup or cancelled install")
+    print("[e2e-install] PASS: invalid passwords and cancellation preserved the disk.", flush=True)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="End-to-end QEMU test for CorgOS Live ISO installer")
@@ -484,7 +543,7 @@ def main() -> int:
         neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
         after_sha = sha256_file(full_disk)
         for dev in ("/dev/sda", "/dev/nvme0n1"):
-            if f"install: '{dev}' is not a supported whole disk" not in neg_log:
+            if f"install: {dev} requires --root-part N or --gap N" not in neg_log:
                 sys.stderr.write(neg_log)
                 raise SystemExit(f"[e2e-install] FAIL: missing internal disk refusal for {dev}")
         if "invalid partition number" not in neg_log:
@@ -511,6 +570,17 @@ def main() -> int:
             raise SystemExit("[e2e-install] FAIL: truncated boot images passed preflight")
         print("[e2e-install] Step 1b PASS: full ESP with stale FSInfo rejected before GPT update.", flush=True)
 
+        # The loader looks for LIVE.USB before reading a persistent PARTUUID.
+        # A former RAM USB ESP must be refused, leaving the marker and disk intact.
+        make_gpt_disk(full_disk, total_mib=144, esp_mib=ESP_MIB, esp_files={"LIVE.USB": b"CorgOS RAM USB\n"})
+        before_sha = sha256_file(full_disk)
+        neg_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, neg_iso, full_disk, use_kvm=args.kvm)
+        if (not re.search(r"install: [^\r\n]*LIVE\.USB[^\r\n]*Disk unchanged\.", neg_log)
+                or "NEG_DONE" not in neg_log or "[1/4]" in neg_log or sha256_file(full_disk) != before_sha):
+            sys.stderr.write(neg_log)
+            raise SystemExit("[e2e-install] FAIL: installer did not preserve the Live USB ESP and disk")
+        print("[e2e-install] Step 1c PASS: rejected a target with a Live USB marker.", flush=True)
+
         # 2. Positive install test: 48 MiB FAT32 ESP + 95 MiB unallocated GPT space.
         print("[e2e-install] Step 2: Running Live ISO UEFI installer onto /dev/vda...", flush=True)
         target_disk = tmp / "target_disk.img"
@@ -523,6 +593,8 @@ def main() -> int:
             "echo test-only > /etc/ssh/authorized_keys\n"
             "chmod 600 /etc/ssh/authorized_keys\n"
             "stat /etc/ssh/authorized_keys\n"
+            "echo test-only > /etc/.account-init-live-test\n"
+            "stat /etc/.account-init-live-test\n"
             "install --list\n"
             "stat /etc/corgi-live\n"
         )
@@ -532,28 +604,32 @@ def main() -> int:
             skip_build=True,
             rc_cmd=inst_rc,
         )
-        password = "temporary-test-only"
+        root_password = uuid.uuid4().hex
+        password = uuid.uuid4().hex
         local = ":/home/corgi$"
+        live_login = [("login:", "corgi"), ("Password:", "")]
+
+        check_cancelled_install(ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, args.kvm)
         inst_log = run_qemu_uefi(
             ovmf_code, ovmf_vars, tmp, inst_iso, target_disk, use_kvm=args.kvm,
             dialogue=[
-                ("login:", "corgi"), ("Password:", ""),
+                *live_login,
                 (local, "id"), (local, "echo local > live-only"), (local, "stat live-only"),
-                (local, "sudo install --disk /dev/vda --user corgi --group root --yes"),
-                (local, "sudo install --disk /dev/vda --user corgi --group staff --yes"),
-                ("New password:", password), ("Retype new password:", "no-match"),
-                (local, "sudo install --disk /dev/vda --hostname installed-corgos --default-boot"),
+                (local, "sudo install"),
+                ("Target UEFI/GPT disk (e.g. /dev/vda, empty to abort):", "/dev/vda"),
+                ("Root target (pN for partition, gN for gap, empty for largest gap):", "g1"),
+                ("Hostname [corgos]:", "installed-corgos"),
                 ("New administrator username (empty for root only):", "corgi"),
                 ("Primary group [corgi]:", "staff"),
-                ("New password:", password), ("Retype new password:", password),
+                *password_dialogue(root_password), *password_dialogue(password),
                 ("Type YES to continue:", "YES"), (local, "sudo poweroff"),
             ],
         )
-        if password in inst_log or "uid=1000(corgi) gid=1000(corgi)" not in inst_log:
+        if root_password in inst_log or password in inst_log or "uid=1000(corgi) gid=1000(corgi)" not in inst_log:
             raise SystemExit("[e2e-install] FAIL: invalid Live account or password echoed")
-        if ("invalid or reserved primary group" not in inst_log
-                or "passwords must match" not in inst_log
+        if ("Set the password for root" not in inst_log or "Set the password for corgi" not in inst_log
                 or "path=live-only ino=" not in inst_log
+                or "path=/etc/.account-init-live-test ino=" not in inst_log
                 or "path=/etc/ssh/authorized_keys ino=" not in inst_log):
             raise SystemExit("[e2e-install] FAIL: account preflight or Live fixtures")
         check_payload(inst_log)
@@ -563,6 +639,9 @@ def main() -> int:
         if "CorgOS UEFI installation complete" not in inst_log:
             sys.stderr.write(inst_log)
             raise SystemExit("[e2e-install] FAIL: Live ISO installation did not succeed")
+        with target_disk.open("rb") as disk, mmap.mmap(disk.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if any(image.find(secret.encode()) != -1 for secret in (root_password, password)):
+                raise SystemExit("[e2e-install] FAIL: installer wrote plaintext credentials")
         print("[e2e-install] Step 2 PASS: Live ISO installed CorgOS onto /dev/vda.", flush=True)
 
         # 3. Detach Live ISO and boot UEFI strictly from the newly installed GPT disk!
@@ -572,9 +651,12 @@ def main() -> int:
             *inspect_wifi,
             "stat /etc/wifi.conf",
             "stat /etc/ssh/authorized_keys",
+            "stat /etc/.account-init-live-test",
             "stat /etc/corgi-live",
             "stat /home/corgi/live-only",
             "stat /home/corgi",
+            "stat /etc/passwd",
+            "stat /etc/group",
             "stat /etc/shadow",
             "cat /etc/hostname",
             "hostname",
@@ -611,12 +693,17 @@ def main() -> int:
         )
         check_payload(boot_log)
         check_wifi(boot_log)
-        for name in ("/etc/wifi.conf", "/etc/ssh/authorized_keys", "/etc/corgi-live", "/home/corgi/live-only"):
+        for name in (
+            "/etc/wifi.conf", "/etc/ssh/authorized_keys", "/etc/.account-init-live-test",
+            "/etc/corgi-live", "/home/corgi/live-only",
+        ):
             if f"cannot stat '{name}' (err=-2)" not in boot_log:
                 raise SystemExit(f"[e2e-install] FAIL: Live file survived installation: {name}")
-        if (password in boot_log or boot_log.count("Login incorrect") < 2
+        if (root_password in boot_log or password in boot_log or boot_log.count("Login incorrect") < 2
                 or "sudo: permission denied" not in boot_log
                 or not re.search(r"path=/home/corgi ino=\d+ mode=0o40700 uid=1000 gid=1000 ", boot_log)
+                or not re.search(r"path=/etc/passwd ino=\d+ mode=0o100644 uid=0 gid=0 ", boot_log)
+                or not re.search(r"path=/etc/group ino=\d+ mode=0o100644 uid=0 gid=0 ", boot_log)
                 or not re.search(r"path=/etc/shadow ino=\d+ mode=0o100600 uid=0 gid=0 ", boot_log)):
             raise SystemExit("[e2e-install] FAIL: installed account policy or ownership")
         required = [
@@ -633,6 +720,15 @@ def main() -> int:
         if missing:
             sys.stderr.write(boot_log)
             raise SystemExit(f"[e2e-install] FAIL: installed boot missing outputs: {missing}")
+        root_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, None, target_disk, use_kvm=args.kvm,
+            dialogue=[
+                ("login:", "root"), ("Password:", root_password),
+                ("installed-corgos:/#", "id"), ("installed-corgos:/#", "poweroff"),
+            ],
+        )
+        if "uid=0(root) gid=0(root)" not in root_log or root_password in root_log:
+            raise SystemExit("[e2e-install] FAIL: installed root login")
         print("[e2e-install] Step 3 PASS: Installed GPT disk booted via UEFI and all tools verified!", flush=True)
 
         print("[e2e-install] Step 4: Selecting pre-created partition 33 behind an ext2 disk...", flush=True)
@@ -657,7 +753,12 @@ def main() -> int:
             skip_build=True,
             rc_cmd="install --disk /dev/vda --root-part 33 --hostname pinned-root --yes\npoweroff\n",
         )
-        pinned_log = run_qemu_uefi(ovmf_code, ovmf_vars, tmp, pinned_iso, target_disk, use_kvm=args.kvm)
+        pinned_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, tmp, pinned_iso, target_disk, use_kvm=args.kvm,
+            dialogue=password_dialogue(root_password),
+        )
+        if root_password in pinned_log or "New administrator username" in pinned_log:
+            raise SystemExit("[e2e-install] FAIL: --yes root password prompt")
         if "CorgOS UEFI installation complete" not in pinned_log:
             sys.stderr.write(pinned_log)
             raise SystemExit("[e2e-install] FAIL: pre-created partition installation failed")
@@ -669,7 +770,7 @@ def main() -> int:
         boot_log = run_qemu_uefi(
             ovmf_code, ovmf_vars, tmp, None, target_disk,
             dialogue=[
-                ("login:", "root"), ("Password:", "corgos"),
+                ("login:", "root"), ("Password:", root_password),
                 (":/#", "cat /etc/hostname"), (":/#", "cat /var/log/corgos-crash.log"),
                 (":/#", "stat /home/corgi"), (":/#", "stat /etc/corgi-live"),
                 (":/#", "echo INSTALL_VERIFY_ALL_PASS"), (":/#", "poweroff"),
@@ -678,8 +779,8 @@ def main() -> int:
         )
         for path in ("/home/corgi", "/etc/corgi-live"):
             if f"cannot stat '{path}' (err=-2)" not in boot_log:
-                raise SystemExit(f"[e2e-install] FAIL: unexpected Live file {path} in unattended install")
-        if "wrong-volume" in boot_log or any(
+                raise SystemExit(f"[e2e-install] FAIL: unexpected Live file {path} in root-only install")
+        if root_password in boot_log or "wrong-volume" in boot_log or any(
             text not in boot_log for text in ("pinned-root", "selected-volume", "INSTALL_VERIFY_ALL_PASS")
         ):
             sys.stderr.write(boot_log)
@@ -740,7 +841,12 @@ def main() -> int:
                 "efivar get CorgosLiveTrial -g corgos --hex\npoweroff\n"
             ),
         )
-        shared_log = run_qemu_uefi(ovmf_code, ovmf_vars, ab, shared_iso, target_disk, use_kvm=args.kvm)
+        shared_log = run_qemu_uefi(
+            ovmf_code, ovmf_vars, ab, shared_iso, target_disk, use_kvm=args.kvm,
+            dialogue=password_dialogue(root_password),
+        )
+        if root_password in shared_log:
+            raise SystemExit("[e2e-install] FAIL: shared ESP install echoed root password")
         before, separator, after = shared_log.partition("--shared-esp and --default-boot cannot be used together")
         if not separator or "CorgOS UEFI installation complete" in before:
             raise SystemExit("[e2e-install] FAIL: conflicting boot modes were not rejected")

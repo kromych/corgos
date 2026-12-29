@@ -4,12 +4,13 @@
 //! An explicitly selected root partition is reformatted. Requires a pre-existing
 //! FAT32 EFI System Partition with enough space for the loader and kernel, plus
 //! either a pre-created Linux/CorgOS GPT partition (`--root-part N`) or at least
-//! 64 MiB of unallocated GPT free space. Replaces the architecture's fallback
-//! loader by default. With `--shared-esp`, write only under `/EFI/CORGOS`.
+//! 64 MiB of unallocated GPT free space (`--gap N`). Internal disks require
+//! an explicit target and typed confirmation. They keep the fallback loader
+//! unless `--default-boot` is requested.
 //!
 //! Usage:
 //!   `install --list`
-//!   `install --disk /dev/vda [--esp-part N] [--root-part N] [--shared-esp] [--hostname NAME] [--user NAME [--group NAME]] [--yes]`
+//!   `install --disk /dev/vda [--esp-part N] [--root-part N | --gap N] [--shared-esp] [--hostname NAME] [--user NAME [--group NAME]] [--yes]`
 //!   `install` (interactive mode)
 
 #![no_std]
@@ -31,9 +32,9 @@ use corgos_abi::posix::{
 use corgos_elf_posix::auth::install::{self, Accounts};
 use corgos_elf_posix::auth::{live, PBKDF2_SALT_LEN};
 use corgos_fs::gpt::{
-    encode_add_gpt_partition, plan_uefi_install, read_disk_table, GptPartitionBounds, GptTable,
-    InstallPlanError, RootInstallTarget, CORGOS_ROOT_LABEL, LINUX_FS_TYPE_GUID,
-    MIN_INSTALL_ROOT_BYTES,
+    encode_add_gpt_partition, plan_uefi_install, plan_uefi_install_at, read_disk_table,
+    GptPartitionBounds, GptTable, InstallPlanError, InstallRoot, RootInstallTarget,
+    CORGOS_ROOT_LABEL, LINUX_FS_TYPE_GUID, MAX_INSTALL_ROOT_BYTES, MIN_INSTALL_ROOT_BYTES,
 };
 use corgos_fs::mkfs::format_ext2;
 use corgos_fs::{BlockDevice, CachedBlockDev, ExtFs, Fat32Fs, BLOCK_SIZE};
@@ -44,10 +45,10 @@ use libposix::{self as posix, pprint, pprintln};
 mod device;
 use device::{read_exact_at, write_exact_at, FdBlockDev, SECTORS_PER_BLOCK, SECTOR_SIZE};
 
-// Only these nodes expose writable whole disks. AHCI and NVMe export a
-// partition window or, for an unselected NVMe namespace, read-only data.
-const CANDIDATE_DISKS: [&str; 9] = [
+const CANDIDATE_DISKS: [&str; 11] = [
     "/dev/vda",
+    "/dev/sda",
+    "/dev/nvme0n1",
     "/dev/usb0",
     "/dev/usb1",
     "/dev/usb2",
@@ -57,6 +58,16 @@ const CANDIDATE_DISKS: [&str; 9] = [
     "/dev/usb6",
     "/dev/usb7",
 ];
+
+// The normal AHCI/NVMe nodes may expose a partition window. Use the
+// installer-only view for whole-disk inspection and a scoped write handle.
+fn internal_node(dev: &str) -> Option<&'static str> {
+    match dev {
+        "/dev/sda" => Some("/dev/install-sda"),
+        "/dev/nvme0n1" => Some("/dev/install-nvme0n1"),
+        _ => None,
+    }
+}
 
 fn partition(fd: i32, bounds: GptPartitionBounds) -> FdBlockDev {
     FdBlockDev::new(fd, bounds.first_lba, bounds.sector_count)
@@ -192,18 +203,19 @@ fn report_boot_managers(fd: i32, bounds: GptPartitionBounds) {
 
 fn list_disks() {
     let mounts = mounted_sources();
-    pprintln!("VirtIO and USB disks (UEFI/GPT scan, no partition shrinking):");
+    pprintln!("VirtIO, USB, AHCI and NVMe disks (UEFI/GPT, no partition shrinking):");
     let mut found = 0usize;
     for &dev in &CANDIDATE_DISKS {
-        let Ok(st) = posix::stat(dev) else {
+        let node = internal_node(dev).unwrap_or(dev);
+        let Ok(st) = posix::stat(node) else {
             continue;
         };
         found += 1;
         let mib = (st.st_size.max(0) as u64) >> 20;
-        let in_use = mounts.iter().any(|m| m == dev);
+        let in_use = mounts.iter().any(|m| m == dev || m == node);
         let status = if in_use { "MOUNTED" } else { "available" };
         pprintln!("  {dev}  ({mib} MiB, {status})");
-        match open_disk_gpt(dev, O_RDONLY) {
+        match open_disk_gpt(node, O_RDONLY) {
             Ok((fd, _, tbl)) => {
                 let mut probes_left = 4;
                 for p in &tbl.partitions {
@@ -220,10 +232,25 @@ fn list_disks() {
                     if p.is_esp() && probes_left > 0 {
                         report_boot_managers(fd, p.bounds());
                         probes_left -= 1;
+                    } else if p.is_linux_or_corgos() && p.size_bytes() > MAX_INSTALL_ROOT_BYTES {
+                        pprintln!("      Too large for a CorgOS root (2 TiB maximum).");
                     }
                 }
                 posix::close(fd);
                 let gaps = tbl.find_free_gaps(2048);
+                for (i, gap) in gaps.iter().enumerate() {
+                    let note = if gap.size_bytes() < MIN_INSTALL_ROOT_BYTES {
+                        "too small"
+                    } else if gap.size_bytes() > MAX_INSTALL_ROOT_BYTES {
+                        "too large"
+                    } else {
+                        "unallocated"
+                    };
+                    pprintln!(
+                        "    gap {}: {:<15} {:>6} MiB  LBA {}..={}",
+                        i + 1, note, gap.size_bytes() >> 20, gap.first_lba, gap.last_lba
+                    );
+                }
                 let max_gap_mib = gaps
                     .iter()
                     .map(|g| g.size_bytes() >> 20)
@@ -232,16 +259,20 @@ fn list_disks() {
                 pprintln!("    unallocated GPT free space (largest gap): {max_gap_mib} MiB");
             }
             Err(msg) => {
-                pprintln!("    {msg}");
+                pprintln!("    {}", msg.replace(node, dev));
             }
         }
     }
     if found == 0 {
-        pprintln!("  (no VirtIO or USB disks found)");
+        pprintln!("  (no supported disks found)");
     }
 }
 
 fn read_line_prompt(prompt: &str) -> String {
+    read_line_exact(prompt).trim().into()
+}
+
+fn read_line_exact(prompt: &str) -> String {
     pprint!("{prompt}");
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -256,7 +287,7 @@ fn read_line_prompt(prompt: &str) -> String {
         }
         line.push(byte[0]);
     }
-    String::from_utf8_lossy(&line).trim().into()
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// Authentication and home directories belong to the target. A persistent
@@ -280,46 +311,61 @@ fn should_skip_path(path: &str) -> bool {
     )
 }
 
+fn account_password(name: &str) -> Result<install::PasswordHash, &'static str> {
+    use corgos_abi::posix::{EINTR, EINVAL, ENOTTY};
+
+    pprintln!("Set the password for {name} on the installed system.");
+    let mut salt = [0; PBKDF2_SALT_LEN];
+    sys::random_bytes(&mut salt);
+    match posix::prompt_new_password(|password| install::password_hash(password, &salt)) {
+        Ok(hash) => hash,
+        Err(e) if e == -EINTR => Err("password entry cancelled"),
+        Err(e) if e == -EINVAL => Err("passwords must match and contain valid text"),
+        Err(e) if e == -ENOTTY => Err("a terminal is required to set passwords"),
+        Err(_) => Err("could not read the password"),
+    }
+}
+
 fn prepare_account(
     user: Option<String>,
     group: Option<String>,
     assume_yes: bool,
-) -> Result<Option<Accounts>, &'static str> {
+) -> Result<Accounts, &'static str> {
+    let interactive = user.is_none() && !assume_yes;
     let user = match user {
-        Some(user) => user,
         None if group.is_some() => return Err("--group requires --user"),
-        None if assume_yes => return Ok(None),
-        None => {
+        None if interactive => {
             let name = read_line_prompt("New administrator username (empty for root only): ");
-            if name.is_empty() {
-                return Ok(None);
-            }
-            name
+            (!name.is_empty()).then_some(name)
         }
+        other => other,
     };
-    install::validate_names(&user, "")?;
+    let Some(name) = user.as_deref() else {
+        pprintln!("  Account     : root only");
+        return install::create_accounts(account_password("root")?, None);
+    };
+    install::validate_names(name, "")?;
     let group = match group {
-        Some(name) if name.is_empty() => return Err("empty --group"),
-        Some(name) => name,
-        None if assume_yes => String::new(),
-        None => read_line_prompt(&format!("Primary group [{user}]: ")),
+        Some(group) if group.is_empty() => return Err("empty --group"),
+        Some(group) => group,
+        None if interactive => read_line_prompt(&format!("Primary group [{name}]: ")),
+        None => String::new(),
     };
-    install::validate_names(&user, &group)?;
-    let primary = if group.is_empty() { &user } else { &group };
-    pprintln!("  Account     : {user}, primary group {primary}, sudo with own password");
-    pprintln!("  Direct root password login will be locked on the installed system.");
-    let mut salt = [0; PBKDF2_SALT_LEN];
-    sys::random_bytes(&mut salt);
-    posix::prompt_new_password(|password| install::create_accounts(&user, &group, password, &salt))
-        .map_err(|_| "passwords must match and be entered on a terminal")?
-        .map(Some)
+    install::validate_names(name, &group)?;
+    let primary = if group.is_empty() { name } else { &group };
+    pprintln!("  Accounts    : root and {name}, primary group {primary}, sudo with own password");
+    let root = account_password("root")?;
+    let admin = account_password(name)?;
+    install::create_accounts(root, Some((name, &group, admin)))
 }
 
 fn write_account(
     ext: &mut ExtFs<CachedBlockDev<FdBlockDev>>,
     account: &Accounts,
 ) -> Result<(), i32> {
-    ext.mkdir_owned(&account.home, 0o700, account.uid, account.gid)?;
+    if let Some(user) = &account.administrator {
+        ext.mkdir_owned(&user.home, 0o700, user.uid, user.gid)?;
+    }
     for (path, mode, text) in [
         ("/etc/shadow", 0o600, &account.shadow),
         ("/etc/passwd", 0o644, &account.passwd),
@@ -356,7 +402,10 @@ fn copy_tree_to_ext(
         .and_then(|_| ext.chmod(src_dir, dir_mode))
         .map_err(|e| format!("mkdir {src_dir} failed (err={e})"))?;
 
-    let ents = posix::getdents(src_dir).map_err(|e| format!("getdents {src_dir} failed ({e})"))?;
+    let mut ents = posix::getdents(src_dir).map_err(|e| format!("getdents {src_dir} failed ({e})"))?;
+    if src_dir == "/bin" {
+        ents.sort_by_key(|e| &e.d_name[..e.d_namlen as usize] == b"sh");
+    }
     let mut buf = vec![0u8; 65536];
     for e in ents {
         let name = core::str::from_utf8(&e.d_name[..e.d_namlen as usize]).unwrap_or("");
@@ -534,6 +583,12 @@ fn prepare_esp(
     if u64::from(fat.bpb().total_sectors) > fat.device().block_count() * SECTORS_PER_BLOCK {
         return Err(String::from("FAT32 volume exceeds ESP bounds"));
     }
+    // The loader checks this marker before consulting the installed boot INI.
+    match fat.stat_path("/LIVE.USB") {
+        Err(e) if e == -ENOENT => {}
+        Ok(_) => return Err(String::from("target ESP contains /LIVE.USB and would boot in Live mode")),
+        Err(e) => return Err(format!("cannot check target ESP for /LIVE.USB (err={e})")),
+    }
     for path in target.directories() {
         match fat.stat_path(path) {
             Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
@@ -546,11 +601,8 @@ fn prepare_esp(
         format!("/EFI/CORGOS/{}", target.ini_name),
         String::from("/EFI/CORGOS/corgos"),
     ].into_iter().chain(target.fallback_path()) {
-        match fat.stat_path(&path) {
-            Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o200 != 0 => {}
-            Err(e) if e == -ENOENT => {}
-            _ => return Err(format!("invalid or unwritable ESP path {path}")),
-        }
+        fat.check_replace_target(&path)
+            .map_err(|e| format!("invalid or unwritable ESP path {path} (err={e})"))?;
     }
     let loader_copies = if target.shared_esp { 1 } else { 2 };
     let need_bytes = (efi_bytes.len() * loader_copies + kern_bytes.len() + ini_bytes.len()) as u64
@@ -613,12 +665,25 @@ fn format_plan_error(dev: &str, err: InstallPlanError) -> String {
         InstallPlanError::RootPartitionWrongType(n) => format!(
             "partition {n} on {dev} is not a Linux/CorgOS filesystem partition; refusing to overwrite"
         ),
+        InstallPlanError::RootTooLarge { size_bytes } => format!(
+            "the selected root on {dev} ({size_bytes} bytes) exceeds the 2 TiB limit. Choose a smaller partition or gap. Disk unchanged."
+        ),
         InstallPlanError::RootPartitionTooSmall {
             part_num,
             size_bytes,
             required_bytes,
         } => format!(
             "partition {part_num} on {dev} is {} MiB, below required {} MiB (installer does not shrink or resize partitions)",
+            size_bytes >> 20,
+            required_bytes >> 20
+        ),
+        InstallPlanError::InvalidGap(n) => format!("gap {n} does not exist on {dev}"),
+        InstallPlanError::GapTooSmall {
+            gap_num,
+            size_bytes,
+            required_bytes,
+        } => format!(
+            "gap {gap_num} on {dev} is {} MiB, below required {} MiB",
             size_bytes >> 20,
             required_bytes >> 20
         ),
@@ -636,29 +701,58 @@ fn format_plan_error(dev: &str, err: InstallPlanError) -> String {
     }
 }
 
-fn partition_number(value: &str) -> usize {
-    value.parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| {
-        pprintln!("install: invalid partition number '{value}'");
-        posix::exit(1);
-    })
+fn target_number(kind: &str, value: &str) -> usize {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| {
+            pprintln!("install: invalid {kind} number '{value}'");
+            posix::exit(1);
+        })
+}
+
+fn prompt_root(internal: bool) -> Option<InstallRoot> {
+    let empty = if internal { "to abort" } else { "for largest gap" };
+    let value = read_line_prompt(&format!(
+        "Root target (pN for partition, gN for gap, empty {empty}): "
+    ));
+    if value.is_empty() {
+        if internal {
+            pprintln!("install: cancelled");
+            posix::exit(1);
+        }
+        return None;
+    }
+    if let Some(n) = value.strip_prefix('g') {
+        Some(InstallRoot::Gap(target_number("gap", n)))
+    } else {
+        // Keep accepting a bare partition number on the interactive path.
+        let n = value.strip_prefix('p').unwrap_or(&value);
+        Some(InstallRoot::Partition(target_number("partition", n)))
+    }
 }
 
 fn usage() {
     pprintln!("Usage: install [options]");
-    pprintln!("  --list                 List VirtIO and USB disks, partitions, boot managers and free space");
-    pprintln!("  --disk <dev>           Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)");
+    pprintln!("  --list                 List disks, partitions, boot managers and numbered gaps");
+    pprintln!("  --disk <dev>           /dev/vda, /dev/usb0 through /dev/usb7, /dev/sda or /dev/nvme0n1");
     pprintln!("  --esp-part <N>         1-based GPT partition number of existing FAT32 ESP");
     pprintln!("  --root-part <N>        1-based GPT partition number of pre-created Linux/CorgOS partition");
-    pprintln!("                         (omit to allocate a new partition in existing unallocated GPT space)");
+    pprintln!("  --gap <N>              Allocate a new root in numbered gap N from --list");
+    pprintln!("                         Select one partition or gap from 64 MiB to 2 TiB.");
+    pprintln!("                         Only VirtIO and USB default to the largest gap.");
     pprintln!("  --hostname <name>      Hostname for the installed system (default: corgos)");
     pprintln!("  --user <name>          Create a sudo administrator and prompt for a password");
     pprintln!("  --group <name>         New primary group for --user (defaults to the username)");
-    pprintln!("  --default-boot         Replace this architecture's fallback EFI loader (default)");
-    pprintln!("  --shared-esp           Write only to /EFI/CORGOS on the ESP, keeping the fallback loader");
-    pprintln!("  --yes                  Skip disk confirmation and optional questions, keep password prompts");
+    pprintln!("  --default-boot         Replace the fallback EFI loader (default on VirtIO and USB)");
+    pprintln!("  --shared-esp           Keep the fallback EFI loader (default on AHCI and NVMe)");
+    pprintln!("  --yes                  Skip optional questions and VirtIO/USB confirmation only");
     pprintln!("");
     pprintln!("Requirements: UEFI/GPT systems only. Existing partitions are never shrunk or moved.");
-    pprintln!("Installation formats the selected root. With --shared-esp, add a firmware entry or use GRUB.");
+    pprintln!("A terminal is required to set and confirm the new root password, even with --yes.");
+    pprintln!("Installation erases the selected root. Internal disks always require typed confirmation.");
+    pprintln!("Both modes replace CorgOS files in /EFI/CORGOS. With --shared-esp, add a firmware entry or use GRUB.");
 }
 
 #[no_mangle]
@@ -668,7 +762,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let mut do_list = false;
     let mut disk: Option<String> = None;
     let mut esp_part: Option<usize> = None;
-    let mut root_part: Option<usize> = None;
+    let mut root: Option<InstallRoot> = None;
     let mut hostname = String::from("corgos");
     let mut user = None;
     let mut group = None;
@@ -683,17 +777,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 usage();
                 posix::exit(0);
             }
-            "--list" => do_list = true,
-            "--disk" if i + 1 < args.len() => {
+            "--list" if !do_list => do_list = true,
+            "--disk" if disk.is_none() && i + 1 < args.len() => {
                 disk = Some(args[i + 1].clone());
                 i += 1;
             }
-            "--esp-part" if i + 1 < args.len() => {
-                esp_part = Some(partition_number(&args[i + 1]));
+            "--esp-part" if esp_part.is_none() && i + 1 < args.len() => {
+                esp_part = Some(target_number("partition", &args[i + 1]));
                 i += 1;
             }
-            "--root-part" if i + 1 < args.len() => {
-                root_part = Some(partition_number(&args[i + 1]));
+            "--root-part" | "--gap" if root.is_some() => {
+                pprintln!("install: choose exactly one --root-part or --gap");
+                posix::exit(1);
+            }
+            "--root-part" | "--gap" if i + 1 < args.len() => {
+                let value = &args[i + 1];
+                root = Some(if args[i] == "--gap" {
+                    InstallRoot::Gap(target_number("gap", value))
+                } else {
+                    InstallRoot::Partition(target_number("partition", value))
+                });
                 i += 1;
             }
             "--hostname" if i + 1 < args.len() => {
@@ -708,8 +811,12 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 i += 1;
                 group = Some(args[i].clone());
             }
-            "--default-boot" => default_boot = true,
-            "--shared-esp" => shared_esp = true,
+            "--default-boot" if !default_boot => default_boot = true,
+            "--shared-esp" if !shared_esp => shared_esp = true,
+            "--list" | "--default-boot" | "--shared-esp" | "--disk" | "--esp-part" | "--root-part" | "--gap" => {
+                pprintln!("install: repeated option or missing value for {}", args[i]);
+                posix::exit(1);
+            }
             "--yes" | "-y" => assume_yes = true,
             other => {
                 pprintln!("install: unknown option '{other}'");
@@ -739,6 +846,40 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(0);
     }
 
+    let interactive = disk.is_none();
+    let target_disk = disk.unwrap_or_else(|| {
+        list_disks();
+        let chosen = read_line_prompt("\nTarget UEFI/GPT disk (e.g. /dev/vda, empty to abort): ");
+        if chosen.is_empty() {
+            pprintln!("install: cancelled");
+            posix::exit(1);
+        }
+        chosen
+    });
+    if !CANDIDATE_DISKS.contains(&target_disk.as_str()) {
+        pprintln!("install: '{target_disk}' is not a supported whole disk. Run install --list.");
+        posix::exit(1);
+    }
+    let internal = internal_node(&target_disk);
+    if interactive {
+        if root.is_none() {
+            root = prompt_root(internal.is_some());
+        }
+        let hn = read_line_prompt(&format!("Hostname [{hostname}]: "));
+        if !hn.is_empty() {
+            hostname = hn;
+        }
+    }
+    let internal_target = match (internal, root) {
+        (Some(node), Some(InstallRoot::Partition(n))) => Some((node, format!("p{n}"))),
+        (Some(node), Some(InstallRoot::Gap(n))) => Some((node, format!("g{n}"))),
+        (Some(_), None) => {
+            pprintln!("install: {target_disk} requires --root-part N or --gap N");
+            posix::exit(1);
+        }
+        (None, _) => None,
+    };
+    shared_esp |= internal.is_some() && !default_boot;
     let target = match arch.as_str() {
         "aarch64" => BootTarget {
             efi_name: "BOOTAA64.EFI",
@@ -760,33 +901,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     };
 
-    let target_disk = match disk {
-        Some(d) => d,
-        None => {
-            list_disks();
-            let chosen = read_line_prompt("\nTarget UEFI/GPT disk (e.g. /dev/vda, empty to abort): ");
-            if chosen.is_empty() {
-                pprintln!("install: cancelled");
-                posix::exit(1);
-            }
-            let rp = read_line_prompt(
-                "Pre-created Linux/CorgOS root partition number (empty to use unallocated GPT free space): ",
-            );
-            if !rp.is_empty() {
-                root_part = Some(partition_number(&rp));
-            }
-            let hn = read_line_prompt("Hostname [corgos]: ");
-            if !hn.is_empty() {
-                hostname = hn;
-            }
-            chosen
-        }
-    };
-
-    if !CANDIDATE_DISKS.contains(&target_disk.as_str()) {
-        pprintln!("install: '{target_disk}' is not a supported whole disk. Use /dev/vda or /dev/usb0 through /dev/usb7.");
-        posix::exit(1);
-    }
     if !validate_hostname(&hostname) {
         pprintln!("install: invalid hostname");
         posix::exit(1);
@@ -796,28 +910,34 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("install: unable to verify mounted disks");
         posix::exit(1);
     }
-    if mounts.iter().any(|m| m == &target_disk) {
+    let (node, flags) = match internal {
+        Some(path) => (path, O_RDONLY),
+        None => (target_disk.as_str(), O_RDWR),
+    };
+    if mounts.iter().any(|m| m == &target_disk || m == node) {
         pprintln!("install: refusing to install onto currently mounted disk '{target_disk}'");
         posix::exit(1);
     }
 
     // Keep the original USB attachment pinned through the prompt, writes and final flush.
-    let (fd, total_sectors, gpt) = match open_disk_gpt(&target_disk, O_RDWR) {
+    // AHCI/NVMe are opened read-only until the exact plan has been confirmed.
+    let (fd, total_sectors, gpt) = match open_disk_gpt(node, flags) {
         Ok(v) => v,
         Err(msg) => {
-            pprintln!("install: {msg}");
+            pprintln!("install: {}", msg.replace(node, &target_disk));
             posix::exit(1);
         }
     };
 
-    let plan = match plan_uefi_install(&gpt, esp_part, root_part, MIN_INSTALL_ROOT_BYTES) {
-        Ok(p) => p,
-        Err(err) => {
-            posix::close(fd);
-            pprintln!("install: {}", format_plan_error(&target_disk, err));
-            posix::exit(1);
-        }
-    };
+    let plan = match root {
+        Some(selection) => plan_uefi_install_at(&gpt, esp_part, selection, MIN_INSTALL_ROOT_BYTES),
+        None => plan_uefi_install(&gpt, esp_part, None, MIN_INSTALL_ROOT_BYTES),
+    }
+    .unwrap_or_else(|err| {
+        posix::close(fd);
+        pprintln!("install: {}", format_plan_error(&target_disk, err));
+        posix::exit(1);
+    });
 
     pprintln!("CorgOS UEFI Installation Plan ({arch}):");
     pprintln!("  Target disk : {target_disk} ({} MiB)", (total_sectors * 512) >> 20);
@@ -837,9 +957,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 bounds.first_lba,
                 bounds.last_lba
             );
+            pprintln!("  WARNING: Formatting partition {part_num} on {target_disk} erases all its data.");
             *bounds
         }
         RootInstallTarget::CreateInUnallocatedSpace { part_num, bounds } => {
+            if let Some(InstallRoot::Gap(n)) = root {
+                pprintln!("  Selected gap: {n} on {target_disk}");
+            }
             pprintln!(
                 "  Root target : create new GPT partition {} in unallocated space ({} MiB, LBA {}..={})",
                 part_num,
@@ -847,32 +971,22 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 bounds.first_lba,
                 bounds.last_lba
             );
+            pprintln!("  WARNING: This updates both GPT copies and erases data in the new partition.");
             *bounds
         }
     };
+    // The built-in ext filesystem checker scans at most 16,777,216 blocks.
+    if root_bounds.sector_count * 512 > 64 * 1024 * 1024 * 1024 {
+        pprintln!("  WARNING: The built-in filesystem checker cannot fully scan roots larger than 64 GiB.");
+    }
     pprintln!("  Hostname    : {hostname}");
     report_boot_managers(fd, plan.esp_bounds);
+    pprintln!("  WARNING: The EFI loader, kernel and configuration in /EFI/CORGOS will be replaced.");
     if let Some(path) = target.fallback_path() {
-        pprintln!("  UEFI fallback loader: write {path} and replace any existing loader there");
+        pprintln!("  WARNING: Replacing the UEFI fallback loader at {path} can change how other systems boot.");
     } else {
         pprintln!("  Shared ESP  : write only under /EFI/CORGOS and leave the fallback loader unchanged");
-    }
-
-    let account = prepare_account(user, group, assume_yes).unwrap_or_else(|msg| {
-        posix::close(fd);
-        pprintln!("install: {msg}. Disk unchanged.");
-        posix::exit(1);
-    });
-    if account.is_none() {
-        pprintln!("  Account     : root only, change the default password at first login");
-    }
-    if !assume_yes {
-        let confirm = read_line_prompt("Proceed with installation? Type YES to continue: ");
-        if confirm != "YES" {
-            posix::close(fd);
-            pprintln!("install: aborted without modifying disk");
-            posix::exit(1);
-        }
+        pprintln!("  Boot via a firmware entry or GRUB. Firmware boot order will not change.");
     }
 
     let now_unix = (sys::clock_realtime_snapshot().unix_sec as u32).max(1_798_000_000);
@@ -889,19 +1003,58 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         part_guid
     };
-    let esp = match prepare_esp(fd, plan.esp_bounds, target, now_unix, part_guid) {
-        Ok(v) => v,
-        Err(msg) => {
+    let prepare = |fd| {
+        prepare_esp(fd, plan.esp_bounds, target, now_unix, part_guid).unwrap_or_else(|msg| {
             posix::close(fd);
             pprintln!("install: {msg}. Disk unchanged.");
             posix::exit(1);
-        }
+        })
     };
+    // Preflight the pinned external disk before asking for credentials.
+    // Internal ESP preparation must use the confirmed, scoped handle below.
+    let external_esp = internal.is_none().then(|| prepare(fd));
+    let account = prepare_account(user, group, assume_yes).unwrap_or_else(|msg| {
+        posix::close(fd);
+        pprintln!("install: {msg}. Disk unchanged.");
+        posix::exit(1);
+    });
+    let confirmed = if let Some((_, selector)) = &internal_target {
+        let expected = format!("INSTALL {target_disk} {selector}");
+        read_line_exact(&format!("Type {expected} to continue: ")) == expected
+    } else {
+        assume_yes || read_line_prompt("Proceed with installation? Type YES to continue: ") == "YES"
+    };
+    if !confirmed {
+        posix::close(fd);
+        pprintln!("install: aborted without modifying disk");
+        posix::exit(1);
+    }
 
-    // Another writer could have changed the partition layout while the prompt was open.
-    if !read_open_gpt(fd, total_sectors).is_ok_and(|current| {
+    let same_layout = |current: &GptTable| {
         current.header == gpt.header && current.disk_guid == gpt.disk_guid && current.raw_entries == gpt.raw_entries
-    }) {
+    };
+    let fd = if let Some((node, selector)) = internal_target {
+        // VFS independently validates the requested ESP and root ranges.
+        let path = format!("{node}-e{}-{selector}", plan.esp_part_num);
+        let (writable, sectors, current) = open_disk_gpt(&path, O_RDWR).unwrap_or_else(|msg| {
+            posix::close(fd);
+            pprintln!("install: {}. Disk unchanged.", msg.replace(path.as_str(), &target_disk));
+            posix::exit(1);
+        });
+        if sectors != total_sectors || !same_layout(&current) {
+            posix::close(writable);
+            posix::close(fd);
+            pprintln!("install: target GPT changed since selection. Disk unchanged.");
+            posix::exit(1);
+        }
+        posix::close(fd);
+        writable
+    } else {
+        fd
+    };
+    let esp = external_esp.unwrap_or_else(|| prepare(fd));
+    // Check the pinned disk again immediately before the first write.
+    if !read_open_gpt(fd, total_sectors).is_ok_and(|current| same_layout(&current)) {
         posix::close(fd);
         pprintln!("install: target GPT changed since selection. Disk unchanged.");
         posix::exit(1);
@@ -989,7 +1142,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut files_copied = 0usize;
     let mut bytes_copied = 0u64;
-    for top in ["/bin", "/etc", "/usr", "/lib", "/linux", "/var"] {
+    for top in ["/etc", "/usr", "/lib", "/linux", "/var"] {
         if let Err(msg) = copy_tree_to_ext(&mut ext, top, &mut files_copied, &mut bytes_copied, 0) {
             posix::close(fd);
             pprintln!("install: copy failed: {msg}");
@@ -997,12 +1150,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
-    if let Some(accounts) = &account {
-        if let Err(e) = write_account(&mut ext, accounts) {
-            posix::close(fd);
-            pprintln!("install: could not create account (err={e})");
-            posix::exit(1);
-        }
+    if let Err(e) = write_account(&mut ext, &account) {
+        posix::close(fd);
+        pprintln!("install: could not create account (err={e})");
+        posix::exit(1);
     }
 
     // Write configured hostname.
@@ -1021,6 +1172,18 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         posix::exit(1);
     }
 
+    // On reinstall the old loader may already point to this partition GUID.
+    // Make the new credentials durable before exposing a bootable /bin/sh.
+    if let Err(e) = ext.device().flush_dirty_blocks().and_then(|_| device::flush(fd)) {
+        posix::close(fd);
+        pprintln!("install: account flush failed (err={e})");
+        posix::exit(1);
+    }
+    if let Err(msg) = copy_tree_to_ext(&mut ext, "/bin", &mut files_copied, &mut bytes_copied, 0) {
+        posix::close(fd);
+        pprintln!("install: copy failed: {msg}");
+        posix::exit(1);
+    }
     if let Err(e) = ext.into_device().flush_all() {
         posix::close(fd);
         pprintln!("install: rootfs flush failed (err={e})");

@@ -19,6 +19,7 @@ import tempfile
 import uuid
 import zlib
 from pathlib import Path
+from typing import BinaryIO
 
 import test_live_install as live
 import run
@@ -32,6 +33,22 @@ SCRATCH = "434f5247-4f53-5343-5241-544348000001"
 MARKER = b"INTERNAL_WRITE_OK"
 DECOY = b"INTERNAL_WRONG_OK"
 SECTOR = live.SECTOR
+# CPU-only emulation at background priority can take over a minute per boot.
+GUEST_TIMEOUT = 240
+
+
+def write_gpt(f: BinaryIO, entries: bytearray) -> None:
+    """Update both partition arrays and header CRCs on a make_gpt_disk fixture."""
+    for header_lba in (1, f.seek(0, 2) // SECTOR - 1):
+        f.seek(header_lba * SECTOR)
+        header = bytearray(f.read(SECTOR))
+        struct.pack_into("<I", header, 88, zlib.crc32(entries))
+        struct.pack_into("<I", header, 16, 0)
+        struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+        f.seek(header_lba * SECTOR)
+        f.write(header)
+        f.seek(struct.unpack_from("<Q", header, 72)[0] * SECTOR)
+        f.write(entries)
 
 
 def make_image(disk: Path, esp: Path, root: bytes, backend: str, mode: str) -> int:
@@ -70,16 +87,7 @@ def make_image(disk: Path, esp: Path, root: bytes, backend: str, mode: str) -> i
                 uuid.UUID(legacy_type if legacy else LINUX).bytes_le, uuid.UUID(guid).bytes_le,
                 first, first + len(root) // SECTOR - 1, 0, name.encode("utf-16le"),
             )
-        for header_lba in (1, size_mib * 2048 - 1):
-            f.seek(header_lba * SECTOR)
-            header = bytearray(f.read(SECTOR))
-            struct.pack_into("<I", header, 88, zlib.crc32(entries))
-            struct.pack_into("<I", header, 16, 0)
-            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
-            f.seek(header_lba * SECTOR)
-            f.write(header)
-            f.seek(struct.unpack_from("<Q", header, 72)[0] * SECTOR)
-            f.write(entries)
+        write_gpt(f, entries)
     return root_lba * SECTOR
 
 
@@ -98,7 +106,7 @@ def check_missing(cmd: list[str], disk: Path, before: str, backend: str) -> None
                else b"[nvmed] No matching root partition, namespace read-only")
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
-        for _ in range(45):
+        for _ in range(GUEST_TIMEOUT):
             try:
                 log, _ = proc.communicate(timeout=1)
                 break
@@ -119,7 +127,8 @@ def check_missing(cmd: list[str], disk: Path, before: str, backend: str) -> None
     print(f"[storage] PASS: {backend} refused a missing GUID and preserved the whole disk.", flush=True)
 
 
-def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: str, runs: int) -> None:
+def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: str,
+          runs: int, use_kvm: bool = False) -> None:
     case = f"{backend} {mode}"
     disk = work / "internal.img"
     offset = make_image(disk, esp, root, backend, mode)
@@ -131,7 +140,8 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         # 64-entry shared CQ. OVMF itself needs two I/O pairs to boot.
         device += ",mqes=31"
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", "-cpu", CFG["cpu"], "-m", "512M",
+        "qemu-system-x86_64", "-machine", "q35,accel=kvm" if use_kvm else "q35",
+        "-cpu", "host" if use_kvm else CFG["cpu"], "-m", "512M",
         "-smp", "2", "-display", "none", "-no-reboot", "-monitor", "none",
         "-serial", "stdio", "-nic", "none", "-device", "virtio-rng-pci",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf / CFG['ovmf_code'].name}",
@@ -143,17 +153,20 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
     if mode == "missing":
         check_missing(cmd, disk, live.sha256_file(disk), backend)
         return
-    trace = work / f"{backend}-{mode}.trace"
-    events = work / "events"
-    events.write_text("ide_bus_exec_cmd\n" if backend == "ahci" else "pci_nvme_write\npci_nvme_flush_ns\n")
-    cmd += ["-trace", f"events={events},file={trace}"]
+    # The QEMU log backend writes textual events to stderr. Keep it separate
+    # from guest serial output, including when tracing or startup fails.
+    events = ("ide_bus_exec_cmd",) if backend == "ahci" else ("pci_nvme_write", "pci_nvme_flush_ns")
+    traced = cmd.copy()
+    for event in events:
+        traced.extend(["-trace", f"enable={event}"])
     before = outside_root(disk, offset, len(root))
     try:
         proc = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45,
+            traced, stdin=subprocess.DEVNULL, capture_output=True, timeout=GUEST_TIMEOUT,
         )
     except subprocess.TimeoutExpired as exc:
         sys.stderr.write((exc.stdout or b"").decode(errors="replace"))
+        sys.stderr.write((exc.stderr or b"")[-1200:].decode(errors="replace"))
         raise SystemExit(f"[storage] FAIL: {case} timed out") from exc
     log = proc.stdout.decode(errors="replace")
     dev = "sda" if backend == "ahci" else "nvme0n1"
@@ -164,7 +177,18 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         raise SystemExit(f"[storage] FAIL: {case} modified data outside the selected partition")
     # An orderly emulator exit can hide a missing media flush. Require
     # a real command after a guest write on the emulated bus.
-    commands = trace.read_bytes().lower()
+    # Ignore diagnostics quoting an unknown event name. Some builds prefix
+    # real events with "pid@timestamp:".
+    commands = b"\n".join(re.findall(
+        rb"^(?:\d+@\S+:)?(?:ide_bus_exec_cmd|pci_nvme_write|pci_nvme_flush_ns) .+$",
+        proc.stderr.lower(), re.M,
+    ))
+    missing = [event for event in events if event.encode() not in commands]
+    if missing:
+        sys.stderr.write(log[-1200:])
+        sys.stderr.write(proc.stderr[-1200:].decode(errors="replace"))
+        raise SystemExit(f"[storage] FAIL: {case} no {', '.join(missing)} trace (QEMU exit {proc.returncode}). "
+                         "Check the QEMU log backend and qemu-system-x86_64 -trace help.")
     if backend == "ahci":
         write = commands.rfind(b"cmd 0x35")
         flush = max(commands.rfind(b"cmd 0xe7"), commands.rfind(b"cmd 0xea"))
@@ -185,7 +209,8 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
         print(f"[storage] {case} scatter: {queues} SQ, {waves[1] - waves[0]} waves, "
               f"{dual[1] - dual[0]} dual, median {statistics.median(scatter)} us, runs {scatter}", flush=True)
     if write < 0 or flush <= write:
-        raise SystemExit(f"[storage] FAIL: {case} no cache flush after write")
+        sys.stderr.write(proc.stderr[-1200:].decode(errors="replace"))
+        raise SystemExit(f"[storage] FAIL: {case} no cache flush after write (QEMU exit {proc.returncode})")
     if (f"/dev/{dev} / ext2 rw" not in log or DECOY.decode() in log
             or "[DISK16 PASS]" not in log or "USER PANIC" in log
             or MARKER.decode() not in log.splitlines() or "System is going down for poweroff" not in log
@@ -197,7 +222,7 @@ def check(work: Path, esp: Path, ovmf: Path, root: bytes, backend: str, mode: st
     # files before any new writes, including the one-SQ fallback.
     if mode == "pinned" or backend == "nvme":
         later = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, timeout=45).stdout.decode(errors="replace")
+                               stderr=subprocess.STDOUT, timeout=GUEST_TIMEOUT).stdout.decode(errors="replace")
         build = re.search(r"CorgOS \([^)]+\) v([\w.\-]+), git (\w+)", log)
         if (not build or f"version={build[1]} git={build[2]}" not in later
                 or "[previous] reason=poweroff_requested" not in later
@@ -216,6 +241,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("ahci", "nvme"))
     parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--kvm", action="store_true", help="Use KVM and the host CPU on Linux")
     parser.add_argument("--scatter-runs", type=int, default=1, choices=range(1, 10),
                         help="Repeat the fragmented NVMe overwrite and report its median")
     args = parser.parse_args()
@@ -237,7 +263,7 @@ def main() -> None:
             if root.count(MARKER) != 1 or MARKER + b"\n" in root or len(DECOY) != len(MARKER):
                 raise SystemExit("[storage] Invalid test marker")
             for mode in ([args.mode] if args.mode else MODES):
-                check(work, esp, ovmf, root, backend, mode, args.scatter_runs)
+                check(work, esp, ovmf, root, backend, mode, args.scatter_runs, args.kvm)
 
 
 if __name__ == "__main__":

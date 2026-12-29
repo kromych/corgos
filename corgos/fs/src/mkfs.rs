@@ -15,6 +15,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use corgos_abi::posix::{EINVAL, ENOSPC};
 
+/// Supported volume size for the 4 KiB formatter (16,384 full block groups).
+pub const MAX_EXT2_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
+
 const INODE_SIZE: usize = 128;
 const MAX_BLOCKS_PER_GROUP: u32 = (BLOCK_SIZE as u32) * 8; // 32,768 blocks = 128 MiB/group
 const GROUP_DESC_SIZE: usize = 32;

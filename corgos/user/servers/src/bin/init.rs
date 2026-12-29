@@ -1478,6 +1478,8 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     //    When booted from the Live ISO, `live_rootfs.img` is mapped directly into `vfsd` so
     //    `PrimaryBlk` remains free to drive real VirtIO-Blk / AHCI installation target disks.
     let blk_cpu = cpus.primary_blk;
+    let has_live_rd = live_ramdisk.is_some();
+    let storage_mode = if has_live_rd { corgos_servers::STORAGE_LIVE } else { 0 };
     let (blk_driver_name, blk_cfg, blk_mmio, blk_irq_cap) =
         if let Some(d) = hw.blk_dev {
             let mut irq = pci::resolve_pci_irq(d.dev, d.irq_pin, d.irq_line);
@@ -1507,7 +1509,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 magic: SERVER_CFG_MAGIC,
                 irq_num: irq,
                 target_cpu: blk_cpu,
-                hw_present: 1,
+                hw_present: 1 | storage_mode,
                 bar_phys: bar5_phys,
                 bar_size: 4096,
                 use_msix: if msi_ok { 1 } else { 0 },
@@ -1588,7 +1590,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             magic: SERVER_CFG_MAGIC,
             irq_num: irq,
             target_cpu: nvme_cpu,
-            hw_present: 1,
+            hw_present: 1 | storage_mode,
             bar_phys: bar0,
             bar_size: 16384,
             use_msix: if msix_ok || msi_ok { 1 } else { 0 },
@@ -2345,7 +2347,6 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
 
     // 4. Register `Vfs` with all synchronous block and /proc providers.
     let vfs_cpu = cpus.vfs;
-    let has_live_rd = live_ramdisk.is_some();
     #[cfg(target_arch = "x86_64")]
     let (vfs_battery_cfg, ec_data_cap, ec_cmd_cap) = if battery_cfg.kind != acpi::BATTERY_KIND_NONE
         && battery_cfg.data_port != 0
@@ -2389,7 +2390,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
             | (if nvme_blk_ep != 0 { 2 } else { 0 })
             | 4
             | 8
-            | (if has_live_rd { 16 } else { 0 }),
+            | storage_mode,
         bar_phys: 0 /* supervisor fills the per-instance RAM disk VA */,
         bar_size: live_ramdisk.map_or(0, |rd| rd.len() as u64),
         battery: vfs_battery_cfg,

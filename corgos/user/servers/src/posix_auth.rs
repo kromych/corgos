@@ -42,6 +42,7 @@ pub fn host_private(path: &str) -> bool {
         || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | live::MARKER | "/.corgos-boot" | "/.sh_history"
         | "/dev/vda" | "/dev/sda" | "/dev/nvme0n1" | "/dev/ram0")
         || path.starts_with("/dev/usb")
+        || path.starts_with("/dev/install-")
         || path.starts_with("/var/log/corgos-crash.log")
         || path.strip_prefix("/bin/").is_some_and(|name| corgos_abi::perm::ROOT_ONLY_APPS.contains(&name))
         || ["/var/cores", "/etc/syms", "/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private",

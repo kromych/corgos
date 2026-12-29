@@ -4,7 +4,8 @@
 //! `Identify Controller` (CNS=1), `Identify Namespace 1` (CNS=0), `Get Log Page` (SMART /
 //! Health LID=0x02) and creates I/O queues. Reads and writes use partition-relative
 //! LBAs when a validated root is selected. Otherwise the namespace is available
-//! for bounded read-only inspection and all writes fail with `-EROFS`.
+//! for bounded read-only inspection. Only Live boots support an additional
+//! descriptor scoped to a validated installation target.
 
 #![no_std]
 #![no_main]
@@ -22,6 +23,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{BlkBatchRun, PosixOp, BLK_INFO_BATCH32, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS, EROFS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::{gpt::{read_disk_table, GptPartInfo, GptPartitionBounds, InternalDrive}, MAX_BATCH_RUNS};
+use corgos_fs::install_window::{InstallWindow, PREVIEW};
 use corgos_nvme::{
     build_prp_contig, COMMANDS_PER_SQ,
     IdentifyControllerInfo, IdentifyNamespaceInfo, NvmeCaps, NvmeCqe, NvmeSqe, SmartHealthLog,
@@ -452,6 +454,22 @@ impl NvmeController {
         Some(SmartHealthLog::parse(&raw))
     }
 
+    fn read_gpt(&mut self, sectors: u64, lba: u64, dst: &mut [u8]) -> bool {
+        let count = dst.len() / 512;
+        if !dst.len().is_multiple_of(512) || dst.len() > MAX_TRANSFER_BYTES
+            || lba.checked_add(count as u64).is_none_or(|end| end > sectors)
+            || !self.read_lbas(lba, count as u16)
+        {
+            return false;
+        }
+        // SAFETY: a completed read filled exactly dst.len() bytes of the
+        // separate controller-owned DMA buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.data_buf.va as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+
     fn read_lbas(&mut self, slba: u64, count: u16) -> bool {
         let lba_sz = self.lba_size as usize;
         let total_bytes = (count as usize).saturating_mul(lba_sz);
@@ -696,21 +714,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
 
             if !ctrl.offline && ni.lba_size == 512 {
-                let mut read = |lba: u64, dst: &mut [u8]| {
-                    let count = dst.len() / 512;
-                    if !dst.len().is_multiple_of(512) || dst.len() > MAX_TRANSFER_BYTES
-                        || lba.checked_add(count as u64).is_none_or(|end| end > ni.nsze)
-                        || !ctrl.read_lbas(lba, count as u16)
-                    {
-                        return false;
-                    }
-                    // SAFETY: a completed read filled exactly dst.len() bytes
-                    // of the separate controller-owned DMA buffer.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(ctrl.data_buf.va as *const u8, dst.as_mut_ptr(), dst.len());
-                    }
-                    true
-                };
+                let mut read = |lba, dst: &mut [u8]| ctrl.read_gpt(ni.nsze, lba, dst);
                 if let Ok(table) = read_disk_table(ni.nsze, &mut read) {
                     if let Ok(guid) = sys::root_partition_guid() {
                         bounds_opt = table.internal_root_partition(InternalDrive::Nvme, guid, read);
@@ -740,6 +744,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let capacity_sectors = bounds_opt.map_or(ns_sectors, |b| b.sector_count);
     let lba_bytes = ns_info_opt.map_or(512, |n| n.lba_size) as u64;
     let writable_flag = if bounds_opt.is_some() { (1u64 << 40) | BLK_INFO_PARTITION } else { 0 };
+    let live = cfg.hw_present & corgos_servers::STORAGE_LIVE != 0 && lba_bytes == 512;
+    let mut installer = InstallWindow::default();
     let mut cnt = NvmeCounters {
         r_ops: 0,
         w_ops: 0,
@@ -759,7 +765,17 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let op = msg.tag;
         let client_shm = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
         let online = ctrl_opt.as_ref().is_some_and(|ctrl| !ctrl.offline);
-        if op == PosixOp::BlkInfo as u64 {
+        if op == PosixOp::BlkInfo as u64 && msg.words[0] & PREVIEW != 0 {
+            if let Some(ctrl) = ctrl_opt.as_mut().filter(|_| online && live) {
+                if let Some(id) = installer.open(msg.words[0], sys::clock_ns(), ns_sectors,
+                    |lba, dst| ctrl.read_gpt(ns_sectors, lba, dst))
+                {
+                    reply.tag = id;
+                    reply.words[0] = ns_sectors;
+                    reply.words[1] = lba_bytes | (3u64 << 32);
+                }
+            }
+        } else if op == PosixOp::BlkInfo as u64 {
             reply.words[0] = if online { capacity_sectors } else { 0 };
             reply.words[1] = lba_bytes | (3u64 << 32) | if online { writable_flag } else { 0 };
             // vfsd caches this across driver restarts. The IPC limit is
@@ -775,7 +791,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             // Reject before mapping or copying client data into controller DMA.
             reply.words[0] = (-ENODEV as i64) as u64;
         } else if op == PosixOp::BlkFlush as u64 {
-            if let (Some(ctrl), Some(_)) = (ctrl_opt.as_mut(), bounds_opt) {
+            let id = msg.words[0];
+            let install = id & PREVIEW != 0;
+            if install && (!live || !installer.active(id)) {
+                reply.words[0] = (-ENODEV as i64) as u64;
+            } else if let Some(ctrl) = ctrl_opt.as_mut().filter(|_| install || bounds_opt.is_some()) {
                 if ctrl.flush_media() {
                     cnt.f_ops += 1;
                     reply.words[0] = 0;
@@ -830,6 +850,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             let sec_cnt = msg.words[1] as usize;
             let abs_lba_opt = if sec_cnt == 0 || sec_cnt > MAX_TRANSFER_BYTES / lba_bytes as usize {
                 None
+            } else if msg.words[2] & PREVIEW != 0 {
+                (live && installer.permits(msg.words[2], is_write, rel_lba, sec_cnt as u64)
+                    && rel_lba.checked_add(sec_cnt as u64).is_some_and(|end| end <= ns_sectors))
+                    .then_some(rel_lba)
             } else if let Some(bounds) = bounds_opt {
                 bounds.checked_phys_lba(rel_lba, sec_cnt as u64)
             } else if !is_write {

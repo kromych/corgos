@@ -1,33 +1,37 @@
 INSTALL(8)                   CorgOS Manual                   INSTALL(8)
 
 NAME
-    install - install CorgOS from Live UEFI media onto a target disk
+    install - install CorgOS from Live UEFI media
 
 SYNOPSIS
-    install [--list] [--disk dev] [--esp-part N] [--root-part N] [--shared-esp] [--hostname name] [--user name [--group name]] [--yes]
+    install [--list] [--disk dev] [--esp-part N] [--root-part N | --gap N] [--shared-esp | --default-boot] [--hostname name] [--user name [--group name]] [--yes]
 
 DESCRIPTION
-    Requires a writable GPT disk with 512-byte sectors and an existing FAT32 EFI System Partition (ESP). Formats the selected root partition as ext2, erasing its contents. If --root-part is omitted, creates a partition in the largest unallocated gap. Either choice requires at least 64 MiB. Prompts for a new administrator and primary group. Creating this account locks direct root password login and enables sudo with the new password. Leave the username empty for a root-only system. Live home directories and passwordless sudo are never installed. Copies the system files and writes the loader, kernel and boot configuration under /EFI/CORGOS/ on the ESP. By default replaces the fallback loader at /EFI/BOOT/BOOTX64.EFI on x86-64 or /EFI/BOOT/BOOTAA64.EFI on AArch64.
+    Back up the target first. Requires GPT, 512-byte sectors, a FAT32 EFI System Partition (ESP) and a root partition of 64 MiB to 2 TiB. The filesystem checker cannot fully scan roots larger than 64 GiB. An ESP containing /LIVE.USB is refused because it would boot in Live mode. Formats the selected root as ext2 and replaces the boot files under /EFI/CORGOS. No existing partition is resized. Set and confirm a new root password on the terminal. Optionally create a sudo user with a separate password and private home. Leave the username empty for root only. Internal disks require a Live RAM boot and the exact confirmation shown in the plan, even with --yes.
 
 OPTIONS
     --list
-        List VirtIO and USB disks, GPT partitions, free space and recognized Windows or GRUB loaders
+        Show disks, GPT partitions, numbered gaps and recognized EFI loaders
     --disk dev
-        Target GPT disk (/dev/vda or /dev/usb0 through /dev/usb7)
+        Select /dev/sda (AHCI), /dev/nvme0n1, /dev/vda or /dev/usb0 through /dev/usb7. Internal disks require an explicit partition or gap
     --esp-part N
-        1-based GPT partition number of existing FAT32 ESP
+        Use FAT32 ESP number N. Defaults to the first ESP
     --root-part N
-        1-based GPT partition number of pre-created Linux/CorgOS partition
+        Erase the contents of Linux or CorgOS partition N
+    --gap N
+        Create a new root partition in aligned gap N from --list. VirtIO and USB default to the largest gap
     --shared-esp
-        Write only under /EFI/CORGOS/ on the ESP. Boot the loader from firmware or chainload it from GRUB. Does not change the boot order or configure other boot managers.
+        Keep the existing fallback loader. Select /EFI/CORGOS/BOOTX64.EFI or /EFI/CORGOS/BOOTAA64.EFI in firmware or chainload it from GRUB. Default on internal disks
+    --default-boot
+        Replace the architecture fallback loader under /EFI/BOOT. Default on VirtIO and USB
     --hostname name
-        Hostname for installed system
+        Set the installed hostname
     --user name
-        Create an administrator with a private home. Enter and confirm the password on a terminal.
+        Create a sudo administrator and prompt for a password
     --group name
-        Create a primary group for --user. The default is the username.
+        Create a primary group for --user. Defaults to the username
     -y, --yes
-        Skip disk confirmation and optional questions. With --user the password prompt remains. Without --user, change the default root password on first login.
+        Skip optional questions and VirtIO or USB confirmation. Password prompts and internal disk confirmation remain
 
 SEE ALSO
     lsblk(8), mkfs(8), mount(8)

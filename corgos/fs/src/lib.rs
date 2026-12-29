@@ -18,6 +18,7 @@ pub mod fat32;
 pub mod gpt;
 pub mod hfsplus;
 pub mod hpfs;
+pub mod install_window;
 pub mod iso9660;
 pub mod mkfs;
 pub mod ntfs;

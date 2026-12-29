@@ -239,6 +239,9 @@ pub struct TbtHotplugCfg {
     pub mem_limit: u64,
 }
 
+/// Storage daemons and VFS receive this bit only with a Live RAM root.
+pub const STORAGE_LIVE: u32 = 1 << 4;
+
 /// Read-only configuration page mapped at a randomized address for each driver/server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

@@ -10,14 +10,12 @@ use alloc::{format, string::String, vec, vec::Vec};
 use corgos_abi::perm::validate_username;
 
 /// Write the three files as root, modes 0644, 0644 and 0600 respectively.
-/// Create `home` as a private directory (0700) owned by `uid:gid`.
+/// Give the optional administrator a private (0700) home owned by their uid:gid.
 pub struct Accounts {
     pub passwd: String,
     pub group: String,
     pub shadow: String,
-    pub home: String,
-    pub uid: u32,
-    pub gid: u32,
+    pub administrator: Option<PasswdEntry>,
 }
 
 /// The primary group defaults to the login name. Neither field may replace
@@ -35,15 +33,13 @@ pub fn validate_names(user: &str, group: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The installer supplies a fresh random salt. All built-in password logins
-/// are locked. The first administrator uses their own password with sudo.
-pub fn create_accounts(
-    user: &str,
-    group: &str,
+/// Only a validated hash survives one terminal prompt + confirmation.
+pub struct PasswordHash(String);
+
+pub fn password_hash(
     password: &str,
     salt: &[u8; PBKDF2_SALT_LEN],
-) -> Result<Accounts, &'static str> {
-    validate_names(user, group)?;
+) -> Result<PasswordHash, &'static str> {
     if password.len() > MAX_PASSWORD_LEN
         || password.trim().is_empty()
         || password.chars().any(char::is_control)
@@ -55,7 +51,19 @@ pub fn create_accounts(
     if *salt == [0; PBKDF2_SALT_LEN] {
         return Err("missing password salt");
     }
+    Ok(PasswordHash(hash_password(
+        password,
+        salt,
+        DEFAULT_PBKDF2_ITERS,
+    )))
+}
 
+/// Root always has an installer-supplied password. The optional administrator
+/// uses their own password with sudo. All other built-ins stay locked.
+pub fn create_accounts(
+    root: PasswordHash,
+    admin: Option<(&str, &str, PasswordHash)>,
+) -> Result<Accounts, &'static str> {
     let mut users = parse_passwd(&default_passwd_text());
     let mut groups = parse_group(&default_group_text());
     let mut shadows: Vec<_> = users
@@ -65,38 +73,45 @@ pub fn create_accounts(
             hash: String::from("!"),
         })
         .collect();
-    let uid = next_free_uid(&users);
-    let gid = next_free_gid(&groups);
-    let home = format!("/home/{user}");
-    users.push(PasswdEntry {
-        name: String::from(user),
-        uid,
-        gid,
-        gecos: String::from(user),
-        home: home.clone(),
-        shell: String::from("/bin/sh"),
-    });
-    groups.push(GroupEntry {
-        name: String::from(if group.is_empty() { user } else { group }),
-        gid,
-        members: vec![String::from(user)],
-    });
-    groups.push(GroupEntry {
-        name: String::from("sudo"),
-        gid: 27,
-        members: vec![String::from(user)],
-    });
-    shadows.push(ShadowEntry {
-        name: String::from(user),
-        hash: hash_password(password, salt, DEFAULT_PBKDF2_ITERS),
-    });
+    shadows
+        .iter_mut()
+        .find(|s| s.name == "root")
+        .ok_or("missing root account")?
+        .hash = root.0;
+    let administrator = if let Some((user, group, password)) = admin {
+        validate_names(user, group)?;
+        let entry = PasswdEntry {
+            name: String::from(user),
+            uid: next_free_uid(&users),
+            gid: next_free_gid(&groups),
+            gecos: String::from(user),
+            home: format!("/home/{user}"),
+            shell: String::from("/bin/sh"),
+        };
+        users.push(entry.clone());
+        groups.push(GroupEntry {
+            name: String::from(if group.is_empty() { user } else { group }),
+            gid: entry.gid,
+            members: vec![String::from(user)],
+        });
+        groups.push(GroupEntry {
+            name: String::from("sudo"),
+            gid: 27,
+            members: vec![String::from(user)],
+        });
+        shadows.push(ShadowEntry {
+            name: String::from(user),
+            hash: password.0,
+        });
+        Some(entry)
+    } else {
+        None
+    };
     Ok(Accounts {
         passwd: format_passwd(&users).map_err(|_| "could not format passwd")?,
         group: format_group(&groups).map_err(|_| "could not format group")?,
         shadow: format_shadow(&shadows).map_err(|_| "could not format shadow")?,
-        home,
-        uid,
-        gid,
+        administrator,
     })
 }
 
@@ -107,21 +122,42 @@ mod tests {
         find_group_by_gid, find_user_by_uid, parse_shadow, sudo_member, verify_password,
     };
 
+    fn root_hash() -> PasswordHash {
+        password_hash("root secret", &[8; 16]).unwrap()
+    }
+
+    #[test]
+    fn root_only_provisions_a_password_without_a_live_or_sudo_user() {
+        let files = create_accounts(root_hash(), None).unwrap();
+        assert!(files.administrator.is_none());
+        assert_eq!(files.passwd, default_passwd_text());
+        assert_eq!(files.group, default_group_text());
+        let shadows = parse_shadow(&files.shadow);
+        assert_eq!(shadows.len(), 2);
+        assert_eq!(shadows[0].name, "root");
+        assert!(verify_password("root secret", &shadows[0].hash));
+        assert!(!verify_password("corgos", &shadows[0].hash));
+        assert_eq!(shadows[1].name, "nobody");
+        assert_eq!(shadows[1].hash, "!");
+        assert!(!files.shadow.contains("root secret"));
+    }
+
     #[test]
     fn fresh_admin_has_a_private_home_and_separate_sudo_membership() {
-        let files = create_accounts("corgi", "developers", "initial secret", &[7; 16]).unwrap();
-        assert_eq!((files.uid, files.gid), (1000, 1000));
-        assert_eq!(files.home, "/home/corgi");
+        let admin = password_hash("initial secret", &[7; 16]).unwrap();
+        let files = create_accounts(root_hash(), Some(("corgi", "developers", admin))).unwrap();
+        let home = files.administrator.unwrap();
+        assert_eq!((home.uid, home.gid), (1000, 1000));
+        assert_eq!(home.home, "/home/corgi");
         let users = parse_passwd(&files.passwd);
         let groups = parse_group(&files.group);
         let shadows = parse_shadow(&files.shadow);
         assert_eq!((users.len(), groups.len(), shadows.len()), (3, 4, 3));
         assert!(!crate::auth::live::locked_account(&users, &shadows));
-        let user = find_user_by_uid(&users, files.uid).unwrap();
+        let user = find_user_by_uid(&users, home.uid).unwrap();
         assert_eq!(user.name, "corgi");
         assert_eq!(user.shell, "/bin/sh");
-        assert_eq!(user.home, files.home);
-        assert_eq!(user.gid, files.gid);
+        assert_eq!(user, &home);
         assert_eq!(
             find_group_by_gid(&groups, user.gid).unwrap().name,
             "developers"
@@ -133,25 +169,31 @@ mod tests {
             if entry.name == user.name {
                 assert!(verify_password("initial secret", &entry.hash));
                 assert!(!verify_password("", &entry.hash));
-                assert!(!verify_password("corgos", &entry.hash));
+                assert!(!verify_password("root secret", &entry.hash));
+            } else if entry.name == "root" {
+                assert!(verify_password("root secret", &entry.hash));
+                assert!(!verify_password("initial secret", &entry.hash));
             } else {
-                assert!(matches!(entry.name.as_str(), "root" | "nobody"));
+                assert_eq!(entry.name, "nobody");
                 assert_eq!(entry.hash, "!");
-                assert!(!verify_password("corgos", &entry.hash));
             }
+            assert!(!verify_password("corgos", &entry.hash));
         }
         for text in [&files.passwd, &files.group, &files.shadow] {
             assert!(!text.contains("initial secret"));
+            assert!(!text.contains("root secret"));
         }
     }
 
     #[test]
     fn default_group_is_private_and_repeated_installs_use_distinct_salts() {
-        let first = create_accounts("alice", "", " test ", &[1; 16]).unwrap();
-        let second = create_accounts("alice", "alice", " test ", &[2; 16]).unwrap();
+        let first = password_hash(" test ", &[1; 16]).unwrap();
+        let second = password_hash(" test ", &[2; 16]).unwrap();
+        let first = create_accounts(root_hash(), Some(("alice", "", first))).unwrap();
+        let second = create_accounts(root_hash(), Some(("alice", "alice", second))).unwrap();
         assert_eq!(first.group, second.group);
         assert_eq!(
-            find_group_by_gid(&parse_group(&first.group), first.gid)
+            find_group_by_gid(&parse_group(&first.group), first.administrator.unwrap().gid)
                 .unwrap()
                 .name,
             "alice"
@@ -184,8 +226,8 @@ mod tests {
         }
         assert!(validate_names("", "group").is_err());
         assert!(validate_names(&"a".repeat(32), "_staff-01").is_ok());
-        assert!(create_accounts("alice", "sudo", "secret", &[1; 16]).is_err());
-        assert!(create_accounts("alice", "", "secret", &[0; 16]).is_err());
+        assert!(create_accounts(root_hash(), Some(("alice", "sudo", root_hash()))).is_err());
+        assert!(password_hash("secret", &[0; 16]).is_err());
         for password in [
             "",
             "   ",
@@ -195,17 +237,18 @@ mod tests {
             "\u{7f}",
             &"a".repeat(MAX_PASSWORD_LEN + 1),
         ] {
-            assert!(create_accounts("alice", "", password, &[1; 16]).is_err());
+            assert!(password_hash(password, &[1; 16]).is_err());
         }
     }
 
     #[test]
     fn password_limit_matches_the_login_buffer_in_bytes() {
         let password = "é".repeat(MAX_PASSWORD_LEN / 2);
-        let files = create_accounts("alice", "", &password, &[3; 16]).unwrap();
+        let admin = password_hash(&password, &[3; 16]).unwrap();
+        let files = create_accounts(root_hash(), Some(("alice", "", admin))).unwrap();
         let shadows = parse_shadow(&files.shadow);
         let entry = shadows.iter().find(|entry| entry.name == "alice").unwrap();
         assert!(verify_password(&password, &entry.hash));
-        assert!(create_accounts("alice", "", &(password + "x"), &[3; 16]).is_err());
+        assert!(password_hash(&(password + "x"), &[3; 16]).is_err());
     }
 }
