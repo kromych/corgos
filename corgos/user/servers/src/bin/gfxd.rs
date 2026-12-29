@@ -13,7 +13,7 @@
 //!
 //! Supports live screenshot capture (`WL_OP_CAPTURE_SCREENSHOT`) of either the logical
 //! compositor backbuffer or direct physical BAR2/GOP VRAM readback.
-//! Blocks in `SYS_EVENT_WAIT([SLOT_SVC_EP, SLOT_INPUT_NOTIF, optional vblank_notif])`.
+//! Waits for Wayland, physical input, private HID IPC and optional VBlank.
 
 #![no_std]
 #![no_main]
@@ -64,6 +64,7 @@ use corgos_gfx::wayland::{
     WL_OP_SET_SURFACE_POS, WL_SURFACE_FLAG_RAISE,
 };
 use corgos_servers::input_ring::{InputShmRing, INPUT_RING_CAP};
+use corgos_servers::desktop_hid as hid;
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, AUDIO_HOTKEY_TIMEOUT_NS, SLOT_AUDIO_EP, SLOT_FB_MMIO,
     SLOT_HW_IRQ, SLOT_HW_REG, SLOT_INPUT_NOTIF, SLOT_INPUT_SHM, SLOT_SVC_EP,
@@ -745,6 +746,7 @@ struct ServerState {
     user_scale: Option<u32>,
     has_audio: bool,
     input_ring: Option<InputShmRing>,
+    wireless: hid::Seat,
     lock_epoch: u32,
     keys_down: [bool; KEY_KP_ENTER as usize + 1],
     intel: Option<IntelBackend>,
@@ -762,6 +764,63 @@ struct ServerState {
 }
 
 impl ServerState {
+    fn screen(&self) -> hid::Screen {
+        hid::Screen {
+            now: sys::clock_ns(),
+            vt: self.input_ring.map_or(usize::MAX, |r| r.console_vt()),
+            epoch: self.input_ring.map_or(1, |r| r.console_lock_epoch()),
+            client: self.client_badge != 0,
+            active: self.display_acquired && self.input_ring.is_some_and(|r| r.is_gfx_active()),
+        }
+    }
+
+    fn notify_seat(&self) {
+        if let Some(wn) = self.client_wake_notif {
+            let _ = sys::notify_signal(wn, 1);
+        }
+    }
+
+    fn update_cursor(&mut self) {
+        if !self.display_acquired || self.console_locked() {
+            return;
+        }
+        if self.comp.hw_cursor {
+            if let Some(ref mut ig) = self.intel {
+                let (px, py) = transform_cursor_pos(
+                    self.comp.cursor_x,
+                    self.comp.cursor_y,
+                    self.geom.phys_w,
+                    self.geom.phys_h,
+                    self.geom.rotation,
+                    self.geom.scale,
+                );
+                ig.disp.move_hw_cursor(&mut ig.mmio, px, py);
+            }
+        } else {
+            self.composite_and_present();
+        }
+    }
+
+    fn handle_wireless(&mut self, msg: IpcMsg, reply_cap: CapId) {
+        let before = (self.comp.cursor_x, self.comp.cursor_y);
+        let mut reply = IpcMsg::default();
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
+        }
+        let screen = self.screen();
+        match self.wireless.handle(&msg, screen, &mut self.comp, &self.keys_down) {
+            Ok(id) => reply.words[1] = id,
+            Err(error) => reply.words[0] = error as u64,
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        if before != (self.comp.cursor_x, self.comp.cursor_y) {
+            self.update_cursor();
+        }
+        if msg.tag != hid::PING && !self.console_locked() {
+            self.notify_seat();
+        }
+    }
+
     fn console_locked(&self) -> bool {
         // Without the shared page we cannot safely take over the text VT.
         self.input_ring.is_none_or(|ring| ring.console_locked())
@@ -770,12 +829,19 @@ impl ServerState {
     /// The private text VT temporarily owns scanout. Surface mappings and the
     /// authorized client survive, but a client exit during the lock is final.
     fn sync_console_lock(&mut self) {
+        let screen = self.screen();
+        if self.wireless.expire(screen, &mut self.comp, &self.keys_down) {
+            self.notify_seat();
+        }
         let Some(ring) = self.input_ring else { return };
         let epoch = ring.console_lock_epoch();
         if epoch == self.lock_epoch {
             return;
         }
         self.lock_epoch = epoch;
+        if self.wireless.lock_changed() && epoch & 1 == 0 {
+            self.notify_seat();
+        }
         self.comp.seat_events.retain(|ev| ev.kind == INPUT_DISPLAY_CHANGED);
         self.comp.cursor_buttons = 0;
         self.keys_down.fill(false);
@@ -845,6 +911,7 @@ impl ServerState {
         // Drop stale console key-release events (e.g. shell Enter release) so newly launched
         // Wayland clients do not receive a spurious wake and double-redraw at startup.
         self.comp.seat_events.clear();
+        self.comp.cursor_buttons = 0;
         self.keys_down.fill(false);
         self.comp.damage.mark_all(self.geom.logical_bounds());
     }
@@ -883,6 +950,9 @@ impl ServerState {
         let removed = before - self.surfaces.len();
         if removed > 0 {
             if self.surfaces.is_empty() {
+                self.wireless.end_client();
+                self.comp.seat_events.clear();
+                self.comp.cursor_buttons = 0;
                 if let Some(wn) = self.client_wake_notif.take() {
                     let _ = sys::notify_signal(wn, 1);
                     let _ = sys::cap_delete(wn);
@@ -1564,6 +1634,9 @@ impl ServerState {
     }
 
     fn end_client(&mut self) -> usize {
+        if self.client_badge != 0 {
+            self.wireless.end_client();
+        }
         self.client_badge = 0;
         self.comp.seat_events.clear();
         self.comp.clipboard.clear();
@@ -1597,6 +1670,7 @@ impl ServerState {
             }
             WL_OP_CLIENT_ENTER => {
                 self.end_client();
+                self.wireless.enter(msg.words[1]);
                 self.client_badge = msg.words[0];
             }
             WL_OP_GET_DISPLAY_INFO => {
@@ -1709,7 +1783,7 @@ impl ServerState {
             }
             WL_OP_POLL_EVENT if self.console_locked() => {}
             WL_OP_POLL_EVENT => {
-                if let Some(ev) = self.comp.pop_seat_event() {
+                if let Some(ev) = self.wireless.pop(&mut self.comp) {
                     let (w0, w1) = ev.to_u64s();
                     reply.words[0] = 1;
                     reply.words[1] = w0;
@@ -2082,6 +2156,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         user_scale: None,
         has_audio: (cfg.hw_present & 32) != 0,
         input_ring,
+        wireless: hid::Seat::default(),
         lock_epoch: 0,
         keys_down: [false; KEY_KP_ENTER as usize + 1],
         intel,
@@ -2123,7 +2198,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             hotplug.after_probe(sys::clock_ns(), was_ext || ext_on || state.force_internal);
             continue;
         };
-        let mut wait_items = [EventWaitItem::default(); 3];
+        let timeout = state.wireless.wait_ns(sys::clock_ns(), timeout);
+        let mut wait_items = [EventWaitItem::default(); 4];
         let mut wait_count = 0usize;
         wait_items[wait_count] = EventWaitItem {
             cap: SLOT_SVC_EP,
@@ -2157,6 +2233,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             idx
         });
 
+        let wireless = wait_count;
+        wait_items[wireless] = EventWaitItem {
+            cap: hid::SLOT,
+            kind: 1,
+            user_data: 3,
+            triggered_badge: 0,
+        };
+        wait_count += 1;
         match sys::event_wait(&mut wait_items[..wait_count], timeout) {
             Ok(_) => {}
             Err(corgos_abi::syscall::SysError::TimedOut) if input_pending => {}
@@ -2208,7 +2292,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                             input_pending = false;
                             break;
                         }
-                        let Some(ev) = ring.pop() else {
+                        let Some(mut ev) = ring.pop() else {
                             input_pending = false;
                             break;
                         };
@@ -2222,7 +2306,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                                 *down = ev.is_pressed();
                             }
                         }
-                        ring.record_gfx_input(ev, state.comp.cursor_buttons, sys::clock_ns);
+                        ring.record_gfx_input(ev, state.wireless.wired_buttons(), sys::clock_ns);
+                        state.wireless.wired(&mut ev);
                         if ev.kind == INPUT_KEY && ev.code == KEY_BS && ev.is_pressed()
                             && ev.ctrl() && ev.alt()
                         {
@@ -2303,29 +2388,20 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     if emergency_release && state.display_acquired && !state.console_locked() {
                         state.end_client();
                     }
-                    if moved && state.display_acquired && !state.console_locked() {
-                        if state.comp.hw_cursor {
-                            if let Some(ref mut ig) = state.intel {
-                                let (px, py) = transform_cursor_pos(
-                                    state.comp.cursor_x,
-                                    state.comp.cursor_y,
-                                    state.geom.phys_w,
-                                    state.geom.phys_h,
-                                    state.geom.rotation,
-                                    state.geom.scale,
-                                );
-                                ig.disp.move_hw_cursor(&mut ig.mmio, px, py);
-                            }
-                        } else {
-                            state.composite_and_present();
-                        }
+                    if moved {
+                        state.update_cursor();
                     }
                     if got_any {
-                        if let Some(wn) = state.client_wake_notif {
-                            let _ = sys::notify_signal(wn, 1);
-                        }
+                        state.notify_seat();
                     }
                 }
+            }
+        }
+
+        // One bounded report batch per turn, without access to console input.
+        if wait_items[wireless].triggered_badge != 0 {
+            if let Ok((msg, reply_cap)) = sys::ipc_try_recv(hid::SLOT) {
+                state.handle_wireless(msg, reply_cap);
             }
         }
 

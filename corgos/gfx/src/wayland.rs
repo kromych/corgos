@@ -378,7 +378,9 @@ impl Compositor {
             ev.dy = self.cursor_y as i16;
             // Coalesce consecutive pure-motion events (same button state) to prevent lag.
             if let Some(last) = self.seat_events.back_mut() {
-                if last.kind == INPUT_MOUSE_MOVE && last.flags == ev.flags {
+                // The server tags queued events by input source until delivery.
+                // A revoked wireless packet must never absorb a physical click.
+                if last.kind == INPUT_MOUSE_MOVE && last.flags == ev.flags && last._pad == ev._pad {
                     last.dx = ev.dx;
                     last.dy = ev.dy;
                     return cursor_moved;
