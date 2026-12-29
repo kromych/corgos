@@ -10,8 +10,12 @@ QCA = "ath10k/QCA6174/hw3.0"
 QCA9377 = "ath10k/QCA9377/hw1.0"
 ATH10K_NOTICE = (53425, "8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021")
 BLUETOOTH = "bluetooth.json"
+BLUETOOTH_NOTICES = (
+    "LICENCE.ibt_firmware", "LICENSE.QualcommAtheros_ath10k",
+    "qca/NOTICE.txt", "LICENCE.rtlwifi_firmware.txt",
+)
 PINS = {
-    BLUETOOTH: (1716, "5e9bc348fbc4bed505c7c39939574d3ec28c49bef83808757fe12254f334d393"),
+    BLUETOOTH: (2044, "62902ca01ed7a42fcaf02adb7f4d4a7ea32976739de61f6a185e9e3dfb37432c"),
     "LICENCE.iwlwifi_firmware": (2046, "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"),
     "iwlwifi-7265D-29.ucode": (1036312, "c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e"),
     "iwlwifi-8265-36.ucode": (2432528, "1336afcd028ed094d1fe33893c84c273bb5711be52970040344a75a12f276d56"),
@@ -36,10 +40,26 @@ def _verified(path: Path, size: int, digest: str) -> bytes:
     return data
 
 
-def files(source: Path = SOURCE) -> dict[str, tuple[int, str]]:
+def bluetooth_files(source: Path = SOURCE) -> dict[str, tuple[int, str]]:
     """Verify the Bluetooth manifest before using its paths, sizes or hashes."""
     manifest = json.loads(_verified(source / BLUETOOTH, *PINS[BLUETOOTH]))
-    return {**PINS, **{name: (size, digest) for name, (size, digest) in manifest["files"].items()}}
+    return {name: (size, digest) for name, (size, digest) in manifest["files"].items()}
+
+
+def embedded_notices(source: Path = SOURCE) -> dict[str, bytes]:
+    """Check every Bluetooth input before compilation or packaging on x86."""
+    notices = {}
+    for name, pin in bluetooth_files(source).items():
+        data = _verified(source / name, *pin)
+        if name in BLUETOOTH_NOTICES:
+            notices[name.replace("/", "-")] = data
+    if len(notices) != len(BLUETOOTH_NOTICES):
+        raise ValueError("Missing embedded Bluetooth firmware notice")
+    return notices
+
+
+def files(source: Path = SOURCE) -> dict[str, tuple[int, str]]:
+    return {**PINS, **bluetooth_files(source)}
 
 
 def load(source: Path = SOURCE) -> dict[str, bytes]:

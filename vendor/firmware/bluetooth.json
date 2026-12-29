@@ -2,6 +2,7 @@
   "source": "https://gitlab.com/kernel-firmware/linux-firmware/-/tree/20251021",
   "files": {
     "LICENCE.ibt_firmware": [2040, "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4"],
+    "LICENCE.rtlwifi_firmware.txt": [2115, "a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e"],
     "LICENSE.QualcommAtheros_ath10k": [2713, "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f"],
     "intel/ibt-11-5.ddc": [18, "9e57302abc15ac991b71350705c4b5060f69c7111813bc5034704f6edea30872"],
     "intel/ibt-11-5.sfi": [586916, "62e0ffb26d8f04adb5b9a2838ec7c60840bdabb38c024a98b905b991ed08e000"],
@@ -15,6 +16,8 @@
     "qca/rampatch_usb_00000200.bin": [54432, "7551fc3a01fe46514d4da265095aabf07371cf17418a9f238e51b0fc4e83cfc5"],
     "qca/rampatch_usb_00000201.bin": [54432, "7551fc3a01fe46514d4da265095aabf07371cf17418a9f238e51b0fc4e83cfc5"],
     "qca/rampatch_usb_00000300.bin": [65776, "b1c6f20bfd5ab8b3d775ee62d10f9dfb8febc758e7cbef3bd1f0ecd54bac8809"],
-    "qca/rampatch_usb_00000302.bin": [68644, "f0d15f6d7c4ce17270c951287222699c0909bea9028ecb84d2e8be6fa364691e"]
+    "qca/rampatch_usb_00000302.bin": [68644, "f0d15f6d7c4ce17270c951287222699c0909bea9028ecb84d2e8be6fa364691e"],
+    "rtl_bt/rtl8761bu_config.bin": [6, "6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f"],
+    "rtl_bt/rtl8761bu_fw.bin": [44484, "1d7a9597349ad89344fa16c1913d3e39e9a12e966e417ca16871bc79bbe59edb"]
   }
 }

@@ -33,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
 import mkext2  # noqa: E402
+import wifi_firmware  # noqa: E402
 from check_user_elf import check_user_elf  # noqa: E402
 from symbolize_crash import MAX_MAP_BYTES, MAX_MAP_ROWS  # noqa: E402
 
@@ -270,6 +271,9 @@ def build_arch(
 ) -> None:
     if kernel_lto and not release:
         raise ValueError("Kernel LTO requires a release build")
+    if arch == "x86_64":
+        # Verify the exact files that the Bluetooth loaders embed with include_bytes!.
+        wifi_firmware.embedded_notices()
     revision = get_git_rev()
     ensure_sysroot()
     profile = ["--release"] if release else []
@@ -575,7 +579,7 @@ def stage_live_account(rootfs: Path) -> None:
     marker.chmod(0o600)
 
 
-def stage_license(rootfs: Path) -> None:
+def stage_license(rootfs: Path, arch: str) -> None:
     """Include the CorgOS notice in both development and distribution images."""
     directory = rootfs / "usr/share/licenses/corgos"
     directory.mkdir(parents=True, exist_ok=True)
@@ -584,6 +588,12 @@ def stage_license(rootfs: Path) -> None:
     dst = directory / "LICENSE"
     shutil.copyfile(ROOT / "LICENSE", dst)
     dst.chmod(0o644)
+    if arch == "x86_64":
+        # Embedded Bluetooth firmware also ships without /lib/firmware.
+        for name, data in wifi_firmware.embedded_notices().items():
+            notice = directory / name
+            notice.write_bytes(data)
+            notice.chmod(0o644)
     for name, source in [
         ("vodozemac-LICENSE", "vodozemac/LICENSE"),
         ("base64-LICENSE", "base64/LICENSE-APACHE"),
@@ -716,7 +726,7 @@ def assemble_images(
     rev = get_git_rev()
     user_dir = ROOT / "target" / cfg["user_target"] / mode
     stage_symbols(rootfs, esp / "corgos", user_dir, rev)
-    stage_license(rootfs)
+    stage_license(rootfs, arch)
 
     # Populate persistent ext2 rootfs with `/bin/*` CorgOS POSIX utilities,
     # `/etc/host_secret` (outside jail), and the isolated `/linux` chroot jail for Linux ELF64 binaries.
