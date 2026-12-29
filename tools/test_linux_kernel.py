@@ -8,6 +8,7 @@ network during fixture creation. No guest binary is executed on the host.
 from __future__ import annotations
 
 import argparse
+import base64
 from functools import partial
 import hashlib
 import io
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -334,6 +336,57 @@ def artifact(run, path: str, kind: str) -> None:
     run(f"/bin/busybox sha256sum {path}", rf"^[0-9a-f]{{64}}\s+{re.escape(path)}$")
 
 
+def prepare_sorttable(run, directory: str) -> None:
+    """Link a local I/O adapter with Kbuild's existing host objects."""
+    data = (HERE / "linux-sorttable-io.c").read_bytes()
+    src = f"{directory}/sorttable-io.c"
+    # Keep each line within the guest console's command buffer. This also
+    # works on previously staged checkouts without changing any Linux source.
+    for i in range(0, len(data), 240):
+        part = base64.b64encode(data[i:i + 240]).decode("ascii")
+        run(f"/bin/sh -c 'echo {part} | /bin/busybox base64 -d >> {src}'")
+    run(f"/bin/busybox sha256sum {src}", rf"^{hashlib.sha256(data).hexdigest()}\s+{re.escape(src)}$")
+    run(f"/usr/bin/gcc -O2 -Wl,--wrap=mmap,--wrap=munmap -o {directory}/sorttable "
+        f"/src/scripts/sorttable.o /src/scripts/elf-parse.o {src} -lpthread")
+    run(f"/bin/busybox cp {directory}/sorttable /src/scripts/sorttable")
+
+
+def sorted_entries(dump: str, start: int, end: int) -> int:
+    """Decode the pinned x86-64 relative exception table in objdump -s output."""
+    table = bytearray()
+    for row in dump.splitlines():
+        match = re.fullmatch(r"\s*([0-9a-f]{16}) ((?:[0-9a-f]{8} ){1,4}) .*", row)
+        if match:
+            require(int(match[1], 16) == start + len(table), "non-contiguous exception table")
+            table.extend(bytes.fromhex(match[2]))
+    require(table and len(table) == end - start and len(table) % 12 == 0, "invalid exception table")
+    ips = [i * 12 + entry[0] for i, entry in enumerate(struct.iter_unpack("<iiI", table))]
+    require(ips == sorted(ips), "unsorted exception table")
+    return len(ips)
+
+
+def check_sorttable(run) -> None:
+    symbols = run("/bin/sh -c 'nm -n /src/vmlinux | grep -E "
+                  "\" (main_extable_sort_needed|__start___ex_table|__stop___ex_table)$\"'")
+
+    def symbol(name):
+        matches = re.findall(rf"^([0-9a-f]{{16}}) [A-Za-z] {name}$", symbols, re.M)
+        require(len(matches) == 1, f"missing or duplicate {name}")
+        return int(matches[0], 16)
+
+    flag = symbol("main_extable_sort_needed")
+    run(f"/usr/bin/objdump -s --start-address={flag:#x} --stop-address={flag + 4:#x} /src/vmlinux",
+        rf"^ +{flag:x} 00000000 ")
+    start, end = symbol("__start___ex_table"), symbol("__stop___ex_table")
+    # Keep each hex dump below the QEMU console's 32 KiB receive window.
+    block = 4096
+    dumps = (run(f"/usr/bin/objdump -s -j __ex_table --start-address={p:#x} "
+                 f"--stop-address={min(p + block, end):#x} /src/vmlinux")
+             for p in range(start, end, block))
+    count = sorted_entries("\n".join(dumps), start, end)
+    print(f"PASS {count} sorted Linux exception entries, main_extable_sort_needed=0")
+
+
 def build(send, jail: str, stage: str, *, poll_timeout: int | None = None) -> None:
     run = partial(step, send, jail)
     run("/bin/busybox cat /etc/build", rf"^{REVISION}$")
@@ -371,8 +424,11 @@ def build(send, jail: str, stage: str, *, poll_timeout: int | None = None) -> No
     artifact(run, "/src/init/main.o", "REL")
     if stage == "object":
         return
+    prepare_sorttable(run, match[0])
     make("vmlinux")
+    run(f"/bin/busybox cmp {match[0]}/sorttable /src/scripts/sorttable")
     artifact(run, "/src/vmlinux", "EXEC|DYN")
+    check_sorttable(run)
 
 
 def check_manifest(manifest: dict) -> bool:
