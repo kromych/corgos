@@ -27,3 +27,5 @@ __pycache__/
 !/vendor/firmware/qca/rampatch_usb_00000201.bin
 !/vendor/firmware/qca/rampatch_usb_00000300.bin
 !/vendor/firmware/qca/rampatch_usb_00000302.bin
+!/vendor/firmware/rtl_bt/rtl8761bu_config.bin
+!/vendor/firmware/rtl_bt/rtl8761bu_fw.bin

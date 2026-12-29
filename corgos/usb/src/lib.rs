@@ -21,6 +21,7 @@ pub mod hid;
 pub mod hub;
 pub mod msc_scsi;
 pub mod rtl8152;
+pub mod bt_realtek;
 pub mod usb_net;
 pub mod uvc;
 pub mod xhci;

@@ -639,7 +639,7 @@ def build_media(
         rootfs_dir = tmp / "rootfs"
         (rootfs_dir / "bin").mkdir(parents=True)
         corgos_run.stage_symbols(rootfs_dir, kernel_path, user_dir, rev)
-        corgos_run.stage_license(rootfs_dir)
+        corgos_run.stage_license(rootfs_dir, arch)
         linux_jail = corgos_run.make_linux_jail(rootfs_dir)
 
         for app in corgos_run.APPS:
@@ -765,7 +765,7 @@ def main() -> int:
     ap.add_argument("--x86-v2", action="store_true", help="Build x86-64-v2 variant (no AVX/AVX2)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "target" / "media")
     ap.add_argument("--no-network-firmware", "--no-wifi-firmware", dest="no_wifi_firmware",
-                    action="store_true", help="Omit the separately licensed x86-64 Ethernet, Wi-Fi and Bluetooth files")
+                    action="store_true", help="Omit /lib/firmware. Embedded x86-64 Bluetooth firmware and notices remain.")
     ap.add_argument("--iwl8265-probe", action="store_true", help="Enable the experimental 8265 probe in RAM trial B only")
     ap.add_argument("--iwl8265-station", action="store_true", help="Enable the experimental 8265 station in RAM trial B only")
     ap.add_argument("--rootfs-mib", type=int, default=DEFAULT_ROOTFS_MIB, help="Root ext2 filesystem size in MiB")
