@@ -19,6 +19,7 @@ The two tests use a software controller. The second goes through the production 
 
 ```sh
 cargo test --release --frozen -p corgos_bluetooth
+cargo test --release --frozen -p corgos_formal bluetooth -- --nocapture
 python3 tools/test_bluetooth.py --daemon
 cargo test --release --frozen -p corgos_usb --test host_usb_tests bluetooth_transport
 python3 tools/test_wifi_firmware.py
@@ -28,9 +29,20 @@ The software controller exercises HCI setup, advertising, cancellation, 100 reco
 
 The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. The [pairing test](bluetooth_pairing.md) supports Numeric Comparison and one in-memory bond per radio. The [desktop input path](bluetooth_pairing.md#desktop-input) requires local consent for the current login. Simulated reports exercise the software path. Hardware trials qualify each controller revision and input device separately. Bonds expire on detach.
 
+## Release criteria for 0.3.0
+
+The release qualifies the LE host, firmware, USB transport and desktop input. Keep the release open until the following tests pass on the candidate build.
+
+- Run the [specification checks and bounded models](bluetooth_usb.md#specification-and-model-coverage) and both guest architectures. Record the commit, controller revision and observed failure for every retest. Use the [Linux comparison](bluetooth_linux.md) to distinguish reproducible controller behavior from host errors.
+- Repeat the [six-radio trial](bluetooth_usb.md#first-six-radio-trial) on the Dell and X1. Identify the three controllers on each machine before mapping the 15 pairs. Exercise both roles, cold and warm initialization, scan, stop, compare, encrypted read, reconnect and detach. Require a confirmed operational version from the X1 Intel controller. Retest the Barrot trailing byte and the separate extended scan failure independently. Use an x86-64-v2 build on the GPD for additional coverage.
+- With an adapter busy or unplugged, check progress on the other radios, storage and wired input. Compare fixed Wi-Fi workloads with Bluetooth idle, scanning and connected on 2.4 and 5 GHz. Record packet loss, throughput, worst and p95 command times, maximum daemon turn, retries, timeouts and outstanding leases. Investigate every unexplained stall and verify return to baseline after repeated detach.
+- Qualify the [keyboard and mouse](bluetooth_pairing.md#desktop-input) individually. Record transport, association method, report map and release behavior on lock, unplug and logout. Today's path accepts one locally approved HID over GATT peer using Numeric Comparison. Report a device requiring Passkey Entry, Just Works or Classic HID as unsupported until its path is implemented and tested. Keep the wired console available for consent.
+
 ## Roadmap
 
-Finish physical qualification of the Bluetooth Low Energy host and input path. Then prioritize [two-way headset audio for Snout video calls](bluetooth_calls.md). Add stereo music playback separately. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
+**0.3.1** combines [PawPost](https://github.com/kromych/corgos/pull/89) for desktop and terminal mail with [Bark stereo playback and Howl microphone recording](bluetooth_calls.md) over Bluetooth. Mail already has a separate implementation on the main branch. Its acceptance test sends, receives, saves and replies with binary attachments in both interfaces. Keep provider greeting checks separate from authenticated account tests.
+
+Qualify Snout video calls after headset playback and recording work independently. Keep native AirDrop as a separate feasibility decision. Two CorgOS machines can transfer files over a shared LAN without Bluetooth.
 
 ## What the machines already have
 
@@ -40,7 +52,7 @@ Finish physical qualification of the Bluetooth Low Energy host and input path. T
 | [Dell XPS 13 9370](xps_9370_bringup.md) | `0489:e0a2`, port 7 in the recorded topology | Qualcomm QCA6174 | Record controller revision and firmware requirements independently of the Wi-Fi card. Test 2.4 and 5 GHz Wi-Fi while Bluetooth is active. |
 | [GPD MicroPC](gpd_micropc_bringup.md) | `8087:0a2a` | Intel 7265 | Use the x86-64-v2 build. Check the legacy Intel firmware path independently of the X1. |
 
-The [USB descriptor parser](../corgos/usb/src/descriptors.rs) recognizes the Bluetooth class. The [xHCI driver](../corgos/usb/src/xhci_hcd.rs) already handles control, interrupt, bulk and video isochronous input. The [Bluetooth firmware](../vendor/Readme.md#usb-bluetooth-firmware) ships separately from the Wi-Fi files. The current host supports standard Low Energy initialization and GATT, with software-only tests for HID reports. Vendor patching, pairing and physical input remain open. Enumeration alone cannot tell us if a controller needs a firmware download. Start with a standard USB adapter that works from cold boot without a vendor loader if both built-in parts need patches.
+The [USB descriptor parser](../corgos/usb/src/descriptors.rs) recognizes the Bluetooth class. The [xHCI driver](../corgos/usb/src/xhci_hcd.rs) already handles control, interrupt, bulk and video isochronous input. The [Bluetooth firmware](../vendor/Readme.md#usb-bluetooth-firmware) ships separately from the Wi-Fi files. The current host supports standard Low Energy initialization and GATT, with software-only tests for HID reports. Firmware loading, pairing and physical input still need device-by-device qualification. Enumeration alone cannot tell us if a controller needs a firmware download. Start with a standard USB adapter that works from cold boot without a vendor loader if both built-in parts need patches.
 
 ## Delivery sequence
 
@@ -52,11 +64,12 @@ Estimates are incremental engineer-weeks for one engineer familiar with CorgOS. 
 | 2. USB transport and discovery | 2–4 | Reset and read controller capabilities. Observe a known LE peripheral during a user-initiated, time-limited scan. Stop the scan, unplug and reconnect without blocking storage, networking or the existing keyboard. |
 | 3. Connections and pairing | 4–6 | Support one LE central connection, L2CAP, ATT/GATT discovery, notifications, safe pairing and explicit bond removal. Test a known battery service, cancellation, wrong code, timeouts, reconnect and forget. |
 | 4. Mouse, keyboard and desktop | 3–5 | Support [HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile/) report maps, notifications, modifiers and key release. Pair from the desktop, type in a console and move the pointer. Disconnect while holding a modifier and confirm no stuck key or button. |
-| 5. Headset calls | 11–19 | Add Classic Bluetooth, the Hands-Free Audio Gateway role, duplex USB voice and audio routing. Qualify a [Snout video call](bluetooth_calls.md) with a real headset and camera. |
-| 6. Wideband speech | 2–4 | Add mSBC negotiation, conversion and packet-loss handling. Repeat call and teardown checks on each supported adapter. |
-| 7. Stereo playback | 3–5 | Reuse the Classic host for AVDTP and an A2DP source with SBC. Verify mixed Bark and DOOM audio, pause, drift, mute, removal and explicit switching to headset-call mode. |
+| 5. Classic host | 3–5 | Establish BR/EDR links, dynamic L2CAP and SDP. Share this work between the two profiles. |
+| 6. Bark | 3–5 | Stream mixed stereo audio over A2DP with SBC. Verify pause, mute, clock drift and removal. |
+| 7. Howl and shared audio routing | 8–14 | Establish HFP audio outside a call. Record private WAV and MP3 notes with explicit console approval. Qualify switching and teardown on a named headset. |
+| 8. Follow-ups | Re-estimate after 0.3.1 | Verify a two-way Snout call with camera and headset. Allow 2–4 additional weeks for wideband mSBC. |
 
-The first audio milestone includes the shared Classic host, so count it once. Budget **1–4 additional weeks per controller family** if a documented, redistributable firmware loader is required. Pause that hardware target if the required material is unavailable. Defer LE Audio, multipoint, file transfer profiles and pre-login wireless input until after the first supported devices.
+Steps 5–7 sum to the [audio estimate](bluetooth_calls.md#work-sequence-and-estimates). Budget **1–4 additional weeks per controller family** if a documented, redistributable firmware loader is required. Pause that hardware target if the required material is unavailable. Defer LE Audio, multipoint, file transfer profiles and pre-login wireless input until after the first supported devices.
 
 ## Ownership and failure handling
 
