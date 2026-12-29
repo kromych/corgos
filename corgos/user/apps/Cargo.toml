@@ -226,6 +226,10 @@ name = "aynid"
 path = "src/bin/aynid.rs"
 
 [[bin]]
+name = "howl"
+path = "src/bin/howl.rs"
+
+[[bin]]
 name = "record"
 path = "src/bin/record.rs"
 
@@ -375,6 +379,10 @@ path = "src/bin/tmux.rs"
 [[bin]]
 name = "tmuxd"
 path = "src/bin/tmuxd.rs"
+
+[[bin]]
+name = "pawpost"
+path = "src/bin/pawpost.rs"
 
 [[bin]]
 name = "mail"

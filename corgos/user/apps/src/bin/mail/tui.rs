@@ -1,4 +1,4 @@
-//! Terminal adapter for the same account, worker and actions as desktop Mail.
+//! Terminal adapter for the same account, worker and actions as desktop PawPost.
 use corgos_abi::{
     input::*,
     posix::{PollFd, EAGAIN, EINTR, POLLERR, POLLHUP, POLLIN, POLLNVAL},
@@ -166,7 +166,7 @@ fn interactive(mail: &mut Mail) -> Result<()> {
 
 pub(super) fn run() -> Result<()> {
     if !posix::isatty(0) || !posix::isatty(1) {
-        return Err("mail tui requires an interactive terminal");
+        return Err("pawpost tui requires an interactive terminal");
     }
     let (_, home) = corgos_apps::account_home(posix::getuid());
     let mut mail = Mail::new(&home);

@@ -297,7 +297,7 @@ impl Screen {
             let prompt = if mail.page == Page::Discard && cols >= 13 {
                 "Discard? y/n"
             } else {
-                "Resize Mail to 48 x 14 or larger"
+                "Resize PawPost to 48 x 14 or larger"
             };
             self.put(0, "", prompt);
         } else {
@@ -309,7 +309,7 @@ impl Screen {
             self.put(
                 0,
                 BAR,
-                &format!(" CorgOS Mail   {}   {who}", title(mail.page)),
+                &format!(" CorgOS PawPost   {}   {who}", title(mail.page)),
             );
             match mail.page {
                 Page::Login => self.login(mail),

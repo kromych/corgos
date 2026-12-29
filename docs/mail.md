@@ -1,8 +1,10 @@
-# Mail
+# PawPost
 
-Choose **Mail** in Start or run `desktop --mail`. From a terminal, SSH or tmux run `mail tui`. The two interfaces share inbox, compose and file operations. The one-shot `mail list`, `mail read` and `mail send` commands remain available for small text messages.
+Choose **PawPost** in Start or run `desktop --pawpost`. From a terminal, SSH or tmux run `pawpost tui`. The two interfaces share inbox, compose and file operations. The one-shot `mail list`, `mail read` and `mail send` commands remain available for small text messages.
 
-![The Mail window reading a fixture message with the sender, reply address and binary attachment visible](screenshots/mail.png)
+The original `mail` command accepts all the same arguments as `pawpost`. The desktop also accepts `--mail`.
+
+![The PawPost window reading a fixture message with the sender, reply address and binary attachment visible](screenshots/mail.png)
 
 ## Sign in
 

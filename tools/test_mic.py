@@ -26,18 +26,18 @@ def exercise(arch: str, program: Path):
             guest.login()
             closed()
             for args, expected in [
-                ("--seconds 0 note.wav", b"Usage: record"),
-                ("--seconds 60 note.mp3", b"Usage: record"),
+                ("--seconds 0 note.wav", b"Usage: howl"),
+                ("--seconds 60 note.mp3", b"Usage: howl"),
                 ("note.txt", b"use .wav or .mp3"),
             ]:
-                guest.send(f"record {args}")
+                guest.send(f"howl {args}")
                 output = guest.expect(guest.prompt)
                 if expected not in output or b"requesting" in output or b"[MIC ON]" in output:
-                    raise RuntimeError(f"record {args}: {output[-500:]!r}")
+                    raise RuntimeError(f"howl {args}: {output[-500:]!r}")
             closed()
             for command, filename, seconds, size in [
                 ("record", "denied.wav", 1, None),
-                ("record", "note.wav", 1, 96044),
+                ("howl", "note.wav", 1, 96044),
                 ("snout --record", "note.mp3", 4, 168 * 576),
             ]:
                 guest.send(f"{command} --seconds {seconds} {filename}")
@@ -47,7 +47,7 @@ def exercise(arch: str, program: Path):
                     raise RuntimeError(f"bad recorder challenge: {challenge[-450:]!r}")
                 guest.send(digits[1].decode() if size else "N")
                 output = guest.expect(guest.prompt, 15)
-                if (b"[MIC ON]" in output) != bool(size) or (b"record: saved" in output) != bool(size):
+                if (b"[MIC ON]" in output) != bool(size) or (b"howl: saved" in output) != bool(size):
                     raise RuntimeError(f"recording {filename}: {output[-500:]!r}")
                 closed()
                 guest.send(f"stat {filename}")
@@ -61,7 +61,7 @@ def exercise(arch: str, program: Path):
                     guest.send(f"record {filename}")
                     if b"already exists" not in guest.expect(guest.prompt):
                         raise RuntimeError("did not reject existing file before prompt")
-                print(f"record {filename} passed", flush=True)
+                print(f"{command} {filename} passed", flush=True)
             # Two actual Bark processes decode the synthetic recording into
             # separate queues. The host mixer tests also check non-zero sums.
             for _ in range(2):

@@ -238,7 +238,7 @@ Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. T
 
 Up to eight audio inputs can play together. Each Bark process has its own queue. Volume and mute are shared. Run `sudo cat /proc/audio` to check `active_inputs` and `mixed_frames`. The latter counts frames with nonzero samples from at least two inputs while unmuted.
 
-For a private voice note, run `record --seconds 10 note.wav` or `snout --record --seconds 15 note.mp3` on the active local console. Enter the displayed four digits to start. [Voice recordings](docs/snout.md#voice-notes) require a supported HDA input.
+For a private voice note with Howl, run `howl --seconds 10 note.wav` or `snout --record --seconds 15 note.mp3` on the active local console. The original `record` command also works. Enter the displayed four digits to start. [Voice recordings](docs/snout.md#voice-notes) require a supported HDA input.
 
 Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
 
@@ -354,16 +354,16 @@ IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavail
 
 Use `calls` or [`snout --matrix-calls`](docs/snout.md#inspect-a-room-without-joining) to list participants and check LiveKit availability in an unencrypted room without joining its call.
 
-Choose **Mail** from Start, run `desktop --mail`, or use `mail tui` on the console or over SSH. Both interactive clients open the newest 50 messages without marking them as read. They display plain text and let you save or send binary attachments. A valid system clock and trusted TLS certificate are required.
+Choose **PawPost** from Start, run `desktop --pawpost`, or use `pawpost tui` on the console or over SSH. Both interactive clients open the newest 50 messages without marking them as read. They display plain text and let you save or send binary attachments. A valid system clock and trusted TLS certificate are required.
 
 Press F2 at sign-in for mailbox.org, Gmail or iCloud, or enter the IMAP and SMTP servers yourself. Use an app password authorized for both hosts. The password stays in the current session. See the [mail guide](docs/mail.md) for server settings, attachment limits and supported authentication.
 
-The original one-shot commands prompt on a terminal. They use IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465 over implicit TLS. Append `:PORT` to override either port. Use `list` to find the UID. The CLI reads raw messages up to 256 KiB and sends a single UTF-8 text file up to 256 KiB.
+The original `mail` and `desktop --mail` commands still work. One-shot commands prompt on a terminal. They use IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465 over implicit TLS. Append `:PORT` to override either port. Use `list` to find the UID. The CLI reads raw messages up to 256 KiB and sends a single UTF-8 text file up to 256 KiB.
 
 ```sh
-mail list imap.example.org alice
-mail read imap.example.org alice 42
-mail send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
+pawpost list imap.example.org alice
+pawpost read imap.example.org alice 42
+pawpost send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
 ```
 
 The [mail plan](docs/mail_031.md) covers the design and further work.
@@ -387,9 +387,9 @@ To measure one TCP stream between two machines, run `iperf -s -1` on the receive
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `nslookup`, `iperf`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
-| Web, feeds, chat, and mail | `sniff`, `feeds`, `irc`, `matrix`, `mail` |
+| Web, feeds, chat, and mail | `sniff`, `feeds`, `irc`, `matrix`, `pawpost` (`mail`) |
 | Time and location | `cal`, `date`, `ntpdate`, `geoip` |
-| Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `record`, `aynid`, `minesweeper`, `tetris`, `loderunner` |
+| Graphics, audio, and games | `desktop`, `view`, `screenshot`, `screensaver`, `volume`, `bark`, `howl` (`record`), `aynid`, `minesweeper`, `tetris`, `loderunner` |
 | Packages and self-hosting | `pkgget`, `buildgit`, [`corgit`](docs/corgit.md) |
 | Power and verification | `reboot`, `poweroff`, `shutdown`, `stresstest`, `/linux/bin/linux_elf_probe` |
 
