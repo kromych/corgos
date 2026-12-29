@@ -1,4 +1,4 @@
-//! Explicit host and account per invocation. IMAP and SMTP only over implicit TLS.
+//! Interactive mail or a single implicit-TLS request with an explicit host.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -9,6 +9,8 @@ extern crate alloc;
 mod protocol;
 #[path = "mail/text.rs"]
 mod text;
+#[path = "mail/tui.rs"]
+mod tui;
 
 use alloc::string::String;
 use alloc::vec;
@@ -19,10 +21,13 @@ use libposix::{self as posix, pprintln};
 use protocol::{Result, Session, MAX_MESSAGE};
 
 fn usage() {
-    pprintln!("Usage: mail list HOST[:PORT] USER [COUNT]");
+    pprintln!("Usage: mail tui");
+    pprintln!("       mail list HOST[:PORT] USER [COUNT]");
     pprintln!("       mail read HOST[:PORT] USER UID");
     pprintln!("       mail send HOST[:PORT] USER FROM TO SUBJECT FILE");
-    pprintln!("IMAP 993, SMTP 465. Verified implicit TLS only. Passwords are prompted.");
+    pprintln!("In mail tui, ^P cycles profiles, ^A attaches files and ^S reviews a draft.");
+    pprintln!("IMAP 993 and SMTP 465 use TLS. Mail tui also supports SMTP STARTTLS.");
+    pprintln!("Enter passwords at the prompt. They are never command arguments.");
     pprintln!("List the newest 1-50 messages (default 10). Read by UID without marking seen.");
     pprintln!("Send one UTF-8 text file up to 256 KiB. Quote a multi-word subject.");
 }
@@ -54,6 +59,10 @@ fn body_file(path: &str) -> Result<String> {
 }
 
 fn run(args: &[String]) -> Result<()> {
+    posix::disable_core().map_err(|_| "cannot protect mail credentials from core dumps")?;
+    if matches!(args, [mode] if mode == "tui") {
+        return tui::run();
+    }
     let [action, endpoint, user, params @ ..] = args else {
         usage();
         return Err("missing arguments");
