@@ -1,4 +1,6 @@
-//! Single-adapter Bluetooth LE central and peripheral, driven by monotonic millisecond timestamps.
+//! Bluetooth LE central and peripheral, plus Classic audio protocol components.
+//! The LE host uses monotonic milliseconds. The Classic modules require an
+//! authenticated link from their caller and do not activate any radio or route.
 //!
 //! Use a new generation on every attach, including recovery after a transport
 //! failure. Pass it back with every completion. The transport owns the USB
@@ -17,16 +19,20 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+pub mod a2dp;
 mod acl;
+pub mod classic;
 pub mod control;
 mod gap;
 mod gatt;
 mod hci;
+pub mod hfp;
 pub mod hid;
 mod pairing;
 mod peripheral;
 pub use pairing::PairStatus;
 mod replay;
+pub mod sdp;
 pub mod smp;
 
 pub use gatt::{Attribute, GattEvent, Subscription, Uuid, MAX_MTU};
