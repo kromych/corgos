@@ -30,7 +30,7 @@ The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged fo
 
 ## Roadmap
 
-Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Low Energy (LE) mouse. Then add keyboard pairing, headphone playback and headset calls, in that order. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
+Finish physical qualification of the Bluetooth Low Energy host and input path. Then prioritize [two-way headset audio for Snout video calls](bluetooth_calls.md). Add stereo music playback separately. Treat native AirDrop as an independent feasibility decision. A useful file transfer between two CorgOS machines on the same LAN can ship before either computer has Bluetooth.
 
 ## What the machines already have
 
@@ -38,12 +38,13 @@ Start with one USB Bluetooth controller, a nearby-device list and a Bluetooth Lo
 | --- | --- | --- | --- |
 | [ThinkPad X1 Carbon Gen 6](x1_carbon_gen6_bringup.md) | `8087:0a2b` | Intel 8265 | Compare controller identity and readiness on a cold start and a warm reboot. Keep the live USB and a wired keyboard working. |
 | [Dell XPS 13 9370](xps_9370_bringup.md) | `0489:e0a2`, port 7 in the recorded topology | Qualcomm QCA6174 | Record controller revision and firmware requirements independently of the Wi-Fi card. Test 2.4 and 5 GHz Wi-Fi while Bluetooth is active. |
+| [GPD MicroPC](gpd_micropc_bringup.md) | `8087:0a2a` | Intel 7265 | Use the x86-64-v2 build. Check the legacy Intel firmware path independently of the X1. |
 
 The [USB descriptor parser](../corgos/usb/src/descriptors.rs) recognizes the Bluetooth class. The [xHCI driver](../corgos/usb/src/xhci_hcd.rs) already handles control, interrupt, bulk and video isochronous input. The [Bluetooth firmware](../vendor/Readme.md#usb-bluetooth-firmware) ships separately from the Wi-Fi files. The current host supports standard Low Energy initialization and GATT, with software-only tests for HID reports. Vendor patching, pairing and physical input remain open. Enumeration alone cannot tell us if a controller needs a firmware download. Start with a standard USB adapter that works from cold boot without a vendor loader if both built-in parts need patches.
 
 ## Delivery sequence
 
-Estimates are incremental engineer-weeks for one engineer familiar with CorgOS. They include implementation, fixtures and device tests for the specified slice. They assume access to test peripherals, a usable LE host library, one standard controller and a reusable SBC codec. Allow extra time for vendor firmware support, distribution approvals and qualification. Re-estimate after the first controller and library trials.
+Estimates are incremental engineer-weeks for one engineer familiar with CorgOS. Steps 1–4 retain the original planning estimates. For current hardware results, see the [CorgOS trial](bluetooth_usb.md#first-six-radio-trial) and [Linux comparison](bluetooth_linux.md). The audio estimates start after the base host is qualified.
 
 | Step | Effort | Deliverable and exit test |
 | --- | ---: | --- |
@@ -51,10 +52,11 @@ Estimates are incremental engineer-weeks for one engineer familiar with CorgOS. 
 | 2. USB transport and discovery | 2–4 | Reset and read controller capabilities. Observe a known LE peripheral during a user-initiated, time-limited scan. Stop the scan, unplug and reconnect without blocking storage, networking or the existing keyboard. |
 | 3. Connections and pairing | 4–6 | Support one LE central connection, L2CAP, ATT/GATT discovery, notifications, safe pairing and explicit bond removal. Test a known battery service, cancellation, wrong code, timeouts, reconnect and forget. |
 | 4. Mouse, keyboard and desktop | 3–5 | Support [HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile/) report maps, notifications, modifiers and key release. Pair from the desktop, type in a console and move the pointer. Disconnect while holding a modifier and confirm no stuck key or button. |
-| 5. Stereo headphones | 6–10 | Add a separate Classic Bluetooth (BR/EDR) host path, pairing, SDP, AVDTP and [A2DP source](https://www.bluetooth.com/specifications/specs/advanced-audio-distribution-profile/) with SBC. Verify mixed Bark and DOOM audio in one headset, including pause, drift, mute, removal and selection of the next output. |
-| 6. Headset microphone | 5–9 | Add the [Hands-Free Profile](https://www.bluetooth.com/specifications/specs/hands-free-profile/) audio gateway, RFCOMM, SCO/eSCO voice, bidirectional USB scheduling and sample-rate conversion. Test a Snout call and a voice note with fresh local microphone consent. Unplugging must end capture without switching to another microphone. |
+| 5. Headset calls | 11–19 | Add Classic Bluetooth, the Hands-Free Audio Gateway role, duplex USB voice and audio routing. Qualify a [Snout video call](bluetooth_calls.md) with a real headset and camera. |
+| 6. Wideband speech | 2–4 | Add mSBC negotiation, conversion and packet-loss handling. Repeat call and teardown checks on each supported adapter. |
+| 7. Stereo playback | 3–5 | Reuse the Classic host for AVDTP and an A2DP source with SBC. Verify mixed Bark and DOOM audio, pause, drift, mute, removal and explicit switching to headset-call mode. |
 
-Steps 1–2 give discovery in **3–6 weeks**. Steps 1–4 give input in **10–17 weeks**. Stereo brings the cumulative estimate to **16–27 weeks**, and headset voice to **21–36 weeks**. LE-only host support does not cover Classic audio. Budget **1–4 additional weeks per controller family** if a documented, redistributable firmware loader is required. Pause that hardware target if the required material is unavailable. Defer LE Audio, multipoint, file transfer profiles and pre-login wireless input until after the first supported devices.
+The first audio milestone includes the shared Classic host, so count it once. Budget **1–4 additional weeks per controller family** if a documented, redistributable firmware loader is required. Pause that hardware target if the required material is unavailable. Defer LE Audio, multipoint, file transfer profiles and pre-login wireless input until after the first supported devices.
 
 ## Ownership and failure handling
 

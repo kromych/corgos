@@ -347,6 +347,8 @@ On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both end
 
 ## Further work
 
+The [Bluetooth headset plan](bluetooth_calls.md) targets a verified Matrix video call with simultaneous headset playback and microphone input. Bluetooth audio is still planned. Current physical microphone capture requires HDA.
+
 Direct LAN calls have separate video and full-duplex voice modes over TCP. Use verified Matrix calls for simultaneous voice and video.
 
 The Matrix path uses direct UDP connectivity checks. [TURN](https://www.rfc-editor.org/rfc/rfc8656.html) would extend support to networks that block the direct path.
