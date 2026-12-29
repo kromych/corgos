@@ -1061,32 +1061,41 @@ impl<D: BlockDevice> ExtFs<D> {
     /// Compute total regular-file byte usage under `path` (bounded iterative BFS with visited-inode
     /// tracking so hard links and directory cycles never double-count or loop).
     pub fn dir_usage_bytes(&self, path: &str) -> Result<u64, i32> {
-        use alloc::collections::{BTreeSet, VecDeque};
+        use alloc::collections::VecDeque;
         let root_ino = self.resolve_path(path)?;
-        let mut seen = BTreeSet::new();
+        // One bit per inode. Do not return a partial total for large trees
+        // or turn a failed traversal into an apparently empty jail.
+        let slots = (self.sb.inodes_count as usize).div_ceil(8);
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(slots).map_err(|_| -ENOMEM)?;
+        seen.resize(slots, 0u8);
+        let mut visit = |ino: u32| -> Result<bool, i32> {
+            if ino == 0 || ino > self.sb.inodes_count {
+                return Err(-EIO);
+            }
+            let idx = ino as usize - 1;
+            let byte = &mut seen[idx / 8];
+            let bit = 1 << (idx % 8);
+            let fresh = *byte & bit == 0;
+            *byte |= bit;
+            Ok(fresh)
+        };
         let mut queue = VecDeque::new();
         let mut total = 0u64;
-        seen.insert(root_ino);
+        visit(root_ino)?;
         queue.push_back(root_ino);
         while let Some(ino) = queue.pop_front() {
-            if seen.len() > 65536 {
-                break;
-            }
-            let Ok(inode) = self.read_inode(ino) else {
-                continue;
-            };
+            let inode = self.read_inode(ino)?;
             let ftype = (inode.mode as u32) & S_IFMT;
             if ftype == S_IFDIR {
                 for (child_ino, _, name) in self.read_dir_entries(ino)? {
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    if seen.insert(child_ino) {
+                    if name != "." && name != ".." && visit(child_ino)? {
+                        queue.try_reserve(1).map_err(|_| -ENOMEM)?;
                         queue.push_back(child_ino);
                     }
                 }
             } else if ftype == S_IFREG {
-                total = total.saturating_add(inode.size);
+                total = total.checked_add(inode.size).ok_or(-EIO)?;
             }
         }
         Ok(total)

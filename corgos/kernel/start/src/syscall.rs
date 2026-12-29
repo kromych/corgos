@@ -515,6 +515,7 @@ fn sys_jail_config(
             crate::jail::set_config(jail_id, cfg)?;
             Ok(0)
         }
+        corgos_abi::jail::JAIL_OP_PEAK_MEM => crate::jail::peak_mem(jail_id),
         corgos_abi::jail::JAIL_OP_STAT => {
             let usage = crate::jail::get_usage(jail_id)?;
             copy_struct_to_user(aspace_id, ptr_va, &usage)?;
@@ -1297,6 +1298,7 @@ fn sys_aspace_inspect(aspace_id: u64, cap: CapId, op: u64, out_va: u64, max_item
     sched::get_current_cap(CAP_PERF_READER, CapKind::PerfReader, CapRights::CONTROL)?;
     let target = sched::get_current_cap(cap, CapKind::AddressSpace, CapRights::READ)?;
     match op {
+        INSPECT_OP_JAIL_CPU_NS => sched::aspace_jail_cpu_ns(target.object_id),
         INSPECT_OP_FAULT_REGS => {
             let snap = sched::inspect_aspace_regs(target.object_id)?;
             copy_struct_to_user(aspace_id, out_va, &snap)?;
@@ -1379,15 +1381,8 @@ fn sys_shutdown_op(mode: u64) -> Result<u64, SysError> {
     crate::wdat::hardware_reset();
 }
 
-pub fn dispatch(
-    num: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-) -> u64 {
+pub fn dispatch(num: u64, args: [u64; 6], user_flags: &mut u64, second_result: &mut u64) -> u64 {
+    let [a0, a1, a2, a3, a4, a5] = args;
     current_cpu().perf.syscalls.fetch_add(1, Ordering::Relaxed);
     if sched::is_current_killed() {
         sched::exit_current_thread();
@@ -1435,6 +1430,17 @@ pub fn dispatch(
                 };
                 if tls != 0 {
                     crate::arch::set_user_tls(tls);
+                }
+                if p_badge & corgos_abi::jail::ERROR_CARRY != 0 {
+                    // Only the carry flag belongs to the syscall return convention.
+                    let bit = if cfg!(target_arch = "aarch64") { 1 << 29 } else { 1 };
+                    let (value, failed) = corgos_abi::jail::carry_result(rep.msg.words[0]);
+                    *user_flags = (*user_flags & !bit) | if failed { bit } else { 0 };
+                    // The BSD fork and vfork libc stubs also inspect the second return register.
+                    if !failed && matches!(num, 2 | 66) {
+                        *second_result = 0;
+                    }
+                    return value;
                 }
                 return rep.msg.words[0];
             }
@@ -1626,7 +1632,7 @@ pub fn dispatch(
                     // `a4 >> 16` is optional `child_tls` (or inherited from aspace if 0).
                     let src_as_cap = (a2 & 0xFFFF_FFFF) as CapId;
                     let src_tid = (a2 >> 32) as u32;
-                    let tf = if src_tid != 0 {
+                    let mut tf = if src_tid != 0 {
                         sched::get_thread_reflected_tf(src_tid).ok_or(SysError::NotFound)?
                     } else if src_as_cap != 0 {
                         let src = sched::get_current_cap(
@@ -1638,6 +1644,15 @@ pub fn dispatch(
                     } else {
                         sched::current_trap_frame()
                     };
+                    // The fork child resumes without passing through the
+                    // personality reply path. Mark its FreeBSD return successful.
+                    let badge = sched::with_aspace(t.object_id, |pa| pa.personality_badge.load(Ordering::Acquire));
+                    if badge & corgos_abi::jail::ERROR_CARRY != 0 {
+                        #[cfg(target_arch = "x86_64")]
+                        { tf.rflags &= !1; tf.rdx = 1; }
+                        #[cfg(target_arch = "aarch64")]
+                        { tf.spsr_el1 &= !(1 << 29); tf.x[1] = 1; }
+                    }
                     if a3 != 0 || a5 != 0 {
                         let tls = if a5 != 0 {
                             a5

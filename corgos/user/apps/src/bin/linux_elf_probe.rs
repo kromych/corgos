@@ -44,6 +44,16 @@ mod linux {
     pub const NR_DUP2: u64 = 33;
     pub const NR_NANOSLEEP: u64 = 35;
     pub const NR_GETPID: u64 = 39;
+    pub const NR_READV: u64 = 19;
+    pub const NR_WRITEV: u64 = 20;
+    pub const NR_LISTEN: u64 = 50;
+    pub const NR_ACCEPT4: u64 = 288;
+    pub const NR_KILL: u64 = 62;
+    pub const NR_FCNTL: u64 = 72;
+    pub const NR_CLOCK_GETTIME: u64 = 228;
+    pub const NR_PPOLL: u64 = 271;
+    pub const NR_PSELECT6: u64 = 270;
+    pub const NR_SETSOCKOPT: u64 = 54;
     pub const NR_SOCKET: u64 = 41;
     pub const NR_CONNECT: u64 = 42;
     pub const NR_SENDTO: u64 = 44;
@@ -177,6 +187,16 @@ mod linux {
     pub const NR_SCHED_YIELD: u64 = 124;
     pub const NR_UNAME: u64 = 160;
     pub const NR_GETPID: u64 = 172;
+    pub const NR_READV: u64 = 65;
+    pub const NR_WRITEV: u64 = 66;
+    pub const NR_LISTEN: u64 = 201;
+    pub const NR_ACCEPT4: u64 = 242;
+    pub const NR_KILL: u64 = 129;
+    pub const NR_FCNTL: u64 = 25;
+    pub const NR_CLOCK_GETTIME: u64 = 113;
+    pub const NR_PPOLL: u64 = 73;
+    pub const NR_PSELECT6: u64 = 72;
+    pub const NR_SETSOCKOPT: u64 = 208;
     pub const NR_SOCKET: u64 = 198;
     pub const NR_BIND: u64 = 200;
     pub const NR_CONNECT: u64 = 203;
@@ -653,6 +673,182 @@ fn run_jail_bomb() -> ! {
     }
 }
 
+/// Exercise sockets whose next event must come from another process or a timer.
+fn run_socket_waits() -> ! {
+    use linux::*;
+    const PEEK: u64 = 2;
+    const DONTWAIT: u64 = 0x40;
+    const NONBLOCK: u64 = 0o4000;
+    fn addr(port: u16) -> [u8; 16] {
+        let mut sa = [0; 16];
+        sa[..2].copy_from_slice(&2u16.to_le_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        sa
+    }
+    fn monotonic() -> u64 {
+        let mut ts = [0u64; 2];
+        // SAFETY: CLOCK_MONOTONIC writes two 64-bit timespec fields to ts.
+        if unsafe { sc6(NR_CLOCK_GETTIME, 1, ts.as_mut_ptr() as u64, 0, 0, 0, 0) } != 0 {
+            die(80);
+        }
+        ts[0] * 1_000_000_000 + ts[1]
+    }
+    let udp_addr = addr(7144);
+    let tcp_addr = addr(7145);
+    let mut buf = [0u8; 16];
+    let dst = buf.as_mut_ptr() as u64;
+    let mut status = 0i32;
+    let status_ptr = core::ptr::addr_of_mut!(status) as u64;
+    // SAFETY: Single-threaded fork. Each process retains its own stack buffers until
+    // the synchronous syscall returns. All lengths are bounded by those buffers.
+    unsafe {
+        let udp = sc6(NR_SOCKET, 2, 2, 17, 0, 0, 0) as u64;
+        let server = sc6(NR_SOCKET, 2, 1, 6, 0, 0, 0) as u64;
+        if sc6(NR_BIND, udp, udp_addr.as_ptr() as u64, 16, 0, 0, 0) != 0
+            || sc6(NR_BIND, server, tcp_addr.as_ptr() as u64, 16, 0, 0, 0) != 0
+            || sc6(NR_LISTEN, server, 4, 0, 0, 0, 0) != 0
+        {
+            die(81);
+        }
+
+        let mut pfds = [udp | (1u64 << 32), u64::MAX]; // second entry has a negative fd
+        let pfds_ptr = pfds.as_mut_ptr() as u64;
+        let delay = [0u64, 20_000_000];
+        let start = monotonic();
+        if sc6(NR_PPOLL, pfds_ptr, 2, delay.as_ptr() as u64, 0, 0, 0) != 0
+            || pfds[1] >> 48 != 0
+            || monotonic() - start < 20_000_000
+        {
+            die(82);
+        }
+        let timeout = [0u64, 20_000];
+        let start = monotonic();
+        if sc6(NR_SETSOCKOPT, udp, 1, 20, timeout.as_ptr() as u64, 16, 0) != 0
+            || sc6(NR_READ, udp, dst, 16, 0, 0, 0) != -11
+            || monotonic() - start < 20_000_000
+        {
+            die(83);
+        }
+        let forever = [0u64; 2];
+        if sc6(NR_SETSOCKOPT, udp, 1, 20, forever.as_ptr() as u64, 16, 0) != 0
+            || sc6(NR_RECVFROM, udp, dst, 16, DONTWAIT, 0, 0) != -11
+        {
+            die(84);
+        }
+
+        // Kill a sleeping reader. Its pending call must not steal the next datagram.
+        let victim = do_fork();
+        if victim == 0 {
+            sc6(NR_READ, udp, dst, 16, 0, 0, 0);
+            die(85);
+        }
+        sleep_ms(30);
+        if victim < 0
+            || sc6(NR_KILL, victim as u64, 9, 0, 0, 0, 0) != 0
+            || sc6(NR_WAIT4, victim as u64, status_ptr, 0, 0, 0, 0) != victim
+            || status & 127 != 9
+        {
+            die(86);
+        }
+
+        for round in 0..2 {
+            let pid = do_fork();
+            if pid < 0 {
+                die(87);
+            }
+            if pid == 0 {
+                let tx = sc6(NR_SOCKET, 2, 2, 17, 0, 0, 0) as u64;
+                let client = sc6(NR_SOCKET, 2, 1, 6, 0, 0, 0) as u64;
+                sleep_ms(20);
+                if sc6(
+                    NR_SENDTO,
+                    tx,
+                    b"udp!".as_ptr() as u64,
+                    4,
+                    0,
+                    udp_addr.as_ptr() as u64,
+                    16,
+                ) != 4
+                {
+                    die(88);
+                }
+                sleep_ms(20);
+                if sc6(NR_CONNECT, client, tcp_addr.as_ptr() as u64, 16, 0, 0, 0) != 0
+                    || sc6(NR_READ, client, dst, 16, 0, 0, 0) != 2
+                    || &buf[..2] != b"go"
+                {
+                    die(89);
+                }
+                sleep_ms(20);
+                let iov = [[b"ping".as_ptr() as u64, 4], [b"pong".as_ptr() as u64, 4]];
+                if sc6(NR_WRITEV, client, iov.as_ptr() as u64, 2, 0, 0, 0) != 8 {
+                    die(90);
+                }
+                die(0);
+            }
+            if round == 0 && (sc6(NR_PPOLL, pfds_ptr, 2, 0, 0, 0, 0) != 1 || pfds[0] >> 48 != 1) {
+                die(91);
+            }
+            if sc6(NR_RECVFROM, udp, dst, 1, PEEK, 0, 0) != 1 || buf[0] != b'u'
+                || sc6(NR_RECVFROM, udp, dst, 16, 0, 0, 0) != 4 || &buf[..4] != b"udp!" {
+                die(92);
+            }
+            let mut peer = [0u8; 16];
+            let mut peer_len = 16u32;
+            let fd = sc6(
+                NR_ACCEPT4,
+                server,
+                peer.as_mut_ptr() as u64,
+                core::ptr::addr_of_mut!(peer_len) as u64,
+                NONBLOCK,
+                0,
+                0,
+            );
+            if fd < 0 || peer_len != 16 || peer[4..8] != [127, 0, 0, 1] {
+                die(93);
+            }
+            let fd = fd as u64;
+            if fd >= 64
+                || sc6(NR_READ, fd, dst, 16, 0, 0, 0) != -11
+                || sc6(NR_FCNTL, fd, 4, 0, 0, 0, 0) != 0
+                || sc6(NR_WRITE, fd, b"go".as_ptr() as u64, 2, 0, 0, 0) != 2
+            {
+                die(94);
+            }
+            if round == 0 {
+                let mut reads = 1u64 << fd;
+                if sc6(
+                    NR_PSELECT6,
+                    fd + 1,
+                    core::ptr::addr_of_mut!(reads) as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                ) != 1
+                    || reads != 1 << fd
+                {
+                    die(95);
+                }
+            }
+            let iov = [[dst, 3], [dst + 3, 5]];
+            if sc6(NR_READV, fd, iov.as_ptr() as u64, 2, 0, 0, 0) != 8
+                || &buf[..8] != b"pingpong"
+                || sc6(NR_READ, fd, dst, 16, 0, 0, 0) != 0
+            {
+                die(96);
+            }
+            sc6(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+            if sc6(NR_WAIT4, pid as u64, status_ptr, 0, 0, 0, 0) != pid || status != 0 {
+                die(97);
+            }
+        }
+    }
+    write_str(b"SOCKET_WAITS_OK\n");
+    die(0)
+}
+
 fn run_rlimit_mode(flag: &[u8]) -> ! {
     const AT_FDCWD: u64 = (-100i64) as u64;
     const O_CREAT_RDWR_TRUNC: u64 = 0x242;
@@ -710,6 +906,9 @@ fn run_rlimit_mode(flag: &[u8]) -> ! {
                 die(0);
             }
             die(53);
+        }
+        if flag == b"--test-socket-waits" {
+            run_socket_waits();
         }
         if flag == b"--test-net" {
             let s_rx = linux::sc6(linux::NR_SOCKET, 2, 2, 17, 0, 0, 0);
@@ -844,7 +1043,7 @@ fn run_rlimit_mode(flag: &[u8]) -> ! {
                 die(71);
             }
             let mut rbuf = [0u8; 32];
-            let rn = linux::sc6(linux::NR_RECVFROM, s_in_udp as u64, rbuf.as_mut_ptr() as u64, 32, 0, 0, 0);
+            let rn = linux::sc6(linux::NR_RECVFROM, s_in_udp as u64, rbuf.as_mut_ptr() as u64, 32, 0x40, 0, 0);
             linux::sc6(linux::NR_CLOSE, s_in_udp as u64, 0, 0, 0, 0, 0);
             linux::sc6(linux::NR_CLOSE, s_udp as u64, 0, 0, 0, 0, 0);
             if rn != -11 {

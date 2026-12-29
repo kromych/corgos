@@ -1666,6 +1666,9 @@ impl VfsState {
                 Some(self.battery_cache.as_ref().map_or(0, |(_, s)| s.len()))
             } else if sub == "stacks" {
                 Some(self.stack_snapshot.len())
+            } else if sub == "jails" {
+                // posixd captures this dynamic file after checking the opener.
+                Some(0)
             } else {
                 self.render_proc_file(sub).map(|s| s.len())
             };
@@ -2363,8 +2366,8 @@ impl VfsState {
                 let key = path.strip_prefix("/proc/").unwrap_or(path);
                 let len = msg.words[1] as usize;
                 // Leave existing snapshots intact on a failed or oversized publication.
-                // The startup audit and live camera inventory have dedicated providers.
-                let result = if matches!(key, "e2fsck" | "cameras") {
+                // These files have dedicated providers.
+                let result = if matches!(key, "e2fsck" | "cameras" | "jails") {
                     Err(-EROFS)
                 } else if key.is_empty() || key.len() > 64 || key.contains('/') {
                     Err(-EINVAL)
@@ -2660,7 +2663,7 @@ impl VfsState {
                 let count = if path == "/proc" {
                     let mut names: Vec<&str> = alloc::vec![
                         "perf", "profile", "stacks", "cpuinfo", "meminfo", "uptime", "time", "mounts",
-                        "iostat", "blk", "dmesg", "uefi", "acpi", "efi", "battery",
+                        "iostat", "blk", "dmesg", "uefi", "acpi", "efi", "battery", "jails",
                     ];
                     if self.has_nvme_blk {
                         names.push("nvme");

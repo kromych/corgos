@@ -28,7 +28,7 @@ use corgos_abi::cap::{CapId, CapKind, CAP_PERF_READER, CAP_SELF_ASPACE};
 use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{
     nic_binding_key, udp_request, validate_hostname, PosixOp, EAGAIN, EBADF, EINVAL, EIO, EMFILE,
-    ENODEV, ENOENT, ENOSYS, POLLERR, POLLNVAL,
+    ENODEV, ENOENT, ENOSYS, POLLERR, POLLNVAL, POLLOUT,
     SOCK_DGRAM, SOCK_STREAM,
 };
 use corgos_abi::vm::VmPerms;
@@ -538,6 +538,8 @@ impl NetServer {
                 }
                 rev
             }
+            // sendto selects a NIC and an ephemeral port on the first datagram.
+            Some(GlobalSock::Unbound { sock_type: SOCK_DGRAM }) => POLLOUT,
             Some(GlobalSock::Unbound { .. }) => 0,
             None => POLLNVAL,
         }
@@ -1088,6 +1090,8 @@ impl NetServer {
                             };
                             if udp {
                                 self.nics[ni].stack.try_recv_datagram(is, dst)
+                            } else if msg.words[2] == 2 {
+                                self.nics[ni].stack.try_peek_into(is, dst)
                             } else {
                                 self.nics[ni].stack.try_recv_into_opt(is, dst, now, false)
                             }

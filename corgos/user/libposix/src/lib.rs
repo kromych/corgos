@@ -1678,6 +1678,22 @@ pub fn jail_get_filter(name: &str) -> Result<corgos_abi::jail::JailFilterPolicy,
     })
 }
 
+pub fn jail_inspect(name: &str) -> Result<String, i32> {
+    with_shm(|shm| {
+        let mut req = posix_msg(PosixOp::JailInspect);
+        req.words[0] = shm.write_path(name) as u64;
+        req.caps[0] = shm.cap;
+        req.cap_count = 1;
+        let rep = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+        let n = rep.words[0] as i64;
+        if n < 0 {
+            return Err(n as i32);
+        }
+        let bytes = shm.bytes.get(..n as usize).ok_or(-EIO)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| -EIO)
+    })
+}
+
 pub fn jail_stat(name: &str) -> Result<corgos_abi::jail::JailInfo, i32> {
     with_shm(|shm| {
         let n = shm.write_path(name);

@@ -1,10 +1,10 @@
-//! Shared userspace ELF loader. Plan and validate PIE segments once, then
+//! Shared userspace ELF loader. Plan and validate segments once, then
 //! apply a fresh layout on every launch, including hits in the exec cache.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use corgos_abi::elf64::{Elf64, ElfError, PT_INTERP, PT_LOAD, PT_PHDR};
+use corgos_abi::elf64::{Elf64, ElfError, PT_DYNAMIC, PT_INTERP, PT_LOAD, PT_PHDR};
 use corgos_abi::perm::Credentials;
 use corgos_abi::vm::{
     align_down, align_up, checked_align_up, is_user_mappable_va, VmPerms, PAGE_SIZE,
@@ -16,8 +16,23 @@ pub const ET_DYN: u16 = 3;
 
 pub const ELFOSABI_SYSV: u8 = 0;
 pub const ELFOSABI_LINUX: u8 = 3;
+pub const ELFOSABI_FREEBSD: u8 = 9;
 
-/// Template addresses only. No process runs at these addresses.
+/// The executable's ABI determines both the initial stack and how traps are handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageAbi {
+    Native,
+    Linux,
+    FreeBsd,
+}
+
+impl ImageAbi {
+    pub fn confined(self) -> bool {
+        self != Self::Native
+    }
+}
+
+/// Template biases for position-independent objects.
 pub const PIE_LOAD_BIAS: u64 = 0x0000_0000_0040_0000;
 pub const INTERP_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
 /// Upper bound on any single `PT_LOAD` segment and cumulative ELF image size (256 MiB)
@@ -75,6 +90,8 @@ impl Layout {
     pub fn slide(self, va: u64) -> u64 {
         if va >= INTERP_LOAD_BIAS {
             self.interp - INTERP_LOAD_BIAS
+        } else if self.image == 0 {
+            0 // A jailed Linux ET_EXEC main already uses linked addresses.
         } else {
             self.image - PIE_LOAD_BIAS
         }
@@ -119,6 +136,7 @@ pub struct MappedSegment {
 #[derive(Debug, Clone)]
 pub struct LoadedElfPlan {
     pub alignment: u64,
+    pub fixed_main: bool,
     pub entry_va: u64,
     pub program_entry_va: u64,
     pub phdr_va: u64,
@@ -126,11 +144,21 @@ pub struct LoadedElfPlan {
     pub phnum: u64,
     pub interp_base: u64,
     pub brk_initial: u64,
-    pub is_foreign_linux: bool,
+    pub abi: ImageAbi,
     pub segments: Vec<MappedSegment>,
 }
 
 impl LoadedElfPlan {
+    /// Preserve independent ASLR draws for the linker, stack, heap gap and
+    /// mmap even when the Linux main executable requires zero load bias.
+    pub fn layout(&self, draw: impl FnMut() -> u64) -> Layout {
+        let mut layout = Layout::random(draw).aligned(self.alignment);
+        if self.fixed_main {
+            layout.image = 0;
+        }
+        layout
+    }
+
     pub fn image_end(&self) -> u64 {
         self.segments
             .iter()
@@ -164,7 +192,7 @@ pub fn extract_interp_path(
 /// Detect whether an ELF64 image expects the Foreign Linux syscall personality
 /// (e.g. Debian/Fedora `.deb`/`.rpm` ELF64 binaries, `PT_INTERP`, `ET_DYN` PIE, or `EI_OSABI == Linux`).
 pub fn is_foreign_linux_elf(elf_bytes: &[u8], expected_machine: u16) -> bool {
-    if elf_bytes.len() < 64 {
+    if elf_bytes.len() < 64 || elf_bytes[7] == ELFOSABI_FREEBSD {
         return false;
     }
     if elf_bytes[7] == ELFOSABI_LINUX {
@@ -191,7 +219,7 @@ fn collect_load_segments(
     occupied_ranges: &mut Vec<(u64, u64)>,
     total_allocated: &mut u64,
 ) -> Result<(Vec<MappedSegment>, u64, u64), ElfError> {
-    if elf.header().e_type != ET_DYN || elf.phdr_count() > MAX_ELF_PHDRS {
+    if elf.phdr_count() > MAX_ELF_PHDRS {
         return Err(ElfError::BadProgramHeader);
     }
     let mut segs = Vec::new();
@@ -393,7 +421,7 @@ pub fn relocated_run<'a>(
 /// Init and supervised services accept only self-contained native PIEs.
 pub fn native_image(bytes: &[u8], machine: u16, layout: Layout) -> Result<LoadedElfPlan, ElfError> {
     let mut plan = plan_elf64_load(bytes, None, machine)?;
-    if plan.is_foreign_linux {
+    if plan.abi.confined() {
         return Err(ElfError::BadProgramHeader);
     }
     let slide = layout.aligned(plan.alignment).image - PIE_LOAD_BIAS;
@@ -423,8 +451,62 @@ pub fn plan_elf64_load(
     interp_bytes: Option<&[u8]>,
     expected_machine: u16,
 ) -> Result<LoadedElfPlan, ElfError> {
+    plan_elf64_exec(elf_bytes, interp_bytes, expected_machine, false)
+}
+
+// A supplied loader alone must not turn a static ET_EXEC into a dynamic
+// main. Check its own interpreter and dynamic table before allocating pages.
+fn check_dynamic_main(elf: &Elf64<'_>) -> Result<(), ElfError> {
+    if elf.phdr_count() > MAX_ELF_PHDRS {
+        return Err(ElfError::BadProgramHeader);
+    }
+    let (mut interp, mut dynamic) = (false, false);
+    for i in 0..elf.phdr_count() {
+        let ph = elf.phdr(i)?;
+        match ph.p_type {
+            PT_INTERP => {
+                let path = elf.segment_bytes(&ph)?;
+                if interp || path.len() < 2 || path[0] == 0 || path.last() != Some(&0) {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                interp = true;
+            }
+            PT_DYNAMIC => {
+                let table = elf.segment_bytes(&ph)?;
+                if dynamic || table.is_empty() || table.len() % 16 != 0 {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                dynamic = true;
+            }
+            _ => {}
+        }
+    }
+    if !interp || !dynamic {
+        return Err(ElfError::BadProgramHeader);
+    }
+    Ok(())
+}
+
+/// Only a main executable resolved inside a registered jail can use a
+/// fixed Linux link address. The interpreter always has its own PIE bias.
+pub fn plan_elf64_exec(
+    elf_bytes: &[u8],
+    interp_bytes: Option<&[u8]>,
+    expected_machine: u16,
+    in_named_jail: bool,
+) -> Result<LoadedElfPlan, ElfError> {
     let elf = Elf64::parse(elf_bytes, expected_machine)?;
-    let main_bias = PIE_LOAD_BIAS;
+    let main_bias = match elf.header().e_type {
+        ET_DYN => PIE_LOAD_BIAS,
+        ET_EXEC if in_named_jail
+            && matches!(elf_bytes[7], ELFOSABI_SYSV | ELFOSABI_LINUX)
+            && interp_bytes.is_some() =>
+        {
+            check_dynamic_main(&elf)?;
+            0
+        }
+        _ => return Err(ElfError::BadProgramHeader),
+    };
     let mut occupied: Vec<(u64, u64)> = Vec::new();
     let mut total_allocated = 0u64;
     let (mut segments, phdr_va, max_end) =
@@ -441,6 +523,12 @@ pub fn plan_elf64_load(
 
     if let Some(ibytes) = interp_bytes {
         let interp = Elf64::parse(ibytes, expected_machine)?;
+        if interp.header().e_type != ET_DYN
+            || (main_bias == 0 && !matches!(ibytes[7], ELFOSABI_SYSV | ELFOSABI_LINUX))
+            || (ibytes[7] == ELFOSABI_FREEBSD) != (elf_bytes[7] == ELFOSABI_FREEBSD)
+        {
+            return Err(ElfError::BadProgramHeader);
+        }
         let ibias = INTERP_LOAD_BIAS;
         let (isegs, _, _) =
             collect_load_segments(&interp, ibias, &mut occupied, &mut total_allocated)?;
@@ -456,6 +544,7 @@ pub fn plan_elf64_load(
     }
 
     Ok(LoadedElfPlan {
+        fixed_main: main_bias == 0,
         alignment: segments
             .iter()
             .map(|s| s.alignment)
@@ -468,7 +557,13 @@ pub fn plan_elf64_load(
         phnum: elf.header().e_phnum as u64,
         interp_base,
         brk_initial: align_up(max_end.max(0x0000_0000_0080_0000), PAGE_SIZE as u64),
-        is_foreign_linux: is_foreign_linux_elf(elf_bytes, expected_machine),
+        abi: if elf_bytes[7] == ELFOSABI_FREEBSD {
+            ImageAbi::FreeBsd
+        } else if is_foreign_linux_elf(elf_bytes, expected_machine) {
+            ImageAbi::Linux
+        } else {
+            ImageAbi::Native
+        },
         segments,
     })
 }
@@ -494,8 +589,14 @@ pub fn build_initial_stack_pages(
         envs,
         plan,
         random_seed,
-        Credentials::root(),
+        ExecIdentity { creds: Credentials::root(), path: None, stack_pages: num_pages },
     )
+}
+
+pub struct ExecIdentity<'a> {
+    pub creds: Credentials,
+    pub path: Option<&'a str>,
+    pub stack_pages: usize,
 }
 
 pub fn build_initial_stack_pages_with_creds(
@@ -505,8 +606,9 @@ pub fn build_initial_stack_pages_with_creds(
     envs: &[String],
     plan: &LoadedElfPlan,
     random_seed: [u8; 16],
-    creds: Credentials,
+    identity: ExecIdentity<'_>,
 ) -> (Vec<u8>, u64) {
+    let creds = identity.creds;
     let total_size = num_pages.max(1) * PAGE_SIZE;
     let mut buf = vec![0u8; total_size];
     let base_va = stack_top_va.saturating_sub(total_size as u64);
@@ -516,14 +618,34 @@ pub fn build_initial_stack_pages_with_creds(
     cursor -= 16;
     buf[cursor..cursor + 16].copy_from_slice(&random_seed);
     let at_random_va = base_va + cursor as u64;
+    let freebsd = plan.abi == ImageAbi::FreeBsd;
+    // FreeBSD libthr needs the supported page sizes as an aligned size_t array.
+    if freebsd {
+        // Leave the two unused superpage slots zero for libc.
+        cursor -= 24;
+        buf[cursor..cursor + 8].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+    }
+    let page_sizes_va = base_va + cursor as u64;
 
-    // Reserve exact space for `argc`, NULL terminators, 18 auxv pairs (including AT_NULL),
+    // Reserve space for `argc`, NULL terminators, up to 22 auxv pairs (including AT_NULL),
     // and 16-byte alignment slack, then grow the reservation dynamically by 8 bytes per pushed
     // `envp`/`argv` pointer so pointer writes can never overrun `buf`.
-    const BASE_TABLE_RESERVE: usize = (1 + 1 + 1 + 36) * 8 + 32;
+    const BASE_TABLE_RESERVE: usize = (1 + 1 + 1 + 44) * 8 + 32;
     let max_args = args.len().min(4096);
     let max_envs = envs.len().min(512);
     let mut reserve = BASE_TABLE_RESERVE;
+
+    // FreeBSD AT_EXECPATH names the resolved path in this jail. argv[0]
+    // may be an alias or absent, and the host path must stay private.
+    let guest_path = if plan.abi == ImageAbi::FreeBsd {
+        identity.path.and_then(|path| {
+            let need = path.len().checked_add(1)?;
+            if need > cursor.saturating_sub(reserve) { return None; }
+            cursor -= need;
+            buf[cursor..cursor + path.len()].copy_from_slice(path.as_bytes());
+            Some(base_va + cursor as u64)
+        })
+    } else { None };
 
     // 2. Place NUL-terminated envp strings.
     let mut env_ptrs = Vec::new();
@@ -554,14 +676,14 @@ pub fn build_initial_stack_pages_with_creds(
         buf[cursor + b.len()] = 0;
         arg_ptrs.push(base_va + cursor as u64);
     }
-    let execfn_va = arg_ptrs.first().copied().unwrap_or(at_random_va);
+    let execfn_va = guest_path.or_else(|| arg_ptrs.first().copied()).unwrap_or(0);
 
     let hwcap: u64 = if cfg!(target_arch = "aarch64") {
         0x3 // HWCAP_FP | HWCAP_ASIMD (baseline ARMv8.4-A)
     } else {
         0
     };
-    let auxv: [(u64, u64); 17] = [
+    let mut auxv = [
         (AT_PHDR, plan.phdr_va),
         (AT_PHENT, plan.phent),
         (AT_PHNUM, plan.phnum),
@@ -579,9 +701,23 @@ pub fn build_initial_stack_pages_with_creds(
         (AT_RANDOM, at_random_va),
         (AT_HWCAP2, 0),
         (AT_EXECFN, execfn_va),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
     ];
 
-    // Total 64-bit slots: argc (1) + argv + null (1) + envp + null (1) + auxv (34) + AT_NULL pair (2).
+    if freebsd {
+        // FreeBSD 14 sys/sys/elf_common.h. The first eleven entries are common.
+        // Linux AT_RANDOM would be interpreted as a hardware feature mask.
+        auxv[11..].copy_from_slice(&[
+            (15, execfn_va), (16, at_random_va), (17, 16), (18, crate::freebsd_abi::OSRELDATE as u64),
+            (20, page_sizes_va), (21, 24), (23, 3), (25, hwcap),
+            (35, stack_top_va), (36, (identity.stack_pages * PAGE_SIZE) as u64),
+        ]);
+    }
+
+    let auxv = if freebsd { &auxv[..] } else { &auxv[..17] };
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + (auxv.len() + 1) * 2;
     let total_bytes = words * 8;
     cursor = cursor.saturating_sub(total_bytes) & !0xF; // 16-byte ABI stack alignment.
@@ -601,7 +737,7 @@ pub fn build_initial_stack_pages_with_creds(
         push_u64(p);
     }
     push_u64(0);
-    for (k, v) in auxv {
+    for &(k, v) in auxv {
         push_u64(k);
         push_u64(v);
     }

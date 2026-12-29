@@ -14,7 +14,7 @@ use libposix as posix;
 mod session;
 #[path = "tmuxd/tiles.rs"]
 mod tiles;
-use session::{Action, History, Keys, WINDOWS};
+use session::{Action, Grid, History, Keys, WINDOWS};
 use tiles::Tiles;
 
 const RESIZE_NS: u64 = 250_000_000;
@@ -110,7 +110,7 @@ struct Session<'a> {
     keys: Keys,
     cols: u16,
     rows: u16,
-    grid: bool,
+    grid: Grid,
     tiles: Tiles<'a>,
 }
 
@@ -130,7 +130,7 @@ impl<'a> Session<'a> {
             keys: Keys::default(),
             cols: 80,
             rows: 24,
-            grid: false,
+            grid: Grid::Off,
             tiles: Tiles::new(vt),
         })
     }
@@ -238,11 +238,16 @@ impl<'a> Session<'a> {
                         continue;
                     }
                 }
-                Action::Grid => {
-                    self.grid = !self.grid;
+                Action::Toggle(grid) => {
+                    self.grid = self.grid.toggle(grid);
                     self.resize(self.cols, self.rows);
-                    if self.tiles.size().is_none() && self.grid {
-                        posix::write(self.output, b"\r\n[tmux: grid needs at least 66x16]\r\n");
+                    if self.tiles.size().is_none() && self.grid != Grid::Off {
+                        let message: &[u8] = if self.grid == Grid::Six {
+                            b"\r\n[tmux: wide grid needs at least 99x16]\r\n"
+                        } else {
+                            b"\r\n[tmux: grid needs at least 66x16]\r\n"
+                        };
+                        posix::write(self.output, message);
                         continue;
                     }
                 }
@@ -262,10 +267,10 @@ impl<'a> Session<'a> {
                 Action::Help => {
                     if self.tiles.size().is_some() {
                         self.tiles.notice(Some(
-                            "Ctrl-B  g grid  c new  d detach  n/p next/prev  0..7 select  & close",
+                            "Ctrl-B g 2x2  G 3x2  c new  d detach  n/p cycle  0..7 select  & close",
                         ));
                     } else {
-                        posix::write(self.output, b"\r\nCtrl-B: d detach, c new, g grid, n/p next/prev, 0..7 select, & close, Ctrl-B literal\r\n");
+                        posix::write(self.output, b"\r\nCtrl-B: d detach, c new, g 2x2 grid, G 3x2 grid, n/p next/prev, 0..7 select, & close, Ctrl-B literal\r\n");
                     }
                     continue;
                 }

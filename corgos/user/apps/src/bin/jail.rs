@@ -470,6 +470,7 @@ fn cmd_exec(args: &[String]) -> i32 {
         posix::exit(127);
     }
     match posix::waitpid(pid, 0) {
+        Ok((_, status)) if status & 0x7f != 0 => 128 + (status & 0x7f),
         Ok((_, status)) => (status >> 8) & 0xFF,
         Err(_) => 1,
     }
@@ -692,6 +693,27 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         "fw" => cmd_fw(&args[2..]),
         "exec" => cmd_exec(&args[2..]),
         "kill" => cmd_kill(&args[2..]),
+        "inspect" => {
+            let Some(name) = args.get(2).filter(|_| args.len() == 3) else {
+                pprintln!("usage: jail inspect <name>");
+                posix::exit(1)
+            };
+            let snapshot = posix::jail_inspect(name).and_then(|activity| {
+                Ok((activity, posix::jail_stat(name)?, posix::jail_get_filter(name)?))
+            });
+            match snapshot {
+                Ok((activity, info, policy)) => {
+                    print_jail_info(&info);
+                    print_filter_policy(name, &policy);
+                    pprintln!("{}", activity.trim_end());
+                    0
+                }
+                Err(e) => {
+                    pprintln!("[jail] inspect '{name}' failed: errno={e}");
+                    1
+                }
+            }
+        }
         "stat" => {
             let name = args.get(2).map(|s| s.as_str()).unwrap_or("linux");
             match posix::jail_stat(name) {
@@ -722,6 +744,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("  jail create <name> <root.tar.{{gz|bz2|xz|zst|tar}}|url> [--root DIR] [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--fw-default allow|deny] [--fw-rule \"...\"] [--net-none]");
             pprintln!("  jail limits <name> [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]");
             pprintln!("  jail fw     <show|policy|add|del|flush> <name> ...");
+            pprintln!("  jail inspect <name>");
             pprintln!("  jail exec   <name> <cmd> [args...]");
             pprintln!("  jail kill   <name|id> [-s SIG | -9 | -15]");
             pprintln!("  jail stat   <name>");

@@ -25,7 +25,10 @@ use corgos_abi::posix::{EEXIST, EINVAL, ENOENT, ENOMEM};
 use corgos_elf_posix::jail::{canonicalize_jail_root, is_confined_to_jail, DEFAULT_LINUX_JAIL_ROOT};
 use libcorgo::sys;
 
+mod inspect;
+
 pub struct JailEntry {
+    activity: inspect::Activity,
     pub id: u32,
     pub name: String,
     pub root_path: String,
@@ -37,6 +40,7 @@ pub struct JailEntry {
     pub net_rx_bytes: u64,
     pub net_throttled_ns: u64,
     pub proc_count: u32,
+    peak_procs: u32,
 }
 
 impl JailEntry {
@@ -55,12 +59,14 @@ impl JailEntry {
             root_path,
             limits,
             filter: JailFilterPolicy::allow_all(),
+            activity: inspect::Activity::default(),
             disk: ResourceBudget::new(initial_disk),
             net_bucket: TokenBucket::new(limits.max_net_bps, burst, now_ns),
             net_tx_bytes: 0,
             net_rx_bytes: 0,
             net_throttled_ns: 0,
             proc_count: 0,
+            peak_procs: 0,
         }
     }
 
@@ -310,6 +316,7 @@ impl JailManager {
             return false;
         }
         e.proc_count += 1;
+        e.peak_procs = e.peak_procs.max(e.proc_count);
         true
     }
 
@@ -331,11 +338,12 @@ impl JailManager {
         self.jails.values().map(JailEntry::to_info).collect()
     }
 
-    pub fn set_filter(&mut self, name: &str, mut policy: JailFilterPolicy) -> Result<u32, i32> {
+    pub fn set_filter(&mut self, name: &str, policy: JailFilterPolicy) -> Result<u32, i32> {
         let id = self.find_by_name(name).ok_or(-ENOENT)?;
         let e = self.jails.get_mut(&id).ok_or(-ENOENT)?;
-        policy.sanitize();
-        e.filter = policy;
+        e.filter.replace_rules(policy);
+        // Discard stale rule indices when the policy changes.
+        e.activity = inspect::Activity::default();
         Ok(id)
     }
 
@@ -357,7 +365,7 @@ impl JailManager {
         let Some(e) = self.jails.get_mut(&jail_id) else {
             return true;
         };
-        e.filter.evaluate(FILTER_DIR_EGRESS, proto, dst_ip_be, dst_port)
+        e.check(FILTER_DIR_EGRESS, proto, dst_ip_be, dst_port)
     }
 
     pub fn check_net_ingress(
@@ -373,7 +381,7 @@ impl JailManager {
         let Some(e) = self.jails.get_mut(&jail_id) else {
             return true;
         };
-        e.filter.evaluate(FILTER_DIR_INGRESS, proto, src_ip_be, local_port)
+        e.check(FILTER_DIR_INGRESS, proto, src_ip_be, local_port)
     }
 
     pub fn check_net_bind(&mut self, jail_id: u32, proto: u8, local_port: u16) -> bool {
@@ -383,6 +391,6 @@ impl JailManager {
         let Some(e) = self.jails.get_mut(&jail_id) else {
             return true;
         };
-        e.filter.evaluate_bind(proto, local_port)
+        e.check_bind(proto, local_port)
     }
 }

@@ -1,14 +1,14 @@
 # CorgOS
 
-CorgOS is a multi-user operating system built around a microkernel. It boots via UEFI on x86-64-v3, x86-64-v2 and ARMv8.4-A hardware. It supports processes, pipes, PTYs, sockets, job control and confined Linux ELF64 programs. Drivers, filesystems, networking, graphics, audio and process management run in user space. These services communicate through capability-controlled endpoints and asynchronous notifications.
+CorgOS is a multi-user operating system built around a microkernel. It boots via UEFI on x86-64-v3, x86-64-v2 and ARMv8.4-A hardware. It supports processes, pipes, PTYs, sockets, job control and confined Linux and FreeBSD ELF64 programs. Drivers, filesystems, networking, graphics, audio and process management run in user space. These services communicate through capability-controlled endpoints and asynchronous notifications.
 
 Security starts with a separate address space for each process. The microkernel runs in ring 0 on x86-64 and at EL1 on Arm. CorgOS [randomizes address layouts](#virtual-address-space-layout) at boot for the kernel and at launch for user programs. [Capabilities](#capability-model-and-system-calls) control access to resources, and per-user limits bound their use. [Audit logs](#users-limits-pki-and-jails) record login attempts, privileged program launches and limit violations. [Adversarial tests](docs/reliability_review.md) check permission boundaries and recovery from interrupted operations.
 
 As host root, you can [sample kernel and user call stacks](#debugging-and-profiling) with `perf stacks` and capture packets with `tcpdump`. When a process crashes, look for an ELF64 core dump in `/var/cores`. After a warm reboot, check `/proc/last_crash` for the latest available crash report. On a fatal error, CorgOS can also save the reboot reason, uptime and system counters in UEFI NVRAM for the next boot.
 
-![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
+![Six tmux panes on a Dell XPS 13 9370 showing Corgit, btop with wlan0, perf stacks, Linux and FreeBSD kernel builds in separate jails, and Sniff reading LKML](docs/screenshots/tmux.webp)
 
-Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
+Captured over SSH on a Dell XPS 13 9370 running CorgOS 0.2.9. In the bottom row of this [tmux session](#terminal-sessions), GCC builds Linux and Clang builds FreeBSD in [separate jails](docs/jails.md), alongside Sniff reading the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/). Above them, Corgit indexes a shallow Linux clone from GitHub, `btop` shows traffic on `wlan0` and `perf stacks` shows a sample of the running system.
 
 <details>
 <summary>Video calls, desktop, hardware, console and game screenshots</summary>
@@ -192,7 +192,9 @@ tmux kill-session -t build
 
 Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. The process server checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
 
-Press `Ctrl+B` then `g` to see four windows in a grid. Use `Ctrl+B` then `c` three times to fill an empty session. The highlighted window receives your keystrokes. Selecting a window on the next page brings its group into view. A terminal smaller than 66 columns or 16 rows shows only the selected window until you enlarge it. Press `Ctrl+B` then `g` again to return to one window.
+Press `Ctrl+B` then `g` for four windows in two columns, or `Ctrl+B` then `G` for six windows in three columns. Press the same keys again to return to one window. Both grids need at least 16 rows and 33 characters per column. Smaller terminals show only the selected window. Use `Ctrl+B` then `c` to fill the grid. The highlighted window receives your keystrokes. Selecting a window on another page brings its group into view.
+
+To monitor Wi-Fi in one window, run `btop --interface wlan0 --private`. The network panel shows the interface name and traffic rates while hiding IP, gateway and MAC addresses. Press `n` to switch interfaces.
 
 ### Desktop, Audio, and Games
 
@@ -411,7 +413,9 @@ Core microkernel servers start from the initrd outside the regular process table
 
 As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
 
-Create confined Linux ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
+Create confined Linux and FreeBSD ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
+
+See [inspecting and testing jails](docs/jails.md) for network policy examples, live resource counters and kernel builds.
 
 ### System Diagnostics and Recovery
 
@@ -425,6 +429,8 @@ Use these commands as host root on a running system.
 | `dmesg --limits` | Per-user file size, open file and process limit denials |
 | `e2fsck` | Review the startup filesystem and permission checks |
 | `free -v` | Memory use by allocation class |
+| `cat /proc/jails` | All jails, process counts, CPU time, memory, disk, traffic and filtered operations |
+| `jail inspect NAME` | One jail’s limits, processes, sockets, rule hits and recent network decisions |
 | `cat /proc/stacks` | Snapshot each processor now |
 | `perf stacks 3` | Sample over three seconds |
 | `iostat` | Block I/O counters |
@@ -674,7 +680,7 @@ Each CPU owns a run queue, physical page magazine, timer queue, and PMU sample r
 
 ### Virtual Address Space Layout
 
-The kernel, `init` and the process server share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Fixed-address `ET_EXEC` images, including Linux binaries, are rejected. Rebuild them as `ET_DYN` PIEs. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
+The kernel, `init` and the process server share the userspace ELF64 loader. Each launch draws a fresh layout, including a hit in the executable cache. `fork` preserves the parent layout until `exec`. Native programs and interpreters require position-independent images. Inside a registered jail, a dynamically linked Linux `ET_EXEC` main program can load at its fixed addresses. Its interpreter and stack still use randomized locations. The loader applies native relative relocations before exposing RX code, read-only constants and relocated pointers, and RW non-executable data. Heap and stack pages are non-executable. Each build runs `tools/check_user_elf.py` to check the linked user programs against the segment permissions and relocation rules.
 
 The loader draws separate samples from UEFI RNG or x86 RDRAND for kernel placement and the kernel ChaCha20 generator. Boot stops on missing entropy or repeated samples. QEMU supplies a VirtIO RNG device. The kernel clears its random seed from the boot information before publication. `SYS_RANDOM` also supplies `AT_RANDOM` and the Linux jail random devices.
 
@@ -685,7 +691,7 @@ Each boot chooses fresh random bases for the kernel image and six upper-half win
 | User null guard | `0x0000_0000_0000_0000` | `64 KiB` | Unmapped null dereference trap |
 | User heap | `1 GiB` | `32 GiB` limit | Allocator starts below 17 GiB |
 | User mappings | `64 GiB` | `320 GiB` base limit | Shared memory, DMA and anonymous maps |
-| User ELF image | `512 GiB` | `1 TiB` base limit | Randomized static PIE or Linux PIE |
+| User ELF image | `512 GiB` | `1 TiB` base limit | Randomized native, Linux or FreeBSD PIE |
 | User interpreter | `1280 GiB` | `1792 GiB` base limit | Independently randomized Linux interpreter |
 | Boot configuration | `2 TiB` | `2560 GiB` base limit | Randomized boot data |
 | Initial RAM disk | `3 TiB` | `3584 GiB` base limit | Randomized initrd |
@@ -743,7 +749,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.8"
+revision = "v0.2.9"
 log_device = com1
 log_level = info
 wait_for_start = false

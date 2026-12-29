@@ -1,17 +1,21 @@
 JAIL(8)                   CorgOS Manual                   JAIL(8)
 
 NAME
-    jail - manage confined Linux ELF64 and filesystem jails
+    jail - manage Linux and FreeBSD ELF64 jails
 
 SYNOPSIS
-    jail <create|list|stat|limits|fw|exec|kill> ...
+    jail <create|list|stat|inspect|limits|fw|exec|kill> ...
 
 DESCRIPTION
-    Creates and manages root-confined jails from root.tar.{gz,bz2,xz,zst} archives with memory, CPU, disk, process, and network bandwidth limits plus ingress/egress IPv4 firewall rules.
+    Creates and manages root-confined jails from root.tar.{gz,bz2,xz,zst} archives with memory, CPU, disk, process, and network bandwidth limits plus ingress/egress IPv4 firewall rules. As host root, use cat /proc/jails for a fresh summary of all jails.
 
 OPTIONS
     create <name> <archive|url> [--root DIR] [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]
         Create and populate a confined jail
+    stat <name>
+        Show resource use and limits for one jail
+    inspect <name>
+        Show processes, sockets, filter hits and the last 32 policy decisions as host root
     limits <name> [--mem SZ] [--cpu-ms MS] [--cpu-quota PCT] [--disk SZ] [--net-bps RATE] [--procs N]
         Update jail resource limits
     fw <show|policy|add|del|flush> <name> ...

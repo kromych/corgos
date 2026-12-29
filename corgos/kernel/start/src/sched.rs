@@ -90,6 +90,8 @@ const _: () = assert!(MAX_DAEMONS < INIT_ROLE as usize);
 struct AspaceSlot {
     process: CheckedIrqMutex<Option<Arc<ProcessAspace>>>,
     role: AtomicU8,
+    /// A running thread pins this slot. IRQ accounting must not take its mutex.
+    jail_cpu_ns: AtomicU64,
 }
 
 impl AspaceSlot {
@@ -100,6 +102,7 @@ impl AspaceSlot {
             SyscallRole::Init => INIT_ROLE,
         };
         let process = Arc::new(process);
+        self.jail_cpu_ns.store(0, Ordering::Relaxed);
         self.role.store(tag, Ordering::Release);
         *self.process.lock() = Some(process);
     }
@@ -109,6 +112,7 @@ static ASPACES: [AspaceSlot; MAX_ASPACES] = [const {
     AspaceSlot {
         process: CheckedIrqMutex::new("ASPACE_SLOT", None),
         role: AtomicU8::new(0),
+        jail_cpu_ns: AtomicU64::new(0),
     }
 }; MAX_ASPACES];
 static ASPACE_RESERVED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -181,6 +185,17 @@ pub fn get_aspace_exit_status(aspace_id: u64) -> Result<(bool, i32), SysError> {
         )
     })
     .ok_or(SysError::InvalidCap)
+}
+
+/// Scheduled CPU charged to this guest address space, excluding other jail members.
+pub fn aspace_jail_cpu_ns(id: u64) -> Result<u64, SysError> {
+    try_with_aspace(id, |_| ASPACES[id as usize].jail_cpu_ns.load(Ordering::Relaxed))
+        .ok_or(SysError::InvalidCap)
+}
+
+fn account_jail_cpu(id: u64, jid: u32, delta: u64, now: u64) -> corgos_abi::jail::CpuDecision {
+    ASPACES[id as usize].jail_cpu_ns.fetch_add(delta, Ordering::Relaxed);
+    crate::jail::account_cpu(jid, delta, now)
 }
 
 pub fn inc_aspace_external_ref(aspace_id: u64) {
@@ -1901,7 +1916,7 @@ pub fn on_local_timer_irq(tf: &TrapFrame, from_user: bool) {
                 cur_jail_cpu_limited = crate::jail::has_cpu_limit(jid);
                 let prev_ns = cur_t.last_run_ns.swap(now, Ordering::AcqRel);
                 let delta = if prev_ns > 0 { now.saturating_sub(prev_ns) } else { 0 };
-                match crate::jail::account_cpu(jid, delta, now) {
+                match account_jail_cpu(cur_t.aspace_id, jid, delta, now) {
                     corgos_abi::jail::CpuDecision::Allow => {}
                     corgos_abi::jail::CpuDecision::ThrottleUntil(until_ns) => {
                         let _ = cur_t.pending_cpu_action.compare_exchange(
@@ -2135,7 +2150,7 @@ fn schedule_locked(blocking: bool) {
             if pjid != 0 {
                 let last = prev.last_run_ns.swap(0, Ordering::AcqRel);
                 if last > 0 {
-                    let _ = crate::jail::account_cpu(pjid, now.saturating_sub(last), now);
+                    let _ = account_jail_cpu(prev.aspace_id, pjid, now.saturating_sub(last), now);
                 }
             }
             // SAFETY: IRQs are disabled and `prev` exclusively ran on this CPU until now.

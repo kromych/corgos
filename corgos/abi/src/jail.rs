@@ -9,6 +9,35 @@
 
 #![forbid(unsafe_code)]
 
+/// Personality binding option. The low 32 bits still identify the process.
+pub const ERROR_CARRY: u64 = 1 << 63;
+
+/// FreeBSD returns positive errno with carry set. The common process server
+/// replies in CorgOS/Linux convention even when a socket operation is deferred.
+pub fn carry_result(raw: u64) -> (u64, bool) {
+    let err = raw.wrapping_neg();
+    if !(1..=4095).contains(&err) {
+        return (raw, false);
+    }
+    let value = match err {
+        11 => 35,
+        36 => 63,
+        38 => 78,
+        39 => 66,
+        40 => 62,
+        61 => 87,
+        88..=111 => err - 50, // ENOTSOCK through ECONNREFUSED
+        112 => 64,
+        113 => 65,
+        114 => 37,
+        115 => 36,
+        122 => 69,
+        1..=34 => err,
+        _ => 5,
+    };
+    (value, true)
+}
+
 /// Maximum number of concurrent kernel/POSIX jails (slot 0 = unconfined host).
 pub const MAX_JAILS: usize = 32;
 
@@ -21,6 +50,8 @@ pub const MIN_NET_BURST_BYTES: u64 = 4096;
 /// `SYS_JAIL_CONFIG` sub-operations.
 pub const JAIL_OP_SET: u64 = 0;
 pub const JAIL_OP_STAT: u64 = 1;
+/// Return a single maximum charged byte count. Preserve the original STAT record layout.
+pub const JAIL_OP_PEAK_MEM: u64 = 2;
 
 /// Resource limits configured for a confined Linux jail (`0` = unlimited for each field).
 #[repr(C)]
@@ -580,6 +611,28 @@ impl JailFilterPolicy {
         }
     }
 
+    /// Apply a policy edit without accepting stale counters from userspace.
+    /// Match identical surviving rules once each, even after deletion or reordering.
+    pub fn replace_rules(&mut self, mut next: Self) {
+        next.sanitize();
+        next.egress_allowed = self.egress_allowed;
+        next.egress_denied = self.egress_denied;
+        next.ingress_allowed = self.ingress_allowed;
+        next.ingress_denied = self.ingress_denied;
+        let mut used = [false; MAX_JAIL_FILTER_RULES];
+        for rule in &mut next.rules[..next.rule_count as usize] {
+            rule.hits = 0;
+            for (i, old) in self.rules.iter().take(self.rule_count as usize).enumerate() {
+                if !used[i] && *rule == (JailFilterRule { hits: 0, ..*old }) {
+                    rule.hits = old.hits;
+                    used[i] = true;
+                    break;
+                }
+            }
+        }
+        *self = next;
+    }
+
     #[inline]
     pub const fn total_denied(&self) -> u64 {
         self.egress_denied.saturating_add(self.ingress_denied)
@@ -588,14 +641,27 @@ impl JailFilterPolicy {
     /// Evaluate a live packet/connection against the ordered rule table (first-match-wins,
     /// fail-closed on unknown actions) and update hit/allow/deny counters.
     pub fn evaluate(&mut self, dir: u8, proto: u8, ip_be: u32, port: u16) -> bool {
+        self.evaluate_with_rule(dir, proto, ip_be, port).0
+    }
+
+    /// Return the verdict and the same zero-based rule index shown by jail fw.
+    pub fn evaluate_with_rule(
+        &mut self,
+        dir: u8,
+        proto: u8,
+        ip_be: u32,
+        port: u16,
+    ) -> (bool, Option<usize>) {
+        let mut matched = None;
         let n = (self.rule_count as usize).min(MAX_JAIL_FILTER_RULES);
         let mut verdict = if dir == FILTER_DIR_INGRESS {
             self.default_ingress
         } else {
             self.default_egress
         };
-        for r in &mut self.rules[..n] {
+        for (idx, r) in self.rules[..n].iter_mut().enumerate() {
             if r.matches(dir, proto, ip_be, port) {
+                matched = Some(idx);
                 r.hits = r.hits.saturating_add(1);
                 verdict = r.action;
                 break;
@@ -613,7 +679,7 @@ impl JailFilterPolicy {
         } else {
             self.egress_denied = self.egress_denied.saturating_add(1);
         }
-        allowed
+        (allowed, matched)
     }
 
     /// Pre-check local `bind(local_ip, local_port)` against ingress rules:
@@ -623,30 +689,34 @@ impl JailFilterPolicy {
     ///   rule could possibly admit traffic on `(proto, local_port)`.
     /// - Exact peer-CIDR ingress matching is then enforced on `accept()` / `recvfrom()`.
     pub fn evaluate_bind(&mut self, proto: u8, local_port: u16) -> bool {
+        self.evaluate_bind_with_rule(proto, local_port).0
+    }
+
+    pub fn evaluate_bind_with_rule(&mut self, proto: u8, local_port: u16) -> (bool, Option<usize>) {
         if local_port == 0 {
-            return true;
+            return (true, None);
         }
         let n = (self.rule_count as usize).min(MAX_JAIL_FILTER_RULES);
-        for r in &mut self.rules[..n] {
+        for (index, r) in self.rules[..n].iter_mut().enumerate() {
             let dir_ok = r.direction == FILTER_DIR_ANY || r.direction == FILTER_DIR_INGRESS;
             let proto_ok = r.proto == FILTER_PROTO_ANY || r.proto == proto;
             if dir_ok && proto_ok && port_matches_range(local_port, r.port_min, r.port_max) {
                 if r.action == FILTER_ACTION_ALLOW {
-                    return true;
+                    return (true, None);
                 }
                 if r.prefix_len == 0 {
                     // Explicit wildcard deny for this port precedes any allow rule.
                     r.hits = r.hits.saturating_add(1);
                     self.ingress_denied = self.ingress_denied.saturating_add(1);
-                    return false;
+                    return (false, Some(index));
                 }
             }
         }
         if self.default_ingress == FILTER_ACTION_ALLOW {
-            true
+            (true, None)
         } else {
             self.ingress_denied = self.ingress_denied.saturating_add(1);
-            false
+            (false, None)
         }
     }
 }
@@ -770,6 +840,25 @@ mod tests {
     }
 
     #[test]
+    fn policy_edit_keeps_server_counts_across_reordering_and_duplicates() {
+        let mut fw = JailFilterPolicy::default();
+        let block = JailFilterRule::new(FILTER_ACTION_DENY, FILTER_DIR_INGRESS, FILTER_PROTO_TCP, 0, 0, 81, 81);
+        fw.add_rule(block);
+        let mut edit = fw;
+        edit.rules[0].hits = 999;
+        edit.egress_allowed = 999;
+        edit.add_rule(block);
+        assert_eq!(fw.evaluate_bind_with_rule(FILTER_PROTO_TCP, 81), (false, Some(0)));
+        assert!(fw.evaluate(FILTER_DIR_EGRESS, FILTER_PROTO_TCP, 0, 80));
+        fw.replace_rules(edit);
+        assert_eq!((fw.rules[0].hits, fw.rules[1].hits), (1, 0));
+        assert_eq!((fw.ingress_denied, fw.egress_allowed), (1, 1));
+        edit.rules[0].port_min = 80;
+        fw.replace_rules(edit);
+        assert_eq!((fw.rules[0].hits, fw.rules[1].hits), (0, 1));
+    }
+
+    #[test]
     fn test_jail_filter_cidr_precedence_and_bind() {
         let mut fw = JailFilterPolicy::deny_all();
         let lo = u32::from_be_bytes([127, 0, 0, 1]);
@@ -789,10 +878,10 @@ mod tests {
         assert!(fw.add_rule(JailFilterRule::new(FILTER_ACTION_ALLOW, FILTER_DIR_INGRESS, FILTER_PROTO_TCP, lo, 32, 7103, 7103)));
 
         // Rule 0 takes precedence over Rule 1.
-        assert!(!fw.evaluate(FILTER_DIR_EGRESS, FILTER_PROTO_UDP, gw, 53));
+        assert_eq!(fw.evaluate_with_rule(FILTER_DIR_EGRESS, FILTER_PROTO_UDP, gw, 53), (false, Some(0)));
         assert_eq!(fw.rules[0].hits, 1);
         // Rule 1 matches 10.0.2.3:53 UDP but not TCP.
-        assert!(fw.evaluate(FILTER_DIR_EGRESS, FILTER_PROTO_UDP, dns, 53));
+        assert_eq!(fw.evaluate_with_rule(FILTER_DIR_EGRESS, FILTER_PROTO_UDP, dns, 53), (true, Some(1)));
         assert!(!fw.evaluate(FILTER_DIR_EGRESS, FILTER_PROTO_TCP, dns, 53));
         // Port range checks
         assert!(fw.evaluate(FILTER_DIR_EGRESS, FILTER_PROTO_TCP, pub_ip, 443));

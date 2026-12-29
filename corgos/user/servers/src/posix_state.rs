@@ -34,7 +34,8 @@ use corgos_abi::vm::{
 use corgos_elf_posix::console_lock::IdleWatch;
 use corgos_elf_posix::coredump::CoreFileMapping;
 use corgos_elf_posix::elf_loader::{
-    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_load, relocated_run, Layout, LoadedElfPlan,
+    build_initial_stack_pages_with_creds, extract_interp_path, plan_elf64_exec, relocated_run,
+    ImageAbi, LoadedElfPlan,
 };
 use corgos_elf_posix::jail::{
     is_confined_to_jail, resolve_in_jail_with_symlinks_opt, DEFAULT_LINUX_JAIL_ROOT,
@@ -42,6 +43,7 @@ use corgos_elf_posix::jail::{
 use corgos_elf_posix::linux_abi::*;
 use corgos_elf_posix::pipe;
 use crate::jail_mgr::JailManager;
+use crate::linux_jail::{PollTarget, SocketOptions, SocketWait};
 use crate::{
     serial_ep_for_tty, serial_vt_for_tty, tty_for_vt, NUM_VTS, SLOT_AUDIO_EP, SLOT_GFX_EP,
     SLOT_JAIL_CTRL, SLOT_NET_EP, SLOT_SVC_EP, SLOT_VFS_EP,
@@ -52,6 +54,8 @@ pub const MAX_FDS: usize = 256;
 pub const MAX_PROCS: usize = 256;
 pub const MAX_PIPES: usize = 512;
 pub const MAX_OPEN_FILES: usize = 4096;
+#[path = "file_writes.rs"]
+mod file_writes;
 #[path = "open_file.rs"]
 mod open_file;
 pub use open_file::OpenFileDesc;
@@ -196,18 +200,45 @@ pub fn read_queue_to_shm(
 
 #[derive(Clone, Copy, Default)]
 pub struct SocketMeta {
+    pub options: SocketOptions,
     pub proto: u8,
     pub local_port: u16,
     pub peer_ip: u32,
     pub peer_port: u16,
 }
 
+pub struct GuestWaitOutput {
+    pub aspace: CapId,
+    pub status_va: u64,
+    pub usage_va: u64,
+}
+
+impl GuestWaitOutput {
+    pub fn write(&self, status: i32, cpu_ns: u64) -> bool {
+        corgos_elf_posix::linux_abi::copy_wait_result(
+            self.status_va, self.usage_va, status, cpu_ns, |addr, bytes| {
+                sys::vm_write(self.aspace, addr, bytes) == Ok(bytes.len())
+            },
+        )
+    }
+}
+
 pub struct PendingWaitPid {
     pub target_pid: i32,
     pub options: i32,
     pub reply_cap: CapId,
-    /// When set, write Linux `wstatus` (i32) into `(aspace_cap, status_va)` upon child state change.
-    pub linux_status_out: Option<(CapId, u64)>,
+    pub guest_output: Option<GuestWaitOutput>,
+}
+
+impl PendingWaitPid {
+    /// A failed copyout must leave the child available for a later wait.
+    fn complete(self, child: u32, status: i32, cpu_ns: u64) -> bool {
+        let copied = self.guest_output.is_none_or(|out| out.write(status, cpu_ns));
+        let mut rep = IpcMsg::default();
+        rep.words[0] = if copied { child as u64 } else { (-EFAULT as i64) as u64 };
+        rep.words[1] = status as u64;
+        sys::ipc_reply(self.reply_cap, &rep).is_ok() && copied
+    }
 }
 
 pub enum DeferredIo {
@@ -221,8 +252,9 @@ pub enum DeferredIo {
     NetNtpSync { pid: u32, reply_cap: CapId, req_gen: u64 },
     /// Delayed reply used for jail network bandwidth token-bucket shaping.
     LinuxDelayReply { pid: u32, reply_cap: CapId, wake_ns: u64, ret_val: i64 },
+    LinuxSocket { pid: u32, reply_cap: CapId, op: SocketWait, deadline_ns: u64 },
     /// Blocking `poll()` waiting for socket, pipe, or serial readiness or timeout.
-    PollWait { pid: u32, reply_cap: CapId, shm_cap: CapId, pfds: Vec<PollFd>, deadline_ns: u64 },
+    PollWait { pid: u32, reply_cap: CapId, target: PollTarget, pfds: Vec<PollFd>, deadline_ns: u64 },
 }
 
 fn cancel_dns(owner: u64) {
@@ -244,6 +276,7 @@ impl DeferredIo {
             | DeferredIo::NetDns { pid, .. }
             | DeferredIo::NetNtpSync { pid, .. }
             | DeferredIo::LinuxDelayReply { pid, .. }
+            | DeferredIo::LinuxSocket { pid, .. }
             | DeferredIo::PollWait { pid, .. } => pid,
         }
     }
@@ -258,7 +291,7 @@ impl DeferredIo {
             | DeferredIo::NetSend { reply_cap, shm_cap, .. }
             | DeferredIo::NetRecv { reply_cap, shm_cap, .. }
             | DeferredIo::NetDns { reply_cap, shm_cap, .. }
-            | DeferredIo::PollWait { reply_cap, shm_cap, .. } => {
+            | DeferredIo::PollWait { reply_cap, target: PollTarget::Native(shm_cap), .. } => {
                 if shm_cap != 0 {
                     let _ = sys::cap_delete(shm_cap);
                 }
@@ -266,7 +299,9 @@ impl DeferredIo {
                     let _ = sys::cap_delete(reply_cap);
                 }
             }
-            DeferredIo::NetAccept { reply_cap, .. }
+            DeferredIo::LinuxSocket { reply_cap, .. }
+            | DeferredIo::PollWait { reply_cap, .. }
+            | DeferredIo::NetAccept { reply_cap, .. }
             | DeferredIo::NetConnect { reply_cap, .. }
             | DeferredIo::NetPing { reply_cap, .. }
             | DeferredIo::NetNtpSync { reply_cap, .. }
@@ -322,12 +357,17 @@ pub struct PosixProc {
     pub exe_path: String,
     pub images: PerfImages,
     pub core_files: Vec<CoreFileMapping>,
+    /// Main stack reserved by exec, including untouched demand-zero pages.
+    pub main_stack: core::ops::Range<u64>,
     pub envp: Vec<String>,
     pub umask: u32,
+    pub abi: ImageAbi,
     pub jail_id: u32,
     pub jail_root: Option<String>,
     pub exited: bool,
     pub exit_status: i32,
+    /// CPU of retired guest images and reaped children. No old capabilities retained.
+    pub retired_cpu_ns: u64,
     pub stopped: bool,
     pub stop_sig: i32,
     pub stop_reported: bool,
@@ -351,9 +391,19 @@ pub struct PosixProc {
     pub cap_ids: Vec<u32>,
     pub brk_cur: u64,
     pub mmap_next: u64,
+    pub bsd_signals: corgos_elf_posix::freebsd_abi::SignalMask,
+    pub zero_on_fork: alloc::collections::BTreeSet<u64>,
 }
 
 impl PosixProc {
+    /// Timer ticks and context switches account CPU. The last partial
+    /// quantum of a running thread may not yet be included at sampling time.
+    pub fn wait_cpu_ns(&self) -> u64 {
+        let current = self.aspace_cap.filter(|_| self.jail_id != 0)
+            .and_then(|cap| sys::aspace_jail_cpu_ns(cap).ok()).unwrap_or(0);
+        self.retired_cpu_ns.saturating_add(current)
+    }
+
     pub fn new_on_tty(pid: u32, ppid: u32, cwd: String, tty: u8) -> Self {
         Self::new_with_stdio(pid, ppid, cwd, FdKind::SerialTty(tty))
     }
@@ -388,6 +438,7 @@ impl PosixProc {
             exe_path: String::from("/bin/sh"),
             images: PerfImages::default(),
             core_files: Vec::new(),
+            main_stack: 0..0,
             envp: vec![
                 String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
                 String::from("HOME=/root"),
@@ -397,10 +448,12 @@ impl PosixProc {
                 String::from("TMPDIR=/tmp"),
             ],
             umask: 0o022,
+            abi: ImageAbi::Native,
             jail_id: 0,
             jail_root: None,
             exited: false,
             exit_status: 0,
+            retired_cpu_ns: 0,
             stopped: false,
             stop_sig: 0,
             stop_reported: true,
@@ -418,6 +471,8 @@ impl PosixProc {
             cap_ids: Vec::new(),
             brk_cur: 0x0000_0000_0080_0000,
             mmap_next: 0,
+            bsd_signals: Default::default(),
+            zero_on_fork: alloc::collections::BTreeSet::new(),
         }
     }
 
@@ -462,6 +517,7 @@ pub struct CachedSeg {
 /// `(st_mtime, st_size)`-validated parsed ELF64 load plan cached across `execve` calls.
 pub struct CachedElf {
     pub alignment: u64,
+    pub fixed_main: bool,
     pub mtime: i64,
     pub size: usize,
     pub total_bytes: usize,
@@ -472,7 +528,7 @@ pub struct CachedElf {
     pub phnum: u64,
     pub interp_base: u64,
     pub brk_initial: u64,
-    pub is_foreign_linux: bool,
+    pub abi: ImageAbi,
     pub segs: Vec<CachedSeg>,
 }
 
@@ -545,6 +601,7 @@ impl CachedElf {
             size,
             total_bytes,
             alignment: plan.alignment,
+            fixed_main: plan.fixed_main,
             entry_va: plan.entry_va,
             program_entry_va: plan.program_entry_va,
             phdr_va: plan.phdr_va,
@@ -552,7 +609,7 @@ impl CachedElf {
             phnum: plan.phnum,
             interp_base: plan.interp_base,
             brk_initial: plan.brk_initial,
-            is_foreign_linux: plan.is_foreign_linux,
+            abi: plan.abi,
             segs,
         }
     }
@@ -560,6 +617,7 @@ impl CachedElf {
     fn meta_plan(&self) -> LoadedElfPlan {
         LoadedElfPlan {
             alignment: self.alignment,
+            fixed_main: self.fixed_main,
             entry_va: self.entry_va,
             program_entry_va: self.program_entry_va,
             phdr_va: self.phdr_va,
@@ -567,7 +625,7 @@ impl CachedElf {
             phnum: self.phnum,
             interp_base: self.interp_base,
             brk_initial: self.brk_initial,
-            is_foreign_linux: self.is_foreign_linux,
+            abi: self.abi,
             segments: Vec::new(),
         }
     }
@@ -950,24 +1008,14 @@ impl PosixState {
         }
     }
 
-    pub fn jail_dir_usage(&self, root_path: &str) -> u64 {
-        self.vfs_call(PosixOp::DirUsage, root_path, 0, 0)
-            .ok()
-            .filter(|r| (r.words[0] as i64) >= 0)
-            .map_or(0, |r| r.words[0])
+    pub fn jail_dir_usage(&self, root_path: &str) -> Result<u64, i32> {
+        let rc = self.vfs_call(PosixOp::DirUsage, root_path, 0, 0)?.words[0] as i64;
+        if rc < 0 { Err(rc as i32) } else { Ok(rc as u64) }
     }
 
     pub fn vfs_remove(&mut self, op: PosixOp, path: &str) -> Result<IpcMsg, i32> {
         let plan = self.prepare_removal(path)?;
-        let charge = self.jails.find_by_host_path(path).and_then(|jid| {
-            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
-            if (rep.words[0] as i64) < 0 {
-                return None;
-            }
-            let st = self.read_shm_stat();
-            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
-                .then_some((jid, st.st_size as u64))
-        });
+        let charge = self.removal_charge(path);
         let rep = self.vfs_call(op, path, 0, 0)?;
         if (rep.words[0] as i64) >= 0 {
             self.invalidate_symlink_cache();
@@ -979,30 +1027,24 @@ impl PosixState {
         Ok(rep)
     }
 
-    pub fn account_jail_truncate(&mut self, host_path: &str, new_size: u64) -> Result<(), i32> {
-        let Some(jid) = self.jails.find_by_host_path(host_path) else {
-            return Ok(());
-        };
-        let old_size = self
-            .vfs_call(PosixOp::Stat, host_path, 0, 0)
-            .ok()
-            .filter(|r| (r.words[0] as i64) >= 0)
-            .map_or(0, |_| self.read_shm_stat().st_size.max(0) as u64);
-        if new_size > old_size {
-            if !self.jails.charge_disk(jid, new_size - old_size) {
-                return Err(-EDQUOT);
+    fn removal_charge(&self, path: &str) -> Option<(u32, u64)> {
+        self.jails.find_by_host_path(path).and_then(|jid| {
+            let rep = self.vfs_call(PosixOp::Lstat, path, 0, 0).ok()?;
+            if (rep.words[0] as i64) < 0 {
+                return None;
             }
-        } else if old_size > new_size {
-            self.jails.release_disk(jid, old_size - new_size);
-        }
-        Ok(())
+            let st = self.read_shm_stat();
+            ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1 && st.st_size > 0)
+                .then_some((jid, st.st_size as u64))
+        })
     }
 
     pub fn has_expired_timers(&self, now_ns: u64) -> bool {
         for item in &self.deferred_io {
             match item {
                 DeferredIo::LinuxDelayReply { wake_ns, .. } if now_ns >= *wake_ns => return true,
-                DeferredIo::PollWait { deadline_ns, .. }
+                DeferredIo::LinuxSocket { deadline_ns, .. }
+                | DeferredIo::PollWait { deadline_ns, .. }
                 | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. }
@@ -1036,7 +1078,8 @@ impl PosixState {
                     let rem = wake_ns.saturating_sub(now_ns).max(1_000_000);
                     best = Some(best.map_or(rem, |b| b.min(rem)));
                 }
-                DeferredIo::PollWait { deadline_ns, .. }
+                DeferredIo::LinuxSocket { deadline_ns, .. }
+                | DeferredIo::PollWait { deadline_ns, .. }
                 | DeferredIo::NetPing { deadline_ns, .. }
                 | DeferredIo::NetDns { deadline_ns, .. }
                 | DeferredIo::NetConnect { deadline_ns, .. } if *deadline_ns != u64::MAX => {
@@ -1183,6 +1226,7 @@ impl PosixState {
         }
         let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
         let plan = if rename { self.prepare_removal(path2)? } else { None };
+        let replaced = if rename { self.removal_charge(path2) } else { None };
         self.invalidate_symlink_cache();
         let len1 = self.write_shm_path(path1.as_bytes());
         let len2 = self.write_shm_data(path2.as_bytes());
@@ -1199,6 +1243,9 @@ impl PosixState {
         let rep = crate::ipc_call_resilient(SLOT_VFS_EP, &req).map_err(|_| -EIO)?;
         // A rename between hard links to one inode changes neither path.
         if rename && (rep.words[0] as i64) >= 0 && rep.words[1] == 0 {
+            if let Some((jid, size)) = replaced {
+                self.jails.release_disk(jid, size);
+            }
             open_file::commit(&mut self.open_files, Some(path1), path2, plan);
             for proc in self.procs.values_mut().filter(|p| p.jail_root.is_none()) {
                 open_file::move_path(&mut proc.cwd, path1, path2);
@@ -1380,6 +1427,7 @@ impl PosixState {
         pid: u32,
         host_path: &str,
         jail_root: &str,
+        target_jail_id: u32,
         expected_machine: u16,
     ) -> Result<Arc<CachedElf>, i32> {
         let (mtime, size) = self.stat_file_meta(host_path)?;
@@ -1407,7 +1455,13 @@ impl PosixState {
                 }
                 None => None,
             };
-        let plan = plan_elf64_load(&elf_bytes, interp_bytes.as_deref(), expected_machine)
+        // The default jail ID is also a fallback for host paths. Require the
+        // final resolved executable and its interpreter root to be confined.
+        let in_named_jail = self.jails.get(target_jail_id).is_some_and(|jail| {
+            is_confined_to_jail(&jail.root_path, jail_root)
+                && is_confined_to_jail(jail_root, host_path)
+        });
+        let plan = plan_elf64_exec(&elf_bytes, interp_bytes.as_deref(), expected_machine, in_named_jail)
             .map_err(|_| -EINVAL)?;
         let cached = Arc::new(CachedElf::from_plan(mtime, size, plan));
         let bytes_cost = cached.total_bytes;
@@ -1563,10 +1617,10 @@ impl PosixState {
         } else {
             EM_AARCH64
         };
-        let plan = self.load_or_plan_elf(pid, &cur_host, &jail_root, expected_machine)?;
-        let layout = Layout::random(sys::random_word).aligned(plan.alignment);
-        let slide = |va: u64| layout.slide(va);
+        let plan = self.load_or_plan_elf(pid, &cur_host, &jail_root, target_jail_id, expected_machine)?;
         let mut meta = plan.meta_plan();
+        let layout = meta.layout(sys::random_word);
+        let slide = |va: u64| layout.slide(va);
         meta.entry_va += slide(meta.entry_va);
         meta.program_entry_va += slide(meta.program_entry_va);
         meta.phdr_va += slide(meta.phdr_va);
@@ -1587,7 +1641,7 @@ impl PosixState {
         let _ = sys::aspace_set_name(aspace, &cur_virt);
         let (images, core_files) = plan.debug_images(layout);
         let _ = sys::aspace_set_images(aspace, &images);
-        if plan.is_foreign_linux {
+        if plan.abi.confined() {
             if existing_jid == 0 && !self.jails.inc_proc(target_jail_id) {
                 let _ = sys::cap_delete(aspace);
                 return Err(-EAGAIN);
@@ -1600,7 +1654,7 @@ impl PosixState {
                 return Err(-ENOMEM);
             }
         }
-        let stack_pages = if plan.is_foreign_linux {
+        let stack_pages = if plan.abi.confined() {
             let mem_lim = self
                 .jails
                 .get(target_jail_id)
@@ -1619,6 +1673,7 @@ impl PosixState {
         } else {
             layout.stack
         };
+        let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
 
         // Map each segment demand-zero RW (`CAP_NULL`), populate non-zero runs via `vm_write`, then apply W^X perms.
         let map_res: Result<u64, i32> = (|| {
@@ -1664,7 +1719,8 @@ impl PosixState {
             sys::random_bytes(&mut seed);
             let str_bytes: usize = cur_args.iter().map(|s| s.len() + 1).sum::<usize>()
                 + envs.iter().map(|s| s.len() + 1).sum::<usize>()
-                + (cur_args.len() + envs.len() + 48) * 8;
+                + cur_virt.len() + 1
+                + (cur_args.len() + envs.len() + 52) * 8;
             let init_stack_pages = str_bytes.div_ceil(PAGE_SIZE).clamp(4, 256).min(stack_pages);
             let proc_creds = self.proc_creds(pid);
             let (top_pages, init_sp) = build_initial_stack_pages_with_creds(
@@ -1674,9 +1730,12 @@ impl PosixState {
                 envs,
                 &meta,
                 seed,
-                proc_creds,
+                corgos_elf_posix::elf_loader::ExecIdentity {
+                    creds: proc_creds,
+                    path: Some(&cur_virt),
+                    stack_pages,
+                },
             );
-            let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
                 aspace,
                 CAP_NULL,
@@ -1703,7 +1762,7 @@ impl PosixState {
                         "[oom] pid={pid} exe={cur_virt} execve memory map failed (-ENOMEM, jail={target_jail_id})"
                     );
                 }
-                if plan.is_foreign_linux && existing_jid == 0 {
+                if plan.abi.confined() && existing_jid == 0 {
                     self.jails.dec_proc(target_jail_id);
                 }
                 let _ = sys::cap_delete(aspace);
@@ -1714,8 +1773,12 @@ impl PosixState {
         // Bind capabilities/personality and spawn the new thread before mutating `proc`,
         // so OOM or thread exhaustion leaves the caller intact and leaks no address spaces.
         let spawn_res: Result<u32, i32> = (|| {
-            if plan.is_foreign_linux {
-                sys::personality_bind(aspace, self.linux_ep, pid as u64).map_err(|_| -ENOMEM)?;
+            if plan.abi.confined() {
+                let mut badge = pid as u64;
+                if plan.abi == ImageAbi::FreeBsd {
+                    badge |= corgos_abi::jail::ERROR_CARRY;
+                }
+                sys::personality_bind(aspace, self.linux_ep, badge).map_err(|_| -ENOMEM)?;
             } else {
                 let _ = sys::fault_bind(aspace, self.linux_ep, pid as u64);
                 let badged_ep =
@@ -1733,8 +1796,9 @@ impl PosixState {
             let target_cpu = pick_user_cpu(pid, self.cpu_count);
             // Native CorgOS ELF binaries enter a Rust `extern "C" fn _start(arg0)` directly,
             // which on x86-64 System V ABI assumes `rsp % 16 == 8` (as after a `call` instruction).
+            // FreeBSD amd64 likewise receives the argument vector in RDI with rsp % 16 == 8.
             // Foreign Linux ELF binaries enter crt0 assembly expecting `rsp == init_sp` (`rsp % 16 == 0`).
-            let spawn_sp = if !plan.is_foreign_linux && cfg!(target_arch = "x86_64") {
+            let spawn_sp = if plan.abi != ImageAbi::Linux && cfg!(target_arch = "x86_64") {
                 init_sp - 8
             } else {
                 init_sp
@@ -1745,7 +1809,7 @@ impl PosixState {
         let tid = match spawn_res {
             Ok(tid) => tid,
             Err(e) => {
-                if plan.is_foreign_linux && existing_jid == 0 {
+                if plan.abi.confined() && existing_jid == 0 {
                     self.jails.dec_proc(target_jail_id);
                 }
                 let _ = sys::cap_delete(aspace);
@@ -1753,7 +1817,9 @@ impl PosixState {
             }
         };
 
-        if plan.is_foreign_linux {
+        // No outstanding reply may copy into an address space being replaced by exec.
+        self.cancel_deferred_io(pid);
+        if plan.abi.confined() {
             self.close_private_fds(pid);
         }
         self.release_display(pid);
@@ -1774,16 +1840,23 @@ impl PosixState {
             proc.fg_pid = 0;
             proc.exe_path = cur_virt;
             proc.idle_watch = IdleWatch::default();
+            proc.abi = plan.abi;
             proc.images = images;
             proc.core_files = core_files;
+            proc.main_stack = stack_bottom..stack_top;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
             // A legacy child can exec before the parent's ForkBind arrives.
             proc.fork_pending = false;
+            proc.retired_cpu_ns = proc.wait_cpu_ns();
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
+                // Deferred wait outputs belong to the replaced image.
+                for waiter in proc.waiters.drain(..) {
+                    let _ = sys::cap_delete(waiter.reply_cap);
+                }
                 let _ = sys::cap_delete(old_as);
             }
-            if plan.is_foreign_linux {
+            if plan.abi.confined() {
                 if proc.jail_root.is_none() {
                     proc.cwd = String::from("/"); // Virtual jail root on initial entry into jail
                 }
@@ -1791,6 +1864,7 @@ impl PosixState {
                 proc.jail_root = Some(jail_root);
                 proc.brk_cur = meta.brk_initial;
                 proc.mmap_next = layout.mmap;
+                proc.zero_on_fork.clear();
             }
             // The image is now live. A failed lookup, fork or rejected
             // sudo never reaches this point. Do not inspect argv or envp.
@@ -1812,7 +1886,7 @@ impl PosixState {
         for k in to_close {
             self.close_fd_kind(k);
         }
-        if plan.is_foreign_linux {
+        if plan.abi.confined() {
             self.threads.retain(|_, m| m.pid != pid);
             self.threads.insert(
                 tid,
@@ -2479,157 +2553,6 @@ impl PosixState {
         n as i64
     }
 
-    /// Streaming zero-allocation `VfsFile` write directly from `client_shm` into `vfsd`'s `shm_data`.
-    pub fn vfs_file_write_from_shm(&mut self, fid: u32, client_shm: CapId, len: usize) -> i64 {
-        let n = len.min(IPC_SHM_MAX);
-        let is_unlinked = self
-            .open_files
-            .get(&fid)
-            .is_some_and(|f| f.unlinked_data.is_some());
-        if is_unlinked {
-            let data = self.read_client_bytes(client_shm, n);
-            return self.vfs_file_write(fid, None, &data);
-        }
-        let (path, mut off, flags, media_id) = match self.open_files.get(&fid) {
-            None => return -EBADF as i64,
-            Some(f) => {
-                let acc = f.flags & 3;
-                if acc != O_WRONLY && acc != O_RDWR {
-                    return -EBADF as i64;
-                }
-                (f.path.clone(), f.offset, f.flags, f.media_id)
-            }
-        };
-        let mut old_size = 0u64;
-        let check_stat = (flags & O_APPEND) != 0
-            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
-                self.jails
-                    .get(jid)
-                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
-            });
-        if check_stat {
-            old_size = match self.vfs_file_stat(fid) {
-                Ok(st) => st.st_size.max(0) as u64,
-                Err(e) => return e as i64,
-            };
-            if (flags & O_APPEND) != 0 {
-                off = old_size as usize;
-            }
-        }
-        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
-            let new_end = (off as u64).saturating_add(n as u64);
-            let growth = new_end.saturating_sub(old_size);
-            if growth > 0 {
-                if !self.jails.charge_disk(jid, growth) {
-                    return -EDQUOT as i64;
-                }
-                Some((jid, growth))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        // Direct SHM passthrough: forward `client_shm` straight to `vfsd` when provided.
-        let target_shm = if client_shm != 0 { client_shm } else { self.shm_data };
-        match self.vfs_call_with_shm(PosixOp::Write, &path, off as u64, n as u64, media_id, target_shm) {
-            Ok(r) if (r.words[0] as i64) >= 0 => {
-                let written = r.words[0] as usize;
-                if let Some(f) = self.open_files.get_mut(&fid) {
-                    f.offset = off + written;
-                }
-                written as i64
-            }
-            Ok(r) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                r.words[0] as i64
-            }
-            Err(e) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                e as i64
-            }
-        }
-    }
-
-    pub fn vfs_file_write(
-        &mut self,
-        fid: u32,
-        explicit_off: Option<usize>,
-        data: &[u8],
-    ) -> i64 {
-        let (path, mut off, flags, media_id) = match self.open_files.get_mut(&fid) {
-            None => return -EBADF as i64,
-            Some(f) => {
-                let acc = f.flags & 3;
-                if acc != O_WRONLY && acc != O_RDWR {
-                    return -EBADF as i64;
-                }
-                if let Some(ref buf) = f.unlinked_data {
-                    return buf.write(&mut f.offset, explicit_off, f.flags, data);
-                }
-                (f.path.clone(), explicit_off.unwrap_or(f.offset), f.flags, f.media_id)
-            }
-        };
-        let mut old_size = 0u64;
-        let check_stat = (explicit_off.is_none() && (flags & O_APPEND) != 0)
-            || self.jails.find_by_host_path(&path).is_some_and(|jid| {
-                self.jails
-                    .get(jid)
-                    .is_some_and(|j| j.limits.max_disk_bytes > 0)
-            });
-        if check_stat {
-            old_size = match self.vfs_file_stat(fid) {
-                Ok(st) => st.st_size.max(0) as u64,
-                Err(e) => return e as i64,
-            };
-            if explicit_off.is_none() && (flags & O_APPEND) != 0 {
-                off = old_size as usize;
-            }
-        }
-        let charged = if let Some(jid) = self.jails.find_by_host_path(&path) {
-            let new_end = (off as u64).saturating_add(data.len() as u64);
-            let growth = new_end.saturating_sub(old_size);
-            if growth > 0 {
-                if !self.jails.charge_disk(jid, growth) {
-                    return -EDQUOT as i64;
-                }
-                Some((jid, growth))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let n = self.write_shm_data(data);
-        match self.vfs_call_owned(PosixOp::Write, &path, off as u64, n as u64, media_id) {
-            Ok(r) if (r.words[0] as i64) >= 0 => {
-                let written = r.words[0] as usize;
-                if explicit_off.is_none() {
-                    if let Some(f) = self.open_files.get_mut(&fid) {
-                        f.offset = off + written;
-                    }
-                }
-                written as i64
-            }
-            Ok(r) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                r.words[0] as i64
-            }
-            Err(e) => {
-                if let Some((jid, g)) = charged {
-                    self.jails.release_disk(jid, g);
-                }
-                e as i64
-            }
-        }
-    }
-
     /// Changing the mount under an open path would redirect its descriptor.
     pub fn mount_busy(&self, target: &str) -> bool {
         let beneath = |p: &str| {
@@ -2719,11 +2642,43 @@ impl PosixState {
                 (f.path.clone(), f.media_id)
             }
         };
-        if let Err(e) = self.account_jail_truncate(&path, new_size) {
-            return e as i64;
-        }
-        self.vfs_call_owned(PosixOp::Truncate, &path, new_size, 0, media_id)
+        self.vfs_truncate(&path, new_size, media_id)
             .map_or(-EIO as i64, |r| r.words[0] as i64)
+    }
+
+    fn cancel_deferred_io(&mut self, target_pid: u32) {
+        if self.deferred_io.is_empty() { return; }
+        // Cancel deferred I/O owned by `target_pid` and release held reply/SHM caps.
+        let mut kept_io = Vec::with_capacity(self.deferred_io.len());
+        for item in self.deferred_io.drain(..) {
+            if item.owner_pid() == target_pid {
+                item.discard_caps();
+            } else {
+                kept_io.push(item);
+            }
+        }
+        self.deferred_io = kept_io;
+    }
+
+    /// Interrupt displaced socket waits before netd can recycle a socket number.
+    fn cancel_closed_socket_waits(&mut self, sid: u32) {
+        let mut i = 0;
+        while i < self.deferred_io.len() {
+            match &self.deferred_io[i] {
+                DeferredIo::LinuxSocket { pid, op, reply_cap, .. }
+                    if op.sid == sid && !op.valid(self, *pid) =>
+                {
+                    let mut reply = IpcMsg::default();
+                    reply.words[0] = (-EBADF as i64) as u64;
+                    let _ = sys::ipc_reply(*reply_cap, &reply);
+                    self.deferred_io.swap_remove(i);
+                    continue;
+                }
+                DeferredIo::PollWait { .. } => self.pipe_poll_pending = true,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     pub fn close_net_socket(&self, sid: u32) {
@@ -2767,6 +2722,7 @@ impl PosixState {
                 }
             }
             FdKind::Socket(sid) => {
+                self.cancel_closed_socket_waits(sid);
                 let rem = if let Some(c) = self.socket_refs.get_mut(&sid) {
                     if *c > 1 {
                         *c -= 1;
@@ -2850,6 +2806,7 @@ impl PosixState {
                 Some(p) => {
                     let was_alive = !p.exited;
                     let jid = p.jail_id;
+                    p.retired_cpu_ns = p.wait_cpu_ns();
                     let as_cap = p.aspace_cap.take();
                     let fds = core::mem::take(&mut p.fds);
                     let waiters = core::mem::take(&mut p.waiters);
@@ -2881,16 +2838,7 @@ impl PosixState {
             let _ = sys::cap_delete(as_cap);
         }
 
-        // Cancel deferred I/O owned by `target_pid` and release held reply/SHM caps.
-        let mut kept_io = Vec::with_capacity(self.deferred_io.len());
-        for item in self.deferred_io.drain(..) {
-            if item.owner_pid() == target_pid {
-                item.discard_caps();
-            } else {
-                kept_io.push(item);
-            }
-        }
-        self.deferred_io = kept_io;
+        self.cancel_deferred_io(target_pid);
 
         // Cancel blocked pipe reads owned by `target_pid`.
         for pipe in self.pipes.values_mut() {
@@ -3029,6 +2977,11 @@ impl PosixState {
         }
         if sig == 0 {
             return 0;
+        }
+        if let Some(p) = self.procs.get_mut(&target_pid) {
+            if p.abi == ImageAbi::FreeBsd && p.bsd_signals.defer(sig) {
+                return 0;
+            }
         }
         if sig == SIGSTOP || sig == SIGTSTP {
             if target_pid <= 1 {
@@ -3244,8 +3197,8 @@ impl PosixState {
     /// Wake a parent `waitpid`/`wait4` waiter registered with `WUNTRACED` or `WCONTINUED`
     /// when `child_pid` stops (`SIGSTOP`/`SIGTSTP`) or resumes (`SIGCONT`).
     pub fn notify_parent_state_change(&mut self, child_pid: u32, status: i32, is_cont: bool) {
-        let ppid = match self.procs.get(&child_pid) {
-            Some(p) => p.ppid,
+        let (ppid, cpu_ns) = match self.procs.get(&child_pid) {
+            Some(p) => (p.ppid, p.wait_cpu_ns()),
             None => return,
         };
         let req_flag = if is_cont { WCONTINUED } else { WUNTRACED };
@@ -3255,17 +3208,7 @@ impl PosixState {
                 (w.target_pid == -1 || w.target_pid == child_pid as i32)
                     && (w.options & req_flag) != 0
             }) {
-                let waiter = parent.waiters.remove(pos);
-                if let Some((aspace, st_va)) = waiter.linux_status_out {
-                    if aspace != 0 && st_va != 0 {
-                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
-                    }
-                }
-                let mut rep = IpcMsg::default();
-                rep.words[0] = child_pid as u64;
-                rep.words[1] = status as u64;
-                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
-                true
+                parent.waiters.remove(pos).complete(child_pid, status, cpu_ns)
             } else {
                 false
             }
@@ -3332,8 +3275,8 @@ impl PosixState {
     }
 
     pub fn notify_parent_exit(&mut self, child_pid: u32, status: i32) {
-        let ppid = match self.procs.get(&child_pid) {
-            Some(p) => p.ppid,
+        let (ppid, cpu_ns) = match self.procs.get(&child_pid) {
+            Some(p) => (p.ppid, p.wait_cpu_ns()),
             None => return,
         };
         let mut wake_sigchld_pipe = false;
@@ -3344,16 +3287,10 @@ impl PosixState {
                 .iter()
                 .position(|w| w.target_pid == -1 || w.target_pid == child_pid as i32)
             {
-                let waiter = parent.waiters.remove(pos);
-                if let Some((aspace, st_va)) = waiter.linux_status_out {
-                    if aspace != 0 && st_va != 0 {
-                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
-                    }
+                if !parent.waiters.remove(pos).complete(child_pid, status, cpu_ns) {
+                    return;
                 }
-                let mut rep = IpcMsg::default();
-                rep.words[0] = child_pid as u64;
-                rep.words[1] = status as u64;
-                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
+                parent.retired_cpu_ns = parent.retired_cpu_ns.saturating_add(cpu_ns);
                 if let Some(old_proc) = self.procs.remove(&child_pid) {
                     if let Some(as_cap) = old_proc.aspace_cap {
                         let _ = sys::cap_delete(as_cap);
@@ -3527,6 +3464,7 @@ impl PosixState {
                                 continue;
                             }
                             let meta = SocketMeta {
+                                options: Default::default(),
                                 proto: corgos_abi::jail::FILTER_PROTO_TCP,
                                 local_port,
                                 peer_ip,
@@ -3572,6 +3510,13 @@ impl PosixState {
                             r.words[0] = (-EIO as i64) as u64;
                             let _ = sys::ipc_reply(reply_cap, &r);
                         }
+                    }
+                }
+                DeferredIo::LinuxSocket { pid, reply_cap, deadline_ns, op } => {
+                    if do_net || now_ns >= deadline_ns {
+                        op.retry(self, pid, reply_cap, deadline_ns, now_ns);
+                    } else {
+                        self.deferred_io.push(DeferredIo::LinuxSocket { pid, reply_cap, deadline_ns, op });
                     }
                 }
                 item @ DeferredIo::NetConnect { sid, reply_cap, deadline_ns, .. } => {
@@ -3781,7 +3726,7 @@ impl PosixState {
                 DeferredIo::PollWait {
                     pid,
                     reply_cap,
-                    shm_cap,
+                    target,
                     mut pfds,
                     deadline_ns,
                 } => {
@@ -3792,25 +3737,14 @@ impl PosixState {
                         0
                     };
                     if ready > 0 || expired {
-                        // SAFETY: `PollFd` is `#[repr(C)]` POD with no uninitialized padding bytes.
-                        let out_bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                pfds.as_ptr() as *const u8,
-                                pfds.len() * core::mem::size_of::<PollFd>(),
-                            )
-                        };
-                        self.write_client_bytes(shm_cap, out_bytes);
-                        if shm_cap != 0 {
-                            let _ = sys::cap_delete(shm_cap);
-                        }
                         let mut r = IpcMsg::default();
-                        r.words[0] = ready as u64;
+                        r.words[0] = target.complete(self, &pfds, ready) as u64;
                         let _ = sys::ipc_reply(reply_cap, &r);
                     } else {
                         self.deferred_io.push(DeferredIo::PollWait {
                             pid,
                             reply_cap,
-                            shm_cap,
+                            target,
                             pfds,
                             deadline_ns,
                         });
@@ -4008,6 +3942,10 @@ impl PosixState {
         raw: &str,
         follow_final: bool,
     ) -> Result<(String, String), i32> {
+        // Descriptor-based AT_EMPTY_PATH calls are handled before lookup.
+        if raw.is_empty() {
+            return Err(-ENOENT);
+        }
         let (jail_root, base_virt) = match self.procs.get(&pid) {
             Some(p) => {
                 let jr = String::from(p.jail_root.as_deref().unwrap_or(DEFAULT_LINUX_JAIL_ROOT));

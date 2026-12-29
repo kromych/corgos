@@ -664,7 +664,11 @@ fn render_net_box(state: &BtopState, screen: &mut ScreenBuf, rect: Rect, pal: Th
     let net_opt = state.metrics.nets.get(state.selected_iface);
     let title_l = if let Some(n) = net_opt {
         let st_lbl = if n.up { "UP" } else { "DN" };
-        format!(" 3 net [{} {} {}] ", n.name, n.cidr, st_lbl)
+        if state.hide_net_addresses {
+            format!(" 3 net [{} {}] ", n.name, st_lbl)
+        } else {
+            format!(" 3 net [{} {} {}] ", n.name, n.cidr, st_lbl)
+        }
     } else {
         String::from(" 3 net [no nic] ")
     };
@@ -680,7 +684,7 @@ fn render_net_box(state: &BtopState, screen: &mut ScreenBuf, rect: Rect, pal: Th
         return;
     };
 
-    let info_rows = if inner.h >= 6 { 3 } else { 2 };
+    let info_rows = if inner.h >= 6 && !state.hide_net_addresses { 3 } else { 2 };
     let graph_h = inner.h.saturating_sub(info_rows);
     let mut y = inner.y;
 
@@ -736,7 +740,7 @@ fn render_net_box(state: &BtopState, screen: &mut ScreenBuf, rect: Rect, pal: Th
         y += 1;
     }
 
-    if y < inner.y + inner.h {
+    if !state.hide_net_addresses && y < inner.y + inner.h {
         let meta = format!(
             "MAC {} GW {} pkts:{}/{}",
             net.mac, net.gateway, fmt_count(net.rx_pkts), fmt_count(net.tx_pkts)
@@ -1045,6 +1049,33 @@ mod tests {
             let delta = diff_to_ansi(Some(&s1), &s2);
             assert!(delta.len() < full.len());
             assert!(!delta.contains("\x1b[2J") && !delta.contains(['\n', '\r']));
+        }
+    }
+
+    #[test]
+    fn private_network_panel_keeps_interface_and_rates_across_resize_and_switch() {
+        let mut st = BtopState::new(2);
+        st.ingest(make_sample(1, 100, 100, 100, 0));
+        st.ingest(make_sample(2, 300, 1_000_100, 250_100, 0));
+        let mut screen = ScreenBuf::new(213, 60);
+        render_frame(&mut st, &mut screen);
+        let normal = diff_to_ansi(None, &screen);
+        assert!(normal.contains("wlan0 192.168.1.23/24 UP"));
+        assert!(normal.contains("MAC 9c:b6:d0:90:8d:9b GW 192.168.1.1"));
+
+        st.hide_net_addresses = true;
+        for (w, h) in [(93, 27), (80, 24), (213, 60)] {
+            for name in ["wlan0", "lo"] {
+                let mut screen = ScreenBuf::new(w, h);
+                render_frame(&mut st, &mut screen);
+                let text = diff_to_ansi(None, &screen);
+                assert!(text.contains(&format!("3 net [{name} UP]")));
+                assert!(text.contains("RX ") && text.contains("TX "));
+                for s in ["192.168.", "127.0.", "9c:b6:", "00:00:00:00", "MAC ", " GW "] {
+                    assert!(!text.contains(s));
+                }
+                st.handle_key(BtopKey::Char(b'n'));
+            }
         }
     }
 

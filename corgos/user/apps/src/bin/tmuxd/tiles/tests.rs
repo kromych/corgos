@@ -1,4 +1,4 @@
-use super::Tiles;
+use super::{Grid, Tiles};
 use corgos_abi::fbcon::FbVtSet;
 use corgos_abi::fbcon_glyphs::{glyph_to_unicode, unicode_to_glyph, FbCell};
 
@@ -10,7 +10,7 @@ fn with_grid(check: fn(&mut Tiles<'_>, &mut FbVtSet)) {
         .spawn(move || {
             let mut bank = FbVtSet::const_unconfigured();
             let mut tiles = Tiles::new(&mut bank);
-            assert!(tiles.configure(true, 164, 50));
+            assert!(tiles.configure(Grid::Four, 164, 50));
             assert_eq!(tiles.size(), Some((81, 24)));
             let mut screen = FbVtSet::const_empty();
             screen.reset(164, 50);
@@ -95,7 +95,7 @@ fn live_windows_page_by_focus_and_survive_reattach() {
         assert!(row(screen, 0, 0).contains("[work:7]"));
         assert!(row(screen, 82, 1).trim().is_empty());
         screen.reset(164, 50);
-        assert!(!tiles.configure(true, 164, 50));
+        assert!(!tiles.configure(Grid::Four, 164, 50));
         tiles.invalidate();
         assert!(tiles.dirty);
         draw(screen, tiles.render("work", 7, windows));
@@ -106,11 +106,60 @@ fn live_windows_page_by_focus_and_survive_reattach() {
         tiles.feed(7, b"m");
         draw(screen, tiles.render("work", 7, windows));
         assert_eq!(screen.cell_info(0, 1).0, b'm');
-        tiles.configure(true, 20, 4);
+        tiles.configure(Grid::Four, 20, 4);
         assert_eq!(tiles.size(), None);
-        assert!(tiles.configure(true, 120, 40));
+        assert!(tiles.configure(Grid::Four, 120, 40));
         assert_eq!(tiles.size(), Some((59, 19)));
-        tiles.configure(false, 164, 50);
+        tiles.configure(Grid::Off, 164, 50);
         assert_eq!(tiles.size(), None);
+    });
+}
+
+#[test]
+fn wide_grid_pages_by_six_preserves_borders_and_clips_the_last_cell() {
+    with_grid(|tiles, screen| {
+        // The same pane dimensions as 164x50 in the 2x2 layout still
+        // require reconfiguration, including two additional diff buffers.
+        assert!(tiles.configure(Grid::Six, 246, 50));
+        assert_eq!(tiles.size(), Some((81, 24)));
+        screen.reset(246, 50);
+        let mut windows = [true; 8];
+        for id in 0..8 {
+            tiles.feed(id, &[b'0' + id as u8]);
+        }
+        draw(screen, tiles.render("kernels", 5, windows));
+        for slot in 0..6 {
+            let (x, y) = (slot % 3 * 82, slot / 3 * 25);
+            assert_eq!(screen.cell_info(x, y + 1).0, b'0' + slot as u8);
+        }
+        assert!(row(screen, 164, 25).contains("[kernels:5]   active"));
+        assert_eq!(screen.cursor(), (165, 26));
+        for x in [81, 163] {
+            for y in 0..50 {
+                assert_eq!(glyph_to_unicode(screen.cell_at(x, y).glyph()), '│');
+            }
+        }
+        tiles.feed(7, b"hidden");
+        assert!(!tiles.dirty);
+        tiles.feed(5, b"\x1b[999;999H!");
+        draw(screen, tiles.render("kernels", 5, windows));
+        assert_eq!(screen.cell_info(244, 49).0, b'!');
+        assert_eq!(screen.cell_info(245, 49).0, b' ');
+        assert!(tiles.render("kernels", 5, windows).is_empty());
+
+        draw(screen, tiles.render("kernels", 7, windows));
+        assert!(row(screen, 82, 1).starts_with("7hidden"));
+        assert!(row(screen, 164, 26).trim().is_empty());
+        windows[1] = false;
+        windows[2] = false;
+        draw(screen, tiles.render("kernels", 7, windows));
+        assert!(row(screen, 164, 26).starts_with("7hidden"));
+        assert!(!tiles.configure(Grid::Six, 98, 50));
+        assert_eq!(tiles.size(), None);
+        assert!(!tiles.configure(Grid::Six, 99, 15));
+        assert!(tiles.configure(Grid::Six, 99, 16));
+        assert_eq!(tiles.size(), Some((32, 7)));
+        assert!(tiles.configure(Grid::Six, u16::MAX, u16::MAX));
+        assert_eq!(tiles.size(), Some((105, 59)));
     });
 }

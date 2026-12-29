@@ -457,6 +457,7 @@ fn test_links_symlinks_rmdir_truncate_chmod_and_reclamation() {
 
     // Hard link keeps blocks alive until both links are unlinked.
     fs.create_hard_link("/d/a.txt", "/d/b.txt").unwrap();
+    assert_eq!(fs.dir_usage_bytes("/d"), Ok(8192));
     assert_eq!(fs.stat_path("/d/a.txt").unwrap().st_nlink, 2);
     fs.unlink("/d/a.txt").unwrap();
     assert_eq!(fs.stat_path("/d/b.txt").unwrap().st_nlink, 1);
@@ -472,6 +473,7 @@ fn test_links_symlinks_rmdir_truncate_chmod_and_reclamation() {
     fs.chmod("/d/b.txt", 0o755).unwrap();
     assert_eq!(fs.stat_path("/d/b.txt").unwrap().st_mode & 0o777, 0o755);
     fs.truncate_to("/d/b.txt", 100).unwrap();
+    assert_eq!(fs.dir_usage_bytes("/d"), Ok(100));
     assert_eq!(fs.stat_path("/d/b.txt").unwrap().st_size, 100);
 
     // rmdir must reject non-empty directory with -ENOTEMPTY

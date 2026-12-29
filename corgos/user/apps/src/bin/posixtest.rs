@@ -1271,6 +1271,11 @@ fn test_foreign_linux_elf64_personality() {
     posix::jail_set_limits("linux", &corgos_abi::jail::JailRlimits::UNLIMITED)
         .expect("restore linux jail limits");
 
+    let (wc, wo) = capture_exec_stdout("/linux/bin/linux_elf_probe", &["linux_elf_probe", "--test-socket-waits"]);
+    assert_eq!(wc, 0, "socket waits probe failed: code={wc}, out={wo}");
+    assert_eq!(wo.trim(), "SOCKET_WAITS_OK");
+    pprintln!("[linux-jail] TCP/UDP waits, timeouts, cancellation, peer close and reconnect passed");
+
     // 7e. Per-jail traffic filtering (default-deny egress/ingress, CIDR + port ACLs, ingress drop)
     let lo_ip = u32::from_be_bytes([127, 0, 0, 1]);
     let net10_ip = u32::from_be_bytes([10, 0, 2, 0]);

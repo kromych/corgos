@@ -365,7 +365,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                         target_pid: target,
                         options,
                         reply_cap,
-                        linux_status_out: None,
+                        guest_output: None,
                     });
                     deferred = true;
                 }
@@ -542,8 +542,19 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
                     })
                 {
                     Err(e) => Err(e),
-                    Ok(eff_path) => match st.vfs_call_owned(
-                        PosixOp::Open,
+                    Ok(eff_path) if eff_path == "/proc/jails" => {
+                        if !st.is_host_root(pid) || flags & (3 | O_TRUNC | O_CREAT | O_APPEND) != O_RDONLY {
+                            Err(-EACCES)
+                        } else if flags & O_DIRECTORY != 0 {
+                            Err(-ENOTDIR)
+                        } else {
+                            Ok(FdKind::VirtualFile {
+                                content: st.jails.snapshot().into_bytes(),
+                                offset: 0,
+                            })
+                        }
+                    }
+                    Ok(eff_path) => match st.vfs_open_accounted(
                         &eff_path,
                         flags as u64,
                         eff_mode as u64,
@@ -857,6 +868,8 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
             }
             let result = if matches!(op, PosixOp::Unlink | PosixOp::Rmdir) {
                 st.native_descriptor_path(pid, &norm, false).and_then(|path| st.vfs_remove(op, &path))
+            } else if op == PosixOp::Truncate {
+                st.native_descriptor_path(pid, &norm, true).and_then(|path| st.vfs_truncate(&path, w1, 0))
             } else {
                 st.vfs_call_owned(op, &norm, w1, w2, w3)
             };
@@ -1026,7 +1039,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 st.deferred_io.push(DeferredIo::PollWait {
                     pid,
                     reply_cap,
-                    shm_cap: shm0,
+                    target: corgos_servers::linux_jail::PollTarget::Native(shm0),
                     pfds,
                     deadline_ns,
                 });
@@ -1171,7 +1184,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
             match corgos_servers::ipc_call_resilient(SLOT_NET_EP, &req) {
                 Ok(r) if (r.words[0] as i64) > 0 => {
                     let sid = r.words[0] as u32;
-                    let meta = SocketMeta { proto, local_port: 0, peer_ip: 0, peer_port: 0 };
+                    let meta = SocketMeta { proto, ..Default::default() };
                     reply.words[0] = st.install_socket(pid, sid, meta, false) as u64;
                 }
                 Ok(r) => reply.words[0] = r.words[0],
@@ -1205,6 +1218,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                 return (reply, false, false);
             }
             let meta = st.socket_meta.get(&sid).copied().unwrap_or(SocketMeta {
+                options: Default::default(),
                 proto: FILTER_PROTO_TCP,
                 local_port: 0,
                 peer_ip: 0,
@@ -1252,6 +1266,7 @@ fn handle_vfs_poll_net_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: Cap
                         deferred = true;
                     } else {
                         let meta = SocketMeta {
+                            options: Default::default(),
                             proto: FILTER_PROTO_TCP,
                             local_port: meta.local_port,
                             peer_ip,
@@ -1482,8 +1497,9 @@ fn handle_jail_ops(
             let mut strs = raw[lim_sz..].split(|&b| b == 0);
             let name = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
             let root = core::str::from_utf8(strs.next().unwrap_or(&[])).unwrap_or("");
-            let disk_used = st.jail_dir_usage(root);
-            reply.words[0] = match st.jails.create(name, root, limits, disk_used, sys::clock_ns()) {
+            let result = st.jail_dir_usage(root).and_then(|used|
+                st.jails.create(name, root, limits, used, sys::clock_ns()));
+            reply.words[0] = match result {
                 Ok(id) => id as u64,
                 Err(e) => (e as i64) as u64,
             };
@@ -1506,10 +1522,20 @@ fn handle_jail_ops(
                 .jails
                 .find_by_name(name)
                 .and_then(|id| st.jails.get(id).map(|j| j.root_path.clone()))
-                .map(|r| st.jail_dir_usage(&r));
-            reply.words[0] = match st.jails.set_limits(name, limits, disk_opt, sys::clock_ns()) {
+                .map(|r| st.jail_dir_usage(&r))
+                .transpose();
+            reply.words[0] = match disk_opt.and_then(|disk|
+                st.jails.set_limits(name, limits, disk, sys::clock_ns())) {
                 Ok(id) => id as u64,
                 Err(e) => (e as i64) as u64,
+            };
+        }
+        x if x == PosixOp::JailInspect as u64 => {
+            let raw = st.read_client_bytes(shm0, (msg.words[0] as usize).min(33));
+            let name = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+            reply.words[0] = match st.inspect_jail(pid, name) {
+                Ok(report) => st.write_client_bytes(shm0, report.as_bytes()) as u64,
+                Err(err) => err as i64 as u64,
             };
         }
         x if x == PosixOp::JailStat as u64 => {

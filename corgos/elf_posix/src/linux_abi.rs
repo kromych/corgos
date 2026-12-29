@@ -5,7 +5,7 @@
 //! syscall numbers decode to `LinuxSyscall::Unknown(nr)`.
 
 use alloc::vec::Vec;
-use corgos_abi::posix::{PosixDirent, PosixStat};
+use corgos_abi::posix::{PosixDirent, PosixDirentRecord, PosixStat};
 
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -13,6 +13,55 @@ pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_EACCESS: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// Guest-visible subset of /proc/self/maps. Exec records the executable
+/// segments and full stack reservation. A core dump's resident page list
+/// would omit the unused stack pages needed to locate the guard page.
+pub fn serialize_linux_maps(
+    path: &str,
+    files: &[crate::coredump::CoreFileMapping],
+    stack: &core::ops::Range<u64>,
+) -> Vec<u8> {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::new();
+    let path = path.replace('\n', "\\012");
+    for file in files {
+        let _ = writeln!(
+            out, "{:08x}-{:08x} r-xp {:08x} 00:00 0 {path}",
+            file.start, file.end, file.file_offset
+        );
+    }
+    if !stack.is_empty() {
+        let _ = writeln!(
+            out, "{:08x}-{:08x} rw-p 00000000 00:00 0 [stack]",
+            stack.start, stack.end
+        );
+    }
+    out.into_bytes()
+}
+
+/// Linux and FreeBSD on amd64 and arm64 share the wait4 output layout.
+/// Report scheduled process CPU as user time. The scheduler has no split
+/// between user and kernel time, and unmeasured counters remain zero.
+pub fn copy_wait_result(
+    status_va: u64,
+    usage_va: u64,
+    status: i32,
+    cpu_ns: u64,
+    mut write: impl FnMut(u64, &[u8]) -> bool,
+) -> bool {
+    if status_va != 0 && !write(status_va, &status.to_le_bytes()) {
+        return false;
+    }
+    if usage_va == 0 {
+        return true;
+    }
+    // Two 64-bit timevals followed by fourteen signed longs.
+    let mut usage = [0u8; 144];
+    usage[..8].copy_from_slice(&(cpu_ns / 1_000_000_000).to_le_bytes());
+    usage[8..16].copy_from_slice(&((cpu_ns / 1_000) % 1_000_000).to_le_bytes());
+    write(usage_va, &usage)
+}
 
 /// Architecture-specific Linux `O_DIRECTORY` open flag (`0o200000` on x86_64, `0o40000` on aarch64).
 pub const fn linux_o_directory(arch: LinuxArch) -> u32 {
@@ -695,6 +744,31 @@ pub fn serialize_linux_sysinfo(uptime_s: i64, total_ram: u64, free_ram: u64, pro
     b
 }
 
+/// Translate two ELF64 timespecs to the filesystem's whole-second representation.
+pub fn decode_file_times(ts: &[u8; 32], abi: crate::elf_loader::ImageAbi) -> Result<(u32, u32), i32> {
+    use corgos_abi::posix::{EINVAL, UTIME_NOW_IPC, UTIME_OMIT_IPC};
+
+    let (now, omit) = if abi == crate::elf_loader::ImageAbi::FreeBsd {
+        (-1, -2)
+    } else {
+        (0x3fff_ffff, 0x3fff_fffe)
+    };
+    let decode = |off: usize| {
+        let sec = i64::from_le_bytes(ts[off..off + 8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(ts[off + 8..off + 16].try_into().unwrap());
+        if nsec == now {
+            Ok(UTIME_NOW_IPC)
+        } else if nsec == omit {
+            Ok(UTIME_OMIT_IPC)
+        } else if (0..1_000_000_000).contains(&nsec) && (0..i64::from(UTIME_OMIT_IPC)).contains(&sec) {
+            Ok(sec as u32)
+        } else {
+            Err(EINVAL)
+        }
+    };
+    Ok((decode(0)?, decode(16)?))
+}
+
 /// Serialize Linux `struct rlimit64` (16 bytes).
 pub fn serialize_linux_rlimit(cur: u64, max: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -705,17 +779,30 @@ pub fn serialize_linux_rlimit(cur: u64, max: u64) -> [u8; 16] {
 
 /// Serialize `PosixDirent` entries into Linux `getdents64` (`struct linux_dirent64`) stream.
 pub fn serialize_linux_dirent64(entries: &[PosixDirent], max_bytes: usize) -> Vec<u8> {
+    directory_records(entries, max_bytes, 0, crate::elf_loader::ImageAbi::Linux).0
+}
+
+/// Return bytes and count together. The two ABIs have different header lengths.
+pub fn directory_records<const N: usize>(
+    entries: &[PosixDirentRecord<N>],
+    max_bytes: usize,
+    offset: usize,
+    abi: crate::elf_loader::ImageAbi,
+) -> (Vec<u8>, usize) {
+    let freebsd = abi == crate::elf_loader::ImageAbi::FreeBsd;
+    let header = if freebsd { 24 } else { 19 };
+    let mut count = 0;
     let mut out = Vec::new();
     for (idx, ent) in entries.iter().enumerate() {
-        let nlen = (ent.d_namlen as usize).min(63);
-        let reclen = (19 + nlen + 1 + 7) & !7;
+        let nlen = (ent.d_namlen as usize).min(N.saturating_sub(1));
+        let reclen = (header + nlen + 1 + 7) & !7;
         if out.len() + reclen > max_bytes {
             break;
         }
         let start = out.len();
         out.resize(start + reclen, 0);
         out[start..start + 8].copy_from_slice(&ent.d_ino.to_le_bytes());
-        out[start + 8..start + 16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
+        out[start + 8..start + 16].copy_from_slice(&(offset.saturating_add(idx + 1) as u64).to_le_bytes());
         out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
         out[start + 18] = match ent.d_type {
             2 => 4,  // DT_DIR
@@ -723,7 +810,11 @@ pub fn serialize_linux_dirent64(entries: &[PosixDirent], max_bytes: usize) -> Ve
             7 => 10, // DT_LNK
             _ => 8,  // DT_REG
         };
-        out[start + 19..start + 19 + nlen].copy_from_slice(&ent.d_name[..nlen]);
+        if freebsd {
+            out[start + 20..start + 22].copy_from_slice(&(nlen as u16).to_le_bytes());
+        }
+        out[start + header..start + header + nlen].copy_from_slice(&ent.d_name[..nlen]);
+        count += 1;
     }
-    out
+    (out, count)
 }

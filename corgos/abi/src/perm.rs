@@ -18,7 +18,7 @@ pub fn root_only_proc(name: &str) -> bool {
     matches!(
         name,
         "dmesg" | "previous_boot" | "last_crash" | "e2fsck" | "stacks" | "perf" | "profile"
-            | "acpi" | "efi" | "uefi" | "nvme" | "gfx"
+            | "acpi" | "efi" | "uefi" | "nvme" | "gfx" | "jails"
     )
 }
 

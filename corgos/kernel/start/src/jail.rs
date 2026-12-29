@@ -20,6 +20,7 @@ struct KernelJailState {
     cfg: JailKernelConfig,
     cpu: CpuBandwidthWindow,
     mem: ResourceBudget,
+    peak_mem: u64,
 }
 
 impl KernelJailState {
@@ -38,6 +39,7 @@ impl KernelJailState {
                 throttled_count: 0,
             },
             mem: ResourceBudget::new(0),
+            peak_mem: 0,
         }
     }
 }
@@ -93,7 +95,16 @@ pub fn try_charge_mem(jail_id: u32, bytes: u64) -> bool {
     };
     let mut g = JAILS[idx].lock();
     let lim = g.cfg.max_mem_bytes;
-    g.mem.try_charge(bytes, lim)
+    let charged = g.mem.try_charge(bytes, lim);
+    if charged {
+        g.peak_mem = g.peak_mem.max(g.mem.used);
+    }
+    charged
+}
+
+pub fn peak_mem(jail_id: u32) -> Result<u64, SysError> {
+    let idx = valid_slot(jail_id).ok_or(SysError::InvalidArg)?;
+    Ok(JAILS[idx].lock().peak_mem)
 }
 
 pub fn release_mem(jail_id: u32, bytes: u64) {

@@ -18,6 +18,7 @@ use corgos_abi::posix::*;
 use corgos_abi::vm::{align_up, VmPerms, PAGE_SIZE};
 use libcorgo::{sys, uprintln};
 
+const MAP_SHARED: i32 = 1;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MREMAP_MAYMOVE: u64 = 1;
@@ -123,9 +124,17 @@ pub fn handle_linux_mmap(
     if pages == 0 || pages > MAX_MMAP_PAGES {
         return -ENOMEM as i64;
     }
+    let freebsd = super::freebsd::active(st, pid);
+    let guard = freebsd && flags & 0x2000 != 0;
     let perms = prot_to_vm_perms(prot);
 
     let is_anon = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
+    // File mappings are private copies. A successful writable MAP_SHARED
+    // would silently discard linker output at munmap or exit. Reject before
+    // reserving a VA so callers can use their ordinary write fallback.
+    if !is_anon && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 {
+        return -EOPNOTSUPP as i64;
+    }
     let file_fid = if !is_anon {
         match st
             .procs
@@ -147,12 +156,28 @@ pub fn handle_linux_mmap(
         if (flags & MAP_FIXED) != 0 && addr != 0 {
             addr & !(PAGE_SIZE as u64 - 1)
         } else {
-            let b = proc.mmap_next;
-            proc.mmap_next = proc.mmap_next.saturating_add(pages * PAGE_SIZE as u64);
-            b
+            let alignment = if freebsd {
+                (1u64 << ((flags as u32) >> 24)).max(PAGE_SIZE as u64)
+            } else {
+                PAGE_SIZE as u64
+            };
+            let base = align_up(proc.mmap_next, alignment);
+            let Some(end) = base.checked_add(len) else {
+                return -ENOMEM as i64;
+            };
+            if end > corgos_abi::vm::USER_MMAP_LIMIT {
+                return -ENOMEM as i64;
+            }
+            proc.mmap_next = end;
+            base
         }
     };
 
+    // A FreeBSD loader guard reserves an address range for subsequent
+    // fixed PT_LOAD mappings. Leave any gaps inaccessible.
+    if guard {
+        return base as i64;
+    }
     if let Some(fid) = file_fid {
         // Map RW demand-zero first, copy file data in 64 KiB chunks via `vm_write`, then apply final W^X perms.
         if map_anon_chunked(aspace, base, pages, VmPerms::READ | VmPerms::WRITE).is_err() {
@@ -222,7 +247,7 @@ pub fn handle_linux_mprotect(aspace: CapId, addr: u64, len: u64, prot: i32) -> i
     }
 }
 
-pub fn handle_linux_munmap(aspace: CapId, addr: u64, len: u64) -> i64 {
+pub fn handle_linux_munmap(st: &mut PosixState, pid: u32, aspace: CapId, addr: u64, len: u64) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -231,6 +256,10 @@ pub fn handle_linux_munmap(aspace: CapId, addr: u64, len: u64) -> i64 {
     let pages = ((end_va - aligned_va) / PAGE_SIZE as u64).min(MAX_MMAP_PAGES);
     if pages > 0 {
         let _ = unmap_chunked(aspace, aligned_va, pages);
+        if let Some(p) = st.procs.get_mut(&pid) {
+            let end = aligned_va.saturating_add(pages * PAGE_SIZE as u64);
+            p.zero_on_fork.retain(|&va| va < aligned_va || va >= end);
+        }
     }
     0
 }

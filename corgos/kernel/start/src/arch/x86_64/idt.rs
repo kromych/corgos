@@ -232,7 +232,7 @@ extern "C" fn x64_rust_trap_handler(tf: &mut TrapFrame) {
 #[no_mangle]
 extern "C" fn x64_rust_syscall_handler(tf: &mut TrapFrame) {
     sched::save_current_trap_frame(tf);
-    let ret = syscall::dispatch(tf.rax, tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9);
+    let ret = syscall::dispatch(tf.rax, [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9], &mut tf.rflags, &mut tf.rdx);
     tf.rax = ret;
     sched::maybe_preempt();
 }
