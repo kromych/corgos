@@ -28,11 +28,39 @@ class FirmwareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x86-64"):
             media.build_media("aarch64", Path("."), iwl8265_probe=True, recovery_slot=Path("."))
 
-    def test_notice_required_even_with_all_binaries(self):
+    def test_bluetooth_bundle(self):
+        files = wifi.load()
+        expected = {f"intel/ibt-{revision}.{ext}" for revision in ("11-5", "12-16") for ext in ("sfi", "ddc")}
+        expected.update(f"qca/{kind}_usb_{rom:08x}.bin"
+                        for rom in (0x200, 0x201, 0x300, 0x302) for kind in ("nvm", "rampatch"))
+        expected.add("qca/NOTICE.txt")
+        expected.update(("rtl_bt/rtl8761bu_fw.bin", "rtl_bt/rtl8761bu_config.bin"))
+        self.assertEqual(expected, {name for name in files if name.startswith(("intel/", "qca/", "rtl_bt/"))})
+        self.assertTrue({*wifi.BLUETOOTH_NOTICES, "bluetooth.json"} <= files.keys())
+
+    def test_embedded_notices_without_network_bundle(self):
+        files = wifi.load()
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                media.corgos_run.stage_license(root, arch)
+                self.assertFalse((root / "lib/firmware").exists())
+                for name in wifi.BLUETOOTH_NOTICES:
+                    path = root / "usr/share/licenses/corgos" / name.replace("/", "-")
+                    if arch == "x86_64":
+                        self.assertEqual(path.read_bytes(), files[name])
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+                    else:
+                        self.assertFalse(path.exists())
+
+    def test_modified_missing_and_linked_inputs_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp).resolve() / "input"
             shutil.copytree(wifi.SOURCE, source)
-            for name in ("LICENSE.r8169", f"{wifi.QCA}/notice_ath10k_firmware-6.txt",
+            for name in ("bluetooth.json", "LICENCE.ibt_firmware", "LICENSE.QualcommAtheros_ath10k",
+                         "qca/NOTICE.txt", "intel/ibt-12-16.sfi", "qca/nvm_usb_00000302.bin",
+                         "LICENCE.rtlwifi_firmware.txt", "rtl_bt/rtl8761bu_config.bin", "rtl_bt/rtl8761bu_fw.bin",
+                         "LICENSE.r8169", f"{wifi.QCA}/notice_ath10k_firmware-6.txt",
                          f"{wifi.QCA9377}/notice_ath10k_firmware-6.txt"):
                 with self.subTest(name=name):
                     notice = source / name
@@ -40,6 +68,9 @@ class FirmwareTest(unittest.TestCase):
                     notice.write_bytes(bytes(len(original)))
                     with self.assertRaisesRegex(ValueError, "SHA-256"):
                         wifi.load(source)
+                    if name == wifi.BLUETOOTH or name in wifi.bluetooth_files():
+                        with self.assertRaisesRegex(ValueError, "SHA-256"):
+                            wifi.embedded_notices(source)
                     notice.unlink()
                     with self.assertRaisesRegex(ValueError, "regular file"):
                         wifi.load(source)

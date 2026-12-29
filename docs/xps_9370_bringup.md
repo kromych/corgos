@@ -2,6 +2,12 @@
 
 For current deployments, follow the [dual-boot update and recovery procedure](bare_metal_update.md). Measurements below describe the revisions tested at the time.
 
+## Bluetooth reference trial
+
+The [Fedora pairing and tracing guide](bluetooth_linux.md) records the Dell and GPD tests on 29 December 2026. The Dell booted its default Fedora entry without changing the boot order. The internal Qualcomm radio stayed soft-blocked with its saved pairing intact. The two external radios paired with each other. The UB500 also paired with the GPD in both roles.
+
+The Barrot on the external hub changed USB device numbers twice during background scanning. Check the physical port after a timeout, even if the HCI index is unchanged. Compare the USB interrupt length with the HCI event length before investigating the next command. A 33-byte transfer delivered a 32-byte advertising report on this machine.
+
 ## Target Hardware Summary
 
 - **Platform**: Dell XPS 13 9370 (`192.168.1.32` in Fedora, Dell BIOS 1.21.0, AMI Aptio V EFI v2.4, Secure Boot disabled).

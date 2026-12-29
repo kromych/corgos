@@ -6,6 +6,8 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod bt_control;
+pub mod bt_usb;
 pub mod build_info;
 pub mod calendar;
 pub mod cap;

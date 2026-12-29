@@ -1421,12 +1421,23 @@ impl<M: MmioSpace> XhciController<M> {
     pub fn submit_drop_video(&mut self, slot_id: u8) -> Result<u64, i32> {
         let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
         let (ep, _) = slot.video_dma.ok_or(-22)?;
-        let dci = ep.dci;
+        self.submit_drop_endpoints(slot_id, 1 << ep.dci)
+    }
+
+    /// Drop just the specified endpoint contexts. The caller owns their
+    /// rings until the matching successful command completion.
+    pub fn submit_drop_endpoints(&mut self, slot_id: u8, mask: u32) -> Result<u64, i32> {
+        let slot = self.slots.get(slot_id as usize).ok_or(-22)?;
+        if !slot.active || mask == 0 || mask & 3 != 0
+            || slot.rings.iter().enumerate().any(|(i, ring)| mask & (1 << i) != 0 && ring.is_none())
+        {
+            return Err(-22);
+        }
         let last = slot.rings.iter().enumerate().rposition(|(i, ring)| {
-            i != dci as usize && ring.is_some()
+            mask & (1 << i) == 0 && ring.is_some()
         }).unwrap_or(1);
         self.clear_input_ctx();
-        self.write_ctx_dw(0, 0, 1 << dci);
+        self.write_ctx_dw(0, 0, mask);
         self.write_ctx_dw(0, 1, 1);
         self.write_slot_ctx(slot_id as usize, last as u8);
         fence(Ordering::Release);
@@ -1487,8 +1498,8 @@ impl<M: MmioSpace> XhciController<M> {
 
         if len > 0 {
             // Only the Data Stage reports a short read's missing byte count.
-            // Require it for configuration descriptors and UVC VS_PROBE_CONTROL
-            // GET_CUR. The Status Stage can still succeed after a short reply.
+            // Configuration, UVC and Rome firmware reads require exact
+            // lengths. The Status Stage can succeed after a short reply.
             let mut control = (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 };
             let config = setup.bm_request_type == 0x80
                 && setup.b_request == USB_REQ_GET_DESCRIPTOR
@@ -1496,7 +1507,11 @@ impl<M: MmioSpace> XhciController<M> {
             let probe = setup.bm_request_type == 0xa1
                 && setup.b_request == 0x81
                 && setup.w_value == 0x0100;
-            if config || probe {
+            let rome = setup.bm_request_type == 0xc0
+                && setup.w_value == 0
+                && setup.w_index == 0
+                && matches!((setup.b_request, len), (9, 20) | (5, 1));
+            if config || probe || rome {
                 control |= TRB_FLAG_ISP;
             }
             ring.push(Trb {

@@ -9,6 +9,10 @@ mod trace_disk;
 #[cfg(test)]
 mod allocation;
 pub mod asid_allocator;
+#[cfg(test)]
+mod bluetooth_connection;
+#[cfg(test)]
+mod bluetooth_usb;
 pub mod capability_system;
 #[cfg(test)]
 mod console;

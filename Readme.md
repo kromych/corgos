@@ -301,6 +301,8 @@ On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
+Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Use `lsbth` for a passive list and `sudo lsbth -v` for known HCI and firmware parameters and timing. Run `sudo btctl controllers` to [list compatible built-in controllers and USB dongles](docs/bluetooth_usb.md#selecting-a-controller) without starting a scan. The [firmware guide](docs/bluetooth_usb.md#probing-and-initializing-firmware) covers `probe` and `initialize` for supported controllers. Host root can control up to three radios with `btctl -a 1`, `-a 2` and `-a 3`. The [two-host test](docs/bluetooth_pairing.md) covers Numeric Comparison and reconnecting with a temporary bond. For desktop input, [authorize a paired keyboard or mouse at the local console](docs/bluetooth_pairing.md#desktop-input). See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
+
 The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
 Corgit, `ssh` and `sshd` rotate session keys after 1 GiB of combined traffic or one hour with an open channel. A peer can request an earlier exchange. The shell or transfer continues on the same channel. The client checks the original host key again on every exchange.
@@ -383,7 +385,7 @@ To measure one TCP stream between two machines, run `iperf -s -1` on the receive
 | Shell and documentation | `sh`, `nano`, `tmux`, `tmuxd`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
 | Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
-| Hardware and firmware | `lspci`, `lsusb`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
+| Hardware and firmware | `lspci`, `lsusb`, `lsbth`, `btctl`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `nslookup`, `iperf`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |
@@ -528,7 +530,7 @@ The planned system Rust compiler is [badc](https://github.com/kromych/badc) once
 ### Development plans
 
 - [Cloud storage and desktop mail](docs/cloud_and_desktop_mail.md) covers provider support, shared desktop work and acceptance tests.
-- [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) covers the X1 and 9370 controllers, keyboards, headphones, headset voice and AirDrop feasibility.
+- [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) describes the Low Energy host, `btctl selftest`, software controller tests, firmware and remaining hardware work.
 
 ### Building, Running, and Media Generation
 
@@ -569,6 +571,7 @@ The installer keeps its loader, kernel and boot configuration in the root-only `
 Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, restricted command diagnostics, private Wi-Fi configuration in `nano`, ordinary user `tmux` sessions and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
 
 ```sh
+python3 tools/test_bluetooth.py --daemon
 python3 tools/test_live_install.py
 python3 tools/test_internal_storage.py
 python3 tools/usb_hotplug_stress.py
@@ -734,7 +737,7 @@ A native syscall outside the role's allowed set terminates the caller with `SIGS
 
 The root process `init` enumerates PCIe/ECAM bridges and ACPI tables, mints scoped MMIO, IO port, and MSI/MSI-X/IOAPIC IRQ capabilities for each discovered device, validates the daemon dependency DAG, and starts services strictly after their dependencies signal readiness.
 
-Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM), `nvmed` (PCIe NVMe 1.4 with GPT partition bounds), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
+Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM, Bluetooth HCI), `bluetoothd` (Low Energy central, detached at startup), `nvmed` (PCIe NVMe 1.4 with GPT partition bounds), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
 
 `init` selects a stable CPU for each driver and its interrupt route. It uses separate physical cores first, then SMT siblings, and shares CPUs when needed. With the documented XPS 9370 topology, NVMe, xHCI, Wi-Fi and audio use different cores. On the four-CPU GPD MicroPC, AHCI, xHCI, Wi-Fi and Ethernet get separate CPUs before audio shares one. Restarts reuse the assignment. Ordinary processes can still run on those CPUs.
 
@@ -753,7 +756,7 @@ A running system periodically saves a smaller checkpoint without waking idle CPU
 The UEFI loader reads `EFI\CORGOS\corgos-boot-x86_64.ini` or `EFI\CORGOS\corgos-boot-aarch64.ini` (falling back to the ESP root) before mapping the upper-half kernel ELF64 binary. Without `root_part_guid`, the loader can pass an external `initrd.tar.gz` or `initrd.tar` to the kernel. The Live ISO uses this override to supply its RAM root. Release USB images and installed systems pin their root by GUID and use the kernel’s embedded `.initrd`. The kernel decompresses gzip archives and maps the initrd read-only into `/init`.
 
 ```ini
-revision = "v0.2.9"
+revision = "v0.3.0"
 log_device = com1
 log_level = info
 wait_for_start = false

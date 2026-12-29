@@ -30,6 +30,7 @@ use corgos_abi::jail::{
 use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed, AUTH_OP_EXEC_LOG, AUTH_OP_LIMIT_LOG, AUTH_OP_LOGIN_LOG};
 use corgos_abi::posix::*;
 use corgos_servers::posix_auth::pack_owner;
+use corgos_servers::desktop_hid as hid;
 use corgos_servers::posix_state::{
     pick_user_cpu, DeferredIo, FdKind, PendingPipeRead, PendingWaitPid, PosixProc,
     PosixState, SocketMeta, IPC_SHM_MAX, MAX_PROCS, WAKE_NET, WAKE_PIPE,
@@ -1714,6 +1715,42 @@ fn udp_op(st: &mut PosixState, pid: u32, mut msg: IpcMsg) -> Result<IpcMsg, i32>
     Ok(reply)
 }
 
+fn bluetooth_control(st: &mut PosixState, pid: u32, msg: &IpcMsg) -> Result<IpcMsg, i32> {
+    if !st.is_host_root(pid) {
+        return Err(-EPERM);
+    }
+    corgos_abi::bt_control::validate(msg)?;
+    // Only enabling this sink needs physical consent.
+    // Disabling it must remain possible from a remote administrator session.
+    let grant = if msg.words[0] == corgos_abi::bt_control::HID_ON {
+        st.refresh_active_vt()?;
+        let mut arm = IpcMsg { tag: hid::AUTHORIZE, ..IpcMsg::default() };
+        arm.words[0] = u64::from(st.hid_console_login(pid)?);
+        arm.words[1] = u64::from(st.active_vt);
+        arm.words[2] = msg.words[4];
+        let resp = sys::ipc_call_timeout(hid::SLOT, &arm, hid::IPC_NS).map_err(|_| -EIO)?;
+        if resp.words[0] != 0 {
+            return Err(resp.words[0] as i32);
+        }
+        if resp.words[1] == 0 {
+            return Err(-EIO);
+        }
+        Some(resp.words[1])
+    } else {
+        None
+    };
+    let request = IpcMsg { tag: msg.tag, words: msg.words, ..IpcMsg::default() };
+    let response = sys::ipc_call_timeout(corgos_servers::SLOT_BLUETOOTH_EP, &request, 1_500_000_000);
+    if let Some(id) = grant {
+        if !response.as_ref().is_ok_and(|r| r.cap_count == 0 && r.words[0] == 0) {
+            let mut abort = IpcMsg { tag: hid::ABORT, ..IpcMsg::default() };
+            abort.words[0] = id;
+            let _ = sys::ipc_call_timeout(hid::SLOT, &abort, hid::IPC_NS);
+        }
+    }
+    response.map_err(|_| -EIO)
+}
+
 fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
     let pid = msg.badge as u32;
     let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -1723,6 +1760,27 @@ fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
         });
         for &cap in msg.caps.iter().take(msg.cap_count as usize) {
             let _ = sys::cap_delete(cap);
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        return;
+    }
+    if msg.tag == corgos_abi::bt_control::TAG {
+        // No controller capabilities reach clients. Drop any attempted grants
+        // even on a rejected call. Forward only validated scalar arguments.
+        let result = bluetooth_control(st, pid, &msg);
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
+        }
+        let mut reply = IpcMsg::default();
+        match result {
+            Ok(response) if response.cap_count != 0 => {
+                for &cap in response.caps.iter().take(response.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
+                }
+                reply.words[0] = -EIO as i64 as u64;
+            }
+            Ok(response) => reply.words = response.words,
+            Err(err) => reply.words[0] = err as i64 as u64,
         }
         let _ = sys::ipc_reply(reply_cap, &reply);
         return;

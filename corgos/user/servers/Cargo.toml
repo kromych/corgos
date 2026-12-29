@@ -46,6 +46,10 @@ name = "xhcid"
 path = "src/bin/xhcid.rs"
 
 [[bin]]
+name = "bluetoothd"
+path = "src/bin/bluetoothd.rs"
+
+[[bin]]
 name = "netd"
 path = "src/bin/netd.rs"
 
@@ -68,6 +72,7 @@ path = "src/bin/audiod.rs"
 [dependencies]
 corgos_abi.workspace = true
 corgos_audio.workspace = true
+corgos_bluetooth.workspace = true
 corgos_elf_posix.workspace = true
 corgos_fs.workspace = true
 corgos_gfx.workspace = true
