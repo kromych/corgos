@@ -16,10 +16,11 @@ impl Host {
         }
         self.window_ms = duration_ms;
         self.state = State::StartingAdvertising;
-        // 100–150 ms, ADV_IND, public local address, all three channels,
+        // 100–150 ms, ADV_IND, selected local address, all three channels,
         // no directed peer or filter list.
         let mut params = [0; 15];
         params[..4].copy_from_slice(&[160, 0, 240, 0]);
+        params[5] = u8::from(self.static_address.is_some());
         params[13] = 7;
         self.issue(now_ms, ADV_PARAMS, &params);
         Ok(())

@@ -15,6 +15,9 @@ pub enum Rx {
 }
 
 pub trait Transport {
+    fn static_address(&self) -> Option<[u8; 6]> {
+        None
+    }
     fn bind_input(&mut self, _source: crate::ConnectionId) -> Result<(), i32> {
         Err(-EOPNOTSUPP)
     }
@@ -194,7 +197,10 @@ impl<T: Transport> Control<T> {
             });
             0
         } else {
-            match self.host.attach(now) {
+            match self
+                .host
+                .attach_with_address(now, self.usb.static_address())
+            {
                 Ok(id) => id,
                 Err(e) => {
                     let _ = self.usb.detach();
@@ -233,7 +239,10 @@ impl<T: Transport> Control<T> {
                         self.preparing = Some(prep);
                         return;
                     }
-                    bt_usb::COMPLETE if prep.program => match self.host.attach(now) {
+                    bt_usb::COMPLETE if prep.program => match self
+                        .host
+                        .attach_with_address(now, self.usb.static_address())
+                    {
                         Ok(generation) => {
                             if let Some(a) = &mut self.adapter {
                                 a.generation = generation;
@@ -311,6 +320,17 @@ impl<T: Transport> Control<T> {
                 }
                 Event::Error(e) => {
                     self.last = format!("{e:?}");
+                    if let Some(t) = self.host.timeout.as_ref().filter(|_| e == Error::Timeout) {
+                        let _ = write!(self.last, " in {:?} credits={}", t.phase, t.credits);
+                        if let Some((op, sent)) = t.command {
+                            let _ = write!(self.last, " command=0x{op:04x} sent={sent}");
+                        }
+                        for (kind, (received, expected)) in [("event", t.event), ("acl", t.acl)] {
+                            if received != 0 {
+                                let _ = write!(self.last, " {kind}={received}/{}", expected.unwrap_or(0));
+                            }
+                        }
+                    }
                     self.result = self.last.clone();
                 }
                 event => self.last = format!("{event:?}"),
@@ -504,13 +524,7 @@ impl<T: Transport> Control<T> {
             let _ = write!(out, " ID {}", a.id);
             if c.address != [0; 6] {
                 out.push_str(" local ");
-                address(
-                    &mut out,
-                    Address {
-                        random: false,
-                        bytes: c.address,
-                    },
-                );
+                address(&mut out, self.host.local_address());
             }
             if let Some(peer) = self.host.peer() {
                 out.push('\n');

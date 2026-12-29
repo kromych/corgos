@@ -243,6 +243,8 @@ struct UsbDeviceRecord {
     camera: Option<capture::Camera>,
     bt_ports: Option<corgos_usb::bt_hci::Ports>,
     bt_id: u64,
+    bt_static: u64,
+    bt_released: bool,
 }
 
 struct XhciHost {
@@ -2325,6 +2327,8 @@ fn enumerate_device_tree(
         camera,
         bt_ports: None,
         bt_id: 0,
+        bt_static: 0,
+        bt_released: false,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",

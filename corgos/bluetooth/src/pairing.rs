@@ -122,10 +122,7 @@ impl Host {
         } else {
             Role::Initiator
         };
-        let local = Address {
-            random: false,
-            bytes: self.controller.address,
-        };
+        let local = self.local_address();
         let session = Session::new(role, local, self.peer, *entropy, now).map_err(|e| {
             if e == smp::Error::Entropy {
                 Error::Busy

@@ -59,4 +59,19 @@ python3 tools/test_wifi_firmware.py
 
 The [simulation](../corgos/usb/tests/host_xhcid/bluetooth.rs) runs the driver dispatcher and xHCI rings with synthetic Intel, Qualcomm and generic dongle descriptors, simulated completions and a test clock. It checks mixed and duplicate devices, incompatible interfaces, stale IDs, short and delayed transfers, busy pipes, ring wrap, timeout, failure to release DMA, sibling endpoints and 100 unplug and reattach cycles.
 
-The [three-controller tests](../corgos/usb/tests/host_xhcid/bluetooth_multiple.rs) model the X1 with one bus and the Dell with two. They check simultaneous transfers, unplug and timeout isolation, stale generations and resource limits. Hardware descriptors, controller revisions and radio operation still need confirmation. The [vendored firmware](../vendor/Readme.md#usb-bluetooth-firmware) is available offline for that work.
+The [three-controller tests](../corgos/usb/tests/host_xhcid/bluetooth_multiple.rs) model the X1 with one bus and the Dell with two. They check simultaneous transfers, unplug and timeout isolation, stale generations and resource limits. See the [hardware trial](#first-six-radio-trial) for observed revisions and open issues. The [vendored firmware](../vendor/Readme.md#usb-bluetooth-firmware) is available offline for that work.
+
+## First six-radio trial
+
+Both machines ran revision `a6642b0` on 29 December 2026. The XPS 9370 used an installed root, and the ThinkPad X1 used the USB live image in RAM. All six devices responded to the first revision probe. **No authenticated pair completed the full test.** These results precede the fixes for USB endpoint reuse, Intel result reporting and duplicate radio addresses.
+
+| Hardware | Observed result |
+| --- | --- |
+| XPS Qualcomm `0489:e0a2` | Rome ROM 0302, chip 07, patch 03e8. Reached HCI Ready. Initializing again sometimes timed out. |
+| X1 Intel `8087:0a2b` | Bootloader variant 12, revision 16. Selected `ibt-12-16.sfi`. The host rejected the final vendor result at step 2365. The original log lacks the result fields. |
+| Both Barrot `33fa:0010` | Revision 0202, manufacturer 08e7, subversion 0002. Both reached HCI Ready. Discovery timed out after receiving fragments. The daemon detached both with radio state unconfirmed. Connection attempts to both advertisers timed out. |
+| Both TP-Link `2357:0604` | ROM 1, project 14. Both loaded RTL8761BU and reported revision dfc6 and subversion d922. Both returned the same public address. The test refused ambiguous pairing. |
+
+All four removable adapters alternated successful probes with four-second first-event timeouts. Wi-Fi echo probes reached the other laptop in both scan rounds. No service restart or memory accounting discrepancy appeared. Some SSH heartbeats exceeded two seconds. Even local process creation slowed during that interval. The available data cannot attribute all that delay to a controller.
+
+Retest repeated attachment, discovery in both roles, the Intel result and operational version, and all 15 pairs. Require correct address types, comparison on both endpoints, encrypted reads, reconnect, clean detach and recovery after failure. Cold-power tests and physical HID qualification remain open.

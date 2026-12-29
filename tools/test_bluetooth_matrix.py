@@ -26,7 +26,7 @@ RADIOS = {
     "X2": ("33fa:0010", "1", "1"),
     "X3": ("2357:0604", "1", "3.1"),
 }
-ADDRESS = r"([0-9A-F]{2}(?::[0-9A-F]{2}){5}) public"
+ADDRESS = r"([0-9A-F]{2}(?::[0-9A-F]{2}){5} (?:public|random))"
 OK_READ = "handle 3 43 6f 72 67 4f 53"
 
 
@@ -162,7 +162,7 @@ class Matrix:
     def wait(self, radios, pred, phase, timeout=12):
         def poll(radio):
             until=time.monotonic()+timeout
-            while (remaining:=until-time.monotonic())>.05:
+            while (remaining:=until-time.monotonic())>.25:
                 reply=self.call(radio,"status",min(remaining,9))
                 if self.release_failed(reply):
                     break
@@ -266,7 +266,7 @@ class Matrix:
         started = self.together(candidates,lambda a,b:self.call(b,"advertise 30"))
         listening = self.wait([b for _,b in started],lambda s:s.startswith("Advertising "), "advertise")
         active = self.together([p for p in started if p[1] in listening],
-                               lambda a,b:self.call(a,"connect "+self.addresses[b]+" public"))
+                               lambda a,b:self.call(a,"connect "+self.addresses[b]))
         connected = self.wait([r for p in active for r in p],lambda s:s.startswith("Connected "), "connect")
         valid = []
         for a,b in active:

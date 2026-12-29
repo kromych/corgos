@@ -39,7 +39,15 @@ pub(super) fn complete(
 }
 
 pub(super) fn initialize(host: &mut Host, now: u64) -> Result<u64, Error> {
-    let id = host.attach(now)?;
+    initialize_with_address(host, now, None)
+}
+
+pub(super) fn initialize_with_address(
+    host: &mut Host,
+    now: u64,
+    address: Option<[u8; 6]>,
+) -> Result<u64, Error> {
+    let id = host.attach_with_address(now, address)?;
     // Dual-mode, one shared ACL buffer. Exercise the legacy buffer fallback.
     for (cmd, reply) in [
         (&[3, 12, 0][..], &[][..]),
@@ -54,6 +62,13 @@ pub(super) fn initialize(host: &mut Host, now: u64) -> Result<u64, Error> {
         (&[1, 32, 8, 0x13, 0, 0, 0, 0, 0, 0, 0], &[]),
     ] {
         complete(host, id, now, cmd, reply)?;
+        if cmd == [9, 16, 0] {
+            if let Some(bytes) = address {
+                let mut set = [5, 32, 6, 0, 0, 0, 0, 0, 0];
+                set[3..].copy_from_slice(&bytes);
+                complete(host, id, now, &set, &[])?;
+            }
+        }
     }
     check(
         host.pop_event() == Some(Event::Ready)

@@ -4,6 +4,8 @@ The LE test uses one central and one peripheral. It supports Secure Connections 
 
 Use `sudo btctl controllers` on both machines. Choose a compatible controller on each, then run `sudo btctl attach VID PID ID` with its two hexadecimal IDs and decimal enumeration ID. Wait for `sudo btctl status` to show Ready. Listing controllers is passive. Attaching one can reset the radio. To load supported firmware, follow the [USB instructions](bluetooth_usb.md#probing-and-initializing-firmware) and use `initialize` in place of `attach`.
 
+Check the **local** address type in status. The lab's two UB500 adapters report the same factory address. For USB ID `2357:0604` the host now requests a [static random LE address](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/low-energy-controller/link-layer-specification.html) for each physical enumeration. The USB service retains it across lease changes. Unplugging the adapter can change this address. The host leaves the factory value intact.
+
 ## Concurrent lab checks
 
 The [matrix runner](../tools/test_bluetooth_matrix.py) schedules each of the 15 pairs once across five rounds. Each round uses three simultaneous links. Two executable wrappers each accept one command string and execute it as host root on the intended laptop via authenticated SSH. Check the USB IDs and physical routes in the runner against the local inventory. Use isolated machines and idle radio slots.
@@ -19,7 +21,7 @@ Use `--dell-only ./dell` or `--x1-only ./x1` instead of `--hosts` for the three 
 ## Connect and compare
 
 1. On the first machine run `sudo btctl advertise 60`. This machine is the peripheral. It advertises as CorgOS and accepts one connection within the next minute.
-2. On the other machine run `sudo btctl scan 10`, wait for scanning to finish and run `sudo btctl devices`. This machine is the central. Use `sudo btctl connect ADDRESS public` with the listed address of the peripheral. Check both status displays. A name or an address alone cannot establish identity.
+2. On the other machine run `sudo btctl scan 10`, wait for scanning to finish and run `sudo btctl devices`. This machine is the central. Use `sudo btctl connect ADDRESS public` or `sudo btctl connect ADDRESS random`, matching both the address and type listed for the peripheral. Check both status displays. A name or an address alone cannot establish identity.
 3. Once connected, run `sudo btctl pair` on the peripheral first, then the central. Both machines need to take part in the same attempt.
 4. Run `sudo btctl status` on both machines. Compare all six digits in person. If either number is missing, the displays differ or the connection is unexpected, run `sudo btctl reject` and disconnect. If the displays match, run `sudo btctl confirm NNNNNN` on **each** machine with the number shown, including leading zeros.
 5. Check for `Security Authenticated` on both sides. The host waits for controller confirmation that the link is encrypted before retaining the bond.

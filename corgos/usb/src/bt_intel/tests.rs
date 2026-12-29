@@ -192,7 +192,7 @@ fn fragment_ack_is_mandatory_and_any_error_is_terminal() {
         Error::UnexpectedEvent,
     );
     let mut bad = SECURE_OK.to_vec();
-    for idx in [2, 3, 4, 5, 6] {
+    for idx in [1, 2, 3, 6] {
         bad[idx] ^= 1;
         let mut intel = begin();
         intel.phase = Phase::Final;
@@ -208,6 +208,66 @@ fn fragment_ack_is_mandatory_and_any_error_is_terminal() {
         assert_eq!(intel.next(first), Ok(Step::Wait));
         fail(intel, first, expected);
     }
+}
+
+#[test]
+fn secure_send_diagnostics_never_replace_the_transport_ack() {
+    let mut intel = begin();
+    intel.phase = Phase::Final;
+    let diagnostic = [0xff, 5, 6, 0, 0x0e, 0xfc, 0];
+    assert_eq!(intel.next(&diagnostic), Ok(Step::Wait));
+    assert!(intel
+        .summary()
+        .contains("send_result=0x00 opcode=0xfc0e status=0x00"));
+    // Even a Command Complete matching the diagnostic is the wrong ACK.
+    fail(intel, &completion(0xfc0e, &[0]), Error::UnexpectedEvent);
+
+    let ack = completion(SECURE_SEND, &[0]);
+    for (result, status) in [(3, 0), (0, 0x0c), (5, 0x12)] {
+        let mut intel = begin();
+        intel.phase = Phase::Final;
+        assert_eq!(intel.next(&ack), Ok(Step::Wait));
+        assert_eq!(
+            intel.next(&[0xff, 5, 6, result, 0x8e, 0xfc, status]),
+            Err(Error::SecureResult)
+        );
+        assert!(intel.summary().contains(&format!(
+            "send_result=0x{result:02x} opcode=0xfc8e status=0x{status:02x}"
+        )));
+        assert_eq!(intel.next(SECURE_OK), Err(Error::Closed));
+    }
+    for malformed in [
+        &diagnostic[..6],
+        &[0xff, 5, 6, 0, 0, 0, 0, 0],
+        &[0xff, 5, 2, 0, 0, 0, 0],
+        &[0xfe, 5, 6, 0, 0, 0, 0],
+    ] {
+        let mut intel = begin();
+        intel.phase = Phase::FinalResult;
+        fail(intel, malformed, Error::SecureResult);
+    }
+}
+
+#[test]
+fn wsp_all_fragment_acks_then_download_result_with_distinct_opcode() {
+    let mut intel = bootloader(true, 12);
+    let mut step = intel.next(&parameters(16)).unwrap();
+    let ack = completion(SECURE_SEND, &[0]);
+    for _ in 0..2361 {
+        assert!(matches!(step, Step::Bulk(_)));
+        step = intel.next(&ack).unwrap();
+    }
+    assert_eq!(step, Step::Wait);
+    // Synthetic step 2365. The result's opcode is diagnostic, including zero.
+    assert_eq!(
+        intel.next(&[0xff, 5, 6, 0, 0, 0, 0]),
+        Ok(Step::Command(START_FW.to_vec()))
+    );
+    assert!(intel
+        .summary()
+        .contains("send_result=0x00 opcode=0x0000 status=0x00"));
+    assert_eq!(intel.next(BOOT_OK), Ok(Step::Command(vec![5, 0xfc, 0])));
+    fail(intel, &version(12, BOOTLOADER), Error::Verify);
 }
 
 #[test]
@@ -296,6 +356,9 @@ fn actual_images_both_event_orders_one_ack_per_bulk_and_ddc_record() {
         assert_eq!(step, Step::Wait);
         let last = if variant == 12 { &ack[..] } else { SECURE_OK };
         assert_eq!(intel.next(last), Ok(Step::Command(START_FW.to_vec())));
+        assert!(intel
+            .summary()
+            .contains("send_result=0x00 opcode=0xfc09 status=0x00"));
         if variant == 11 {
             assert_eq!(intel.next(&completion(RESET, &[0])), Ok(Step::Wait));
         }

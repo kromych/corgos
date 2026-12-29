@@ -168,14 +168,26 @@ pub enum Event {
     Error(Error),
 }
 
+/// Metadata retained after retiring a stalled stream. Never retain payloads.
+#[derive(Debug)]
+struct Timeout {
+    phase: State,
+    command: Option<(u16, bool)>,
+    credits: u8,
+    event: (usize, Option<usize>),
+    acl: (usize, Option<usize>),
+}
+
 #[derive(Default)]
 pub struct Host {
+    timeout: Option<Timeout>,
     generation: u64,
     sequence: u64,
     security: hid::LinkSecurity,
     pairing: pairing::Pairing,
     state: State,
     controller: Controller,
+    static_address: Option<[u8; 6]>,
     command: Option<hci::Command>,
     credits: u8,
     procedure_due: Option<u64>,
@@ -231,11 +243,27 @@ impl Host {
         self.events.pop_front()
     }
 
+    fn local_address(&self) -> Address {
+        Address {
+            random: self.static_address.is_some(),
+            bytes: self.static_address.unwrap_or(self.controller.address),
+        }
+    }
+
     pub fn attach(&mut self, now_ms: u64) -> Result<u64, Error> {
+        self.attach_with_address(now_ms, None)
+    }
+
+    fn attach_with_address(
+        &mut self,
+        now_ms: u64,
+        address: Option<[u8; 6]>,
+    ) -> Result<u64, Error> {
         if self.state != State::Detached {
             return Err(Error::Busy);
         }
         self.generation = self.generation.checked_add(1).ok_or(Error::Overflow)?;
+        self.static_address = address;
         self.state = State::Initializing;
         self.credits = 1;
         self.issue(now_ms, hci::RESET, &[]);
@@ -284,7 +312,15 @@ impl Host {
         // can carry an emergency Reset. Never speculate about lost credits.
         let allow_reset =
             self.event_rx.data.is_empty() && self.command.as_ref().is_none_or(|cmd| !cmd.sent);
+        let timeout = (error == Error::Timeout).then(|| Timeout {
+            phase: self.state,
+            command: self.command.as_ref().map(|cmd| (cmd.opcode, cmd.sent)),
+            credits: self.credits,
+            event: (self.event_rx.data.len(), self.event_rx.data.get(1).map(|n| 2 + *n as usize)),
+            acl: (self.acl_rx.data.len(), self.acl_rx.data.get(2..4).map(|n| 4 + word(n) as usize)),
+        });
         *self = Self {
+            timeout,
             generation: self.generation,
             state: State::Fault,
             credits: if allow_reset { self.credits } else { 0 },

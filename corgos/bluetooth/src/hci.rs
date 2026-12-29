@@ -12,6 +12,7 @@ const MASK: u16 = 0x0c01;
 const LE_MASK: u16 = 0x2001;
 const LE_FEATURES: u16 = 0x2003;
 const ADDRESS: u16 = 0x1009;
+const SET_RANDOM_ADDRESS: u16 = 0x2005;
 const LE_BUFFER: u16 = 0x2002;
 const SHARED_BUFFER: u16 = 0x1005;
 const SCAN_PARAMS: u16 = 0x200b;
@@ -21,7 +22,7 @@ const CANCEL: u16 = 0x200e;
 const DISCONNECT: u16 = 0x0406;
 
 pub(super) struct Command {
-    opcode: u16,
+    pub(super) opcode: u16,
     pub sent: bool,
     pub bytes: Vec<u8>,
     pub due: u64,
@@ -52,7 +53,8 @@ impl Host {
         self.window_ms = duration_ms;
         self.state = State::StartingScan;
         // Active scan for 30 ms every 60 ms, public address, no filter list.
-        self.issue(now_ms, SCAN_PARAMS, &[1, 96, 0, 48, 0, 0, 0]);
+        let own = u8::from(self.static_address.is_some());
+        self.issue(now_ms, SCAN_PARAMS, &[1, 96, 0, 48, 0, own, 0]);
         Ok(())
     }
 
@@ -62,8 +64,9 @@ impl Host {
         let mut params = [0; 25];
         params[..6].copy_from_slice(&[96, 0, 48, 0, 0, address.random as u8]);
         params[6..12].copy_from_slice(&address.bytes);
-        // Public local address, 30-50 ms interval, zero latency, 4 s supervision.
-        params[12..21].copy_from_slice(&[0, 24, 0, 40, 0, 0, 0, 0x90, 1]);
+        // Local address type, 30-50 ms interval, zero latency, 4 s supervision.
+        params[12] = u8::from(self.static_address.is_some());
+        params[13..21].copy_from_slice(&[24, 0, 40, 0, 0, 0, 0x90, 1]);
         self.state = State::Connecting;
         self.peer = address;
         self.issue(now_ms, CREATE, &params);
@@ -319,8 +322,13 @@ impl Host {
                     return Err(Error::Unsupported);
                 }
                 ctrl.address.copy_from_slice(data);
-                self.issue(now, LE_BUFFER, &[]);
+                if let Some(address) = self.static_address {
+                    self.issue(now, SET_RANDOM_ADDRESS, &address);
+                } else {
+                    self.issue(now, LE_BUFFER, &[]);
+                }
             }
+            (SET_RANDOM_ADDRESS, 0) => self.issue(now, LE_BUFFER, &[]),
             (LE_BUFFER, 3) if word(data) == 0 => self.issue(now, SHARED_BUFFER, &[]),
             (LE_BUFFER, 3) | (SHARED_BUFFER, 7) => {
                 ctrl.acl_length = word(data);

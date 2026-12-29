@@ -13,6 +13,49 @@ fn ready() -> (Host, u64) {
     (h, id)
 }
 
+#[test]
+fn static_address_is_set_before_ready_and_used_in_both_roles() {
+    let local = Address {
+        bytes: [1, 2, 3, 4, 5, 0xc6],
+        random: true,
+    };
+    let mut h = Host::new();
+    for phase in 0..3 {
+        let id = initialize_with_address(&mut h, 0, Some(local.bytes)).unwrap();
+        assert_eq!(h.local_address(), local);
+        assert_eq!(h.controller().address, [6, 5, 4, 3, 2, 1]);
+        let (op, offset) = match phase {
+            0 => {
+                h.advertise(0, 5000).unwrap();
+                (6, 5)
+            }
+            1 => {
+                h.scan(0, 5000).unwrap();
+                (11, 5)
+            }
+            _ => {
+                h.connect(
+                    0,
+                    Address {
+                        random: false,
+                        bytes: [2; 6],
+                    },
+                )
+                .unwrap();
+                (13, 12)
+            }
+        };
+        let Some(Tx::Command(packet)) = h.take_tx(0) else {
+            panic!("missing address selection")
+        };
+        assert_eq!(packet[..2], [op, 32]);
+        assert_eq!(packet[3 + offset], 1);
+        h.detach(id).unwrap();
+    }
+    initialize(&mut h, 0).unwrap();
+    assert!(!h.local_address().random);
+}
+
 fn live() -> (Host, u64) {
     let (mut host, id) = ready();
     connected(&mut host, id, 0).unwrap();

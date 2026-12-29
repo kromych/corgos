@@ -90,6 +90,7 @@ struct Usb {
     desktop: Rc<RefCell<input::Input>>,
     present: bool,
     lease: Option<(u64, Page)>,
+    static_address: Option<[u8; 6]>,
 }
 
 impl Usb {
@@ -105,17 +106,30 @@ impl Usb {
             || reply.words[3] != pid
             || selected == 0
             || (id != 0 && selected != id)
-            || reply.words[5] != 0
+            || if usb::needs_static(vid as u16, pid as u16) {
+                !usb::valid_static(reply.words[5])
+            } else {
+                reply.words[5] != 0
+            }
         {
             let _ = call(usb::detach(reply.words[1]));
             return Err(-EIO);
         }
+        self.static_address = (reply.words[5] != 0).then(|| {
+            let mut bytes = [0; 6];
+            bytes.copy_from_slice(&reply.words[5].to_le_bytes()[..6]);
+            bytes
+        });
         self.lease = Some((reply.words[1], page));
         Ok(selected)
     }
 }
 
 impl Transport for Usb {
+    fn static_address(&self) -> Option<[u8; 6]> {
+        self.static_address
+    }
+
     fn bind_input(&mut self, source: corgos_bluetooth::ConnectionId) -> Result<(), i32> {
         self.desktop.borrow_mut().bind(self.radio, source)
     }
@@ -251,6 +265,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             desktop: desktop.clone(),
             present: cfg.hw_present & usb::PRESENT != 0,
             lease: None,
+            static_address: None,
         }
     });
     signal_daemon_ready();

@@ -388,6 +388,18 @@ fn scan_fault_resets_before_usb_release_and_waits_for_the_status_stage() {
 }
 
 #[test]
+fn scan_timeout_reports_only_frame_lengths_after_retirement() {
+    let mut c = scanning();
+    c.usb.input.push_back(Rx::Event(vec![62, 40, 2, 1, 0, 0, 0xba, 0xdb]));
+    c.pump(10);
+    c.pump(10 + crate::COMMAND_MS);
+    let status = call(&mut c, ctl::STATUS, 0, 0, 3000).unwrap();
+    assert!(status.contains("Timeout in Scanning credits=1 event=8/42"), "{status}");
+    assert!(status.contains("radio state unconfirmed"));
+    assert_eq!(c.usb.resets, 1);
+}
+
+#[test]
 fn loss_and_missing_or_failed_reset_do_not_claim_the_radio_stopped() {
     let mut c = scanning();
     c.usb.online = false;

@@ -3,6 +3,23 @@
 use super::*;
 use corgos_usb::xhci_hcd::TRB_FLAG_ISP;
 
+#[test]
+fn same_ub500_keeps_a_static_identity_across_leases() {
+    let mut backing = alloc_aligned_dma_backing(64);
+    let id = (0x2357, 0x0604);
+    let mut h = XhciHost::new(&mut backing, id);
+    let first = h.call(wire::attach(id.0, id.1));
+    assert_eq!(first.words[0], 0);
+    assert!(wire::valid_static(first.words[5]));
+    assert_eq!(h.status(wire::detach(first.words[1])), 0);
+    let second = h.call(wire::attach(id.0, id.1));
+    assert_eq!(second.words[0], 0);
+    assert_ne!(first.words[1], second.words[1]);
+    assert_eq!(first.words[5], second.words[5]);
+    assert_eq!(h.clear_toggles(), wire::IDLE_NS);
+    assert_eq!(h.status(wire::detach(second.words[1])), 0);
+}
+
 impl XhciHost {
     fn boot(&mut self, program: bool) -> u64 {
         assert_eq!(self.status(wire::controllers(9)), 0);
@@ -244,6 +261,36 @@ fn ub500_download_wraps_the_control_ring_and_requires_readback() {
     );
     assert!(h.report(g, wire::COMPLETE).contains("Loaded"));
     assert_eq!(h.status(wire::detach(g)), 0);
+}
+
+#[test]
+fn repeated_barrot_probes_keep_the_first_interrupt_after_an_odd_packet_count() {
+    let mut backing = alloc_aligned_dma_backing(64);
+    let mut h = XhciHost::new(&mut backing, (0x33fa, 0x0010));
+    let baseline = h.arena.used_pages();
+    // A single interrupt packet per probe leaves the radio at DATA1.
+    // A new host context expects DATA0 and ACKs but discards a duplicate PID.
+    let mut data1 = false;
+    for turn in 0..6 {
+        let g = h.boot(false);
+        if h.trb(1, 1).1.param == 0x81_0000_0102 {
+            assert_ne!(turn, 0);
+            h.report(g, wire::PENDING);
+            assert_eq!(h.clear_toggles(), 1);
+            data1 = false;
+            h.advance();
+        }
+        assert_eq!(h.trb(1, 2).1.param, (3 << 48) | 0x20);
+        h.completion(1, CC_SUCCESS, 0);
+        if !data1 {
+            h.input(3, &[14, 12, 1, 1, 16, 0, 9, 1, 2, 9, 3, 4, 5, 6]);
+        }
+        data1 = !data1;
+        h.advance();
+        assert!(h.report(g, wire::COMPLETE).contains("manufacturer 0403"));
+        assert_eq!(h.status(wire::detach(g)), 0);
+        assert_eq!(h.arena.used_pages(), baseline);
+    }
 }
 
 #[test]

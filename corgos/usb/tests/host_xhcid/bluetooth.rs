@@ -40,6 +40,9 @@ mod sys {
         pub static MAPPED: Cell<bool> = const {Cell::new(false)};
         pub static DELETED: Cell<usize> = const {Cell::new(0)};
     }
+    pub fn random_bytes(bytes: &mut [u8]) {
+        bytes.fill(0x25);
+    }
     pub fn clock_ns() -> u64 {
         TIME.get()
     }
@@ -167,6 +170,8 @@ struct Device {
     pid: u16,
     bt_ports: Option<Ports>,
     bt_id: u64,
+    bt_static: u64,
+    bt_released: bool,
 }
 
 struct XhciHost {
@@ -228,6 +233,8 @@ impl XhciHost {
             pid: id.1,
             bt_ports,
             bt_id: 0,
+            bt_static: 0,
+            bt_released: false,
         });
     }
     fn check_slot_port(&self, slot: u8) -> Result<(), i32> {
@@ -300,6 +307,27 @@ impl XhciHost {
     }
     fn completion(&mut self, dci: u8, cc: u8, residual: u32) {
         self.complete_for(1, dci, cc, residual);
+    }
+    fn clear_toggles(&mut self) -> u64 {
+        use corgos_usb::xhci_hcd::{TRB_TYPE_SETUP_STAGE, TRB_TYPE_STATUS_STAGE};
+        let mut due = 0;
+        for addr in [0x81u8, 0x82, 0x02] {
+            let (start, setup) = self.trb(1, 1);
+            let (end, status) = self.trb(1, 0);
+            assert_eq!(setup.param, (u64::from(addr) << 32) | 0x0102);
+            assert_eq!((setup.control >> 10) & 63, TRB_TYPE_SETUP_STAGE);
+            assert_eq!((status.control >> 10) & 63, TRB_TYPE_STATUS_STAGE);
+            assert_eq!(end, start + 16);
+            assert_eq!(status.param, 0);
+            for dci in [3, 4, 5] {
+                assert_eq!(self.hc.slots[1].rings[dci].unwrap().enq, 0);
+            }
+            assert_eq!(self.advance(), 1_000_000_000);
+            assert_eq!(self.trb(1, 0).0, end);
+            self.completion(1, CC_SUCCESS, 0);
+            due = self.advance();
+        }
+        due
     }
     fn complete_for(&mut self, slot: u8, dci: u8, cc: u8, residual: u32) {
         let event = XhciEvent::Transfer {
@@ -602,6 +630,28 @@ fn stale_generation_rejected_after_100_simulated_replacements() {
 }
 
 #[test]
+fn interrupt_in_collects_a_multitransaction_event_and_checks_residual() {
+    let mut backing = alloc_aligned_dma_backing(64);
+    let mut h = XhciHost::new(&mut backing, (0x33fa, 0x0010));
+    let generation = h.attach();
+    let recv = wire::recv(generation, 9);
+    for len in [42, 257, 6] {
+        let size = h.trb(3, 0).1.status & 0x1ffff;
+        assert_eq!(size, 257);
+        let mut event = vec![0xa5; len];
+        event[0] = 62;
+        event[1] = (len - 2) as u8;
+        h.input(3, &event);
+        h.advance();
+        assert_eq!(h.call(recv).words[..4], [0, generation, wire::EVENT, len as u64]);
+        assert_eq!(&h.page[..len], &event);
+    }
+    h.completion(3, CC_SHORT_PACKET, 258);
+    h.advance();
+    assert_eq!(h.status(recv), -ENODEV);
+}
+
+#[test]
 fn ring_wrap_and_logical_detach_preserve_a_sibling_hid_ring() {
     use corgos_usb::xhci_hcd::{XhciEpConfig, EP_TYPE_INTR_IN};
     let mut backing = alloc_aligned_dma_backing(64);
@@ -650,6 +700,9 @@ fn ring_wrap_and_logical_detach_preserve_a_sibling_hid_ring() {
     assert_eq!(dropped, (1 << 3) | (1 << 4) | (1 << 5));
     assert_eq!(h.arena.used_pages(), baseline);
     assert_ne!(h.attach(), generation);
+    assert_eq!(h.clear_toggles(), wire::IDLE_NS);
+    assert_eq!(h.hc.slots[1].rings[9].unwrap().pa, keyboard_ring);
+    assert_eq!(h.pending, [delayed]);
 }
 
 #[test]
@@ -696,10 +749,12 @@ fn no_fallback_on_ambiguous_adapters_timeout_or_failed_drop() {
     assert_eq!(h.arena.used_pages(), base);
     assert_eq!(h.status(wire::recv(generation, 9)), -ENODEV);
     h.attach();
+    h.clear_toggles();
     h.completion(3, CC_SHORT_PACKET, 1025);
     h.advance();
     assert_eq!(h.arena.used_pages(), base);
     h.attach();
+    h.clear_toggles();
     h.completion(5, CC_STALL, 0);
     h.fail_cmd = true;
     h.advance();

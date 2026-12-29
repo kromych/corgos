@@ -93,6 +93,64 @@ fn three_leases_on_one_bus_keep_in_and_out_transfers_separate() {
 }
 
 #[test]
+fn failed_toggle_reset_quarantines_only_its_own_lease() {
+    for timeout in [false, true] {
+        let mut backing = alloc_aligned_dma_backing(64);
+        let mut h = x1(&mut backing);
+        let base = h.arena.used_pages();
+        let [left, victim, right] = x1_leases(&mut h);
+        assert_eq!(h.status(wire::detach(victim)), 0);
+        let attach = wire::attach(A.0, A.1);
+        let reply = h.call(attach);
+        assert_eq!(reply.words[0], 0);
+        let next = reply.words[1];
+        assert_ne!(next, victim);
+        let first = h.trb_for(2, 1, 0).0;
+        assert_eq!(h.status(wire::recv(next, 9)), -EAGAIN);
+        h.page[..RESET.len()].copy_from_slice(RESET);
+        assert_eq!(h.status(wire::send_command(next, 9, RESET.len())), -EBUSY);
+        h.page[..ACL.len()].copy_from_slice(ACL);
+        assert_eq!(h.status(wire::send_acl(next, 9, ACL.len())), -EBUSY);
+        assert_eq!(h.status(wire::detach(next)), -EBUSY);
+        h.complete_for(2, 1, CC_SUCCESS, 0);
+        h.input_for(1, 3, &[1, 0]);
+        h.input_for(3, 3, &[3, 0]);
+        assert_eq!(h.advance(), 1_000_000_000);
+        for (slot, g) in [(1, left), (3, right)] {
+            assert_eq!(h.status(wire::recv(g, 9)), 0);
+            assert_eq!(h.page[0], slot);
+        }
+        // The preceding Status Stage is two TRBs back. A no-data request
+        // must not mistake that late event for its own Setup failure.
+        assert_eq!(h.trb_for(2, 1, 0).0, first + 32);
+        h.pending.push_back(XhciEvent::Transfer {
+            trb_pa: first,
+            slot_id: 2,
+            dci: 1,
+            cc: CC_STALL,
+            residual: 0,
+        });
+        assert_eq!(h.advance(), 1_000_000_000);
+        if timeout {
+            sys::TIME.set(1 + 1_000_000_000);
+        } else {
+            h.complete_for(2, 1, CC_STALL, 0);
+        }
+        h.advance();
+        assert_eq!(h.status(wire::recv(next, 9)), -ENODEV);
+        assert_eq!(h.status(attach), -EBUSY);
+        assert_eq!(h.arena.used_pages(), base + 12);
+        for g in [left, right] {
+            assert_eq!(h.status(wire::detach(g)), 0);
+        }
+        assert_eq!(h.arena.used_pages(), base + 4);
+        bluetooth::disabled(&mut h, 2);
+        h.hc.reclaim_slot_dma(2, &mut h.arena);
+        assert!(h.arena.used_pages() < base);
+    }
+}
+
+#[test]
 fn unplug_or_write_timeout_in_middle_does_not_stall_neighbors() {
     for unplug in [false, true] {
         let mut backing = alloc_aligned_dma_backing(64);

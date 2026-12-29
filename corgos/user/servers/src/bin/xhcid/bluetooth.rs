@@ -17,6 +17,7 @@ use corgos_abi::{
 };
 use corgos_usb::{
     bt_hci::Ports,
+    descriptors::UsbSetupPacket,
     xhci_hcd::{DmaSlice, XhciEvent, DMA_PAGE_SIZE},
 };
 
@@ -31,6 +32,8 @@ pub(super) struct Link {
     pipes: Pipes,
     dma: DmaSlice,
     boot: Option<Box<Boot>>,
+    // Next HCI endpoint to synchronize, until the final USB Status Stage.
+    clear_next: Option<usize>,
 }
 
 impl Link {
@@ -102,16 +105,41 @@ fn detach(host: &mut XhciHost, index: usize) -> Result<(), i32> {
     });
     free_rings(host, slot, ports);
     disabled(host, slot);
+    if let Some(device) = host.devices.iter_mut().find(|d| d.slot_id == slot) {
+        device.bt_released = true;
+    }
     Ok(())
 }
 
 fn arm(host: &mut XhciHost, index: usize) -> Result<(), i32> {
     let link = &mut host.bluetooth[index];
     let slot = link.pipes.slot;
+    // Drop + Configure starts fresh host contexts at DATA0. The device is
+    // still configured and remembers its old toggles. USB 2.0 §9.4.5 resets
+    // each toggle with ClearFeature(ENDPOINT_HALT), even without a stall.
+    // Serialize these no-data requests on EP0 before posting any HCI TDs.
+    if let Some(next) = link.clear_next {
+        if link.pipes.commanding() {
+            return Ok(());
+        }
+        if let Some(ep) = link.pipes.ports.endpoints().get(next) {
+            let addr = (ep.dci >> 1) | ((ep.dci & 1) << 7);
+            let setup = UsbSetupPacket::clear_endpoint_halt(addr);
+            link.pipes
+                .submit(Output::Command(setup), sys::clock_ns(), |_| {
+                    host.hc.submit_control(slot, setup, 0)
+                })?;
+            link.clear_next = Some(next + 1);
+            return Ok(());
+        }
+        link.clear_next = None;
+    }
     let dma = link.dma;
-    link.pipes.arm(|index, ep| {
+    link.pipes.arm(|index, ep, len| {
+        if len == 0 || len > MAX_FRAGMENT {
+            return Err(-EIO);
+        }
         let off = index * MAX_FRAGMENT;
-        let len = usize::from(ep.max_packet_size);
         // SAFETY: A validated IN endpoint owns an idle MAX_FRAGMENT region
         // (index 0 or 1). It is cleared before, and never during, DMA.
         unsafe {
@@ -161,6 +189,12 @@ fn configure(
         pipes: Pipes::new(slot, ports, generation, sys::clock_ns()),
         dma: page,
         boot,
+        // The initial SET_CONFIGURATION already established DATA0.
+        clear_next: host
+            .devices
+            .iter()
+            .any(|d| d.slot_id == slot && d.bt_released)
+            .then_some(0),
     });
     let configured = events::completed(slot, host.wait_cmd(cmd, 100));
     if host.check_slot_port(slot).is_err() {
@@ -189,7 +223,7 @@ fn next_id(serial: &mut u64) -> Result<u64, i32> {
 fn visit(
     hosts: &mut [XhciHost],
     serial: &mut u64,
-    mut found: impl FnMut(usize, wire::Controller, Ports) -> Result<(), i32>,
+    mut found: impl FnMut(usize, wire::Controller, Ports, u64) -> Result<(), i32>,
 ) -> Result<(), i32> {
     for (index, host) in hosts.iter_mut().enumerate().filter(|(_, h)| h.online) {
         for i in 0..host.devices.len() {
@@ -200,6 +234,18 @@ fn visit(
             }
             let d = &mut host.devices[i];
             if d.bt_id == 0 {
+                if wire::needs_static(d.vid, d.pid) {
+                    // Keep the same LE identity across probes, lease changes
+                    // and daemon restarts for this physical enumeration.
+                    let mut bytes = [0; 8];
+                    sys::random_bytes(&mut bytes[..6]);
+                    bytes[5] |= 0xc0;
+                    let addr = u64::from_le_bytes(bytes);
+                    if !wire::valid_static(addr) {
+                        return Err(-EIO);
+                    }
+                    d.bt_static = addr;
+                }
                 d.bt_id = next_id(serial)?;
             }
             let topo = host.hc.slots[d.slot_id as usize].topo;
@@ -212,7 +258,7 @@ fn visit(
                 port: topo.root_port,
                 route: topo.route_string,
             };
-            found(index, row, ports)?;
+            found(index, row, ports, d.bt_static)?;
         }
     }
     Ok(())
@@ -227,7 +273,7 @@ fn inventory(
     let mut rows = [0; wire::RECORD_BYTES * wire::MAX_CONTROLLERS];
     let mut count = 0;
     let mut truncated = false;
-    visit(hosts, serial, |_, row, _| {
+    visit(hosts, serial, |_, row, _, _| {
         if count == wire::MAX_CONTROLLERS {
             truncated = true;
         } else {
@@ -260,16 +306,16 @@ fn inventory(
 fn attach(hosts: &mut [XhciHost], msg: &IpcMsg, serial: &mut u64) -> Result<IpcMsg, i32> {
     let [_, vid, pid, id, _, _] = msg.words;
     let mut selected = None;
-    visit(hosts, serial, |index, row, ports| {
+    visit(hosts, serial, |index, row, ports, addr| {
         if row.vid as u64 == vid && row.pid as u64 == pid && (id == 0 || row.id == id) {
             if selected.is_some() {
                 return Err(-EEXIST);
             }
-            selected = Some((index, row, ports));
+            selected = Some((index, row, ports, addr));
         }
         Ok(())
     })?;
-    let (index, row, ports) = selected.ok_or(-ENODEV)?;
+    let (index, row, ports, addr) = selected.ok_or(-ENODEV)?;
     let generation = next_id(serial)?;
     let boot = if msg.tag == ATTACH {
         None
@@ -283,7 +329,7 @@ fn attach(hosts: &mut [XhciHost], msg: &IpcMsg, serial: &mut u64) -> Result<IpcM
     };
     configure(&mut hosts[index], row.slot, ports, generation, boot)?;
     Ok(IpcMsg {
-        words: [0, generation, vid, pid, row.id, 0],
+        words: [0, generation, vid, pid, row.id, addr],
         ..IpcMsg::default()
     })
 }
@@ -350,6 +396,9 @@ fn exchange(
         reply.words[2] = kind;
         reply.words[3] = len as u64;
         return arm(host, index);
+    }
+    if link.clear_next.is_some() {
+        return Err(-EBUSY);
     }
     let len = msg.words[1] as usize;
     let mut local = [0u8; MAX_ACL];
@@ -457,7 +506,8 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
             let expired = pipes.deadline() <= now;
             let ok = pipes.collect(&mut host.pending).is_ok();
             let mut boot_due = u64::MAX;
-            if ok && !expired {
+            let clearing = link.clear_next.is_some();
+            if ok && !expired && !clearing {
                 if let Some(boot) = link.boot.as_mut() {
                     let dma = link.dma;
                     boot_due = boot.advance(
@@ -478,8 +528,14 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
                     );
                 }
             }
-            let deadline = pipes.deadline().min(boot_due);
             if ok && !expired && arm(host, index).is_ok() {
+                let link = &host.bluetooth[index];
+                if clearing && link.clear_next.is_none() && link.boot.is_some() {
+                    // The last clear just completed. No further interrupt is
+                    // required to start the first firmware command.
+                    boot_due = now;
+                }
+                let deadline = link.pipes.deadline().min(boot_due);
                 earliest = Some(earliest.map_or(deadline, |t| t.min(deadline)));
             } else {
                 let _ = detach(host, index);

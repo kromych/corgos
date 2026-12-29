@@ -24,7 +24,7 @@ pub(super) enum Output {
 #[derive(Clone, Copy)]
 enum Input {
     Idle,
-    Pending(u64),
+    Pending(u64, u32),
     Ready(usize),
 }
 
@@ -85,14 +85,20 @@ impl Pipes {
 
     pub fn arm(
         &mut self,
-        mut submit: impl FnMut(usize, XhciEpConfig) -> Result<u64, i32>,
+        mut submit: impl FnMut(usize, XhciEpConfig, usize) -> Result<u64, i32>,
     ) -> Result<(), i32> {
         for (idx, ep) in [self.ports.event, self.ports.acl_in]
             .into_iter()
             .enumerate()
         {
             if matches!(self.input[idx], Input::Idle) {
-                self.input[idx] = Input::Pending(submit(idx, ep)?);
+                // Let xHCI collect a complete event (two header bytes and
+                // up to 255 parameters) across interrupt packets. Requiring
+                // a daemon round trip per packet can interrupt a busy scan.
+                let packet = ep.max_packet_size;
+                let len = if idx == 0 { packet.max(257) } else { packet };
+                let pa = submit(idx, ep, usize::from(len))?;
+                self.input[idx] = Input::Pending(pa, u32::from(len));
             }
         }
         Ok(())
@@ -129,8 +135,9 @@ impl Pipes {
     ) -> Result<(), i32> {
         let deadline = now.saturating_add(TX_NS);
         match out {
-            Output::Command(_) if self.command.is_none() => {
-                self.command = Some((ControlCompletion::new(submit(out)?, true), deadline));
+            Output::Command(setup) if self.command.is_none() => {
+                let completion = ControlCompletion::new(submit(out)?, setup.w_length != 0);
+                self.command = Some((completion, deadline));
             }
             Output::Acl(_) if self.acl.is_none() => {
                 self.acl = Some((submit(out)?, deadline));
@@ -182,8 +189,10 @@ impl Pipes {
                 if dci != ep.dci {
                     continue;
                 }
-                if matches!(self.input[idx], Input::Pending(pa) if pa == trb_pa) {
-                    let size = u32::from(ep.max_packet_size);
+                if let Input::Pending(pa, size) = self.input[idx] {
+                    if pa != trb_pa {
+                        return false;
+                    }
                     if !matches!(cc, CC_SUCCESS | CC_SHORT_PACKET) || residual > size {
                         result = Err(-EIO);
                     } else if residual == size {

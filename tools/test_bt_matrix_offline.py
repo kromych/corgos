@@ -16,6 +16,7 @@ class Lab(Matrix):
         self.peer = {}
         self.mismatch = mismatch
         self.approvals = []
+        self.types = {r: ("random" if r in ("D3", "X3") else "public") for r in RADIOS}
         self.local = {r: f"C0:00:00:00:00:{i:02X}" for i, r in enumerate(RADIOS, 1)}
 
     def host(self, machine, command, timeout=9):
@@ -51,22 +52,23 @@ class Lab(Matrix):
             state = self.state[r]
             if state.startswith("Detached"):
                 return state
-            status = f"{state} {identity} local {self.local[r]} public"
+            status = f"{state} {identity} local {self.local[r]} {self.types[r]}"
             if state == "Connected":
-                status += f"\n{self.local[self.peer[r]]} public ATT MTU 23"
+                status += f"\n{self.local[self.peer[r]]} {self.types[self.peer[r]]} ATT MTU 23"
                 if r in self.bonds:
                     status += "\nSecurity Authenticated"
                 else:
                     n = 2 if self.mismatch and r == "D1" else 1
                     status += f"\nCompare {n:06} on both devices"
             if r in self.bonds:
-                status += f"\nVolatile bond {self.local[self.peer[r]]} public"
+                status += f"\nVolatile bond {self.local[self.peer[r]]} {self.types[self.peer[r]]}"
             return status
         elif op == "advertise":
             self.state[r] = "Advertising"
         elif op == "connect":
             b = next(k for k, v in self.local.items() if v == args[1])
             assert self.state[b] == "Advertising"
+            assert args[2:] == [self.types[b]]
             self.peer[r], self.peer[b] = b, r
             self.state[r] = self.state[b] = "Connected"
         elif op == "confirm":
@@ -121,6 +123,14 @@ class Schedule(unittest.TestCase):
         self.assertEqual(len(lab.passed), 15)
         self.assertEqual(set(lab.state.values()), {"Detached"})
         self.assertFalse(lab.bonds)
+
+    def test_same_address_and_type_is_ambiguous(self):
+        lab = Lab()
+        lab.local["D3"] = lab.local["X3"]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(RuntimeError, "duplicate"):
+            lab.run(1)
+        self.assertFalse(lab.approvals)
+        self.assertEqual(set(lab.state.values()), {"Detached"})
 
     def test_three_pairs_start_together_before_approval(self):
         class Overlap(Lab):

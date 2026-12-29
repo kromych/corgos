@@ -2,12 +2,25 @@
 //! copies one raw HCI command, event fragment or ACL fragment via one page.
 //! No H4 prefix and no DMA capability crosses this boundary.
 //!
-//! Reply words are `[status, generation, vid, pid, id, 0]` on attach,
+//! Reply words are `[status, generation, vid, pid, id, static_addr]` on attach,
+//! where static_addr is zero for the controller's public address.
 //! `[status, count, truncated, 0, 0, 0]` on a passive inventory request and
 //! `[status, generation, kind, length, 0, 0]` on receive. Status is zero or
 //! a negative errno. EAGAIN means no input and EBUSY means retry later.
 
 use crate::{cap::CapId, ipc::IpcMsg, posix::EINVAL};
+
+/// The two lab UB500s have the same factory address. Use a random static
+/// LE address for that model. This never changes the controller's OTP.
+pub fn needs_static(vid: u16, pid: u16) -> bool {
+    (vid, pid) == (0x2357, 0x0604)
+}
+
+/// Core Vol 6, Part B, §1.3.2.1. Bits 47–46 must be set and the
+/// remaining bits must contain both a zero and a one.
+pub fn valid_static(addr: u64) -> bool {
+    ((3 << 46) + 1..(1 << 48) - 1).contains(&addr)
+}
 
 pub const SLOT: CapId = 52;
 pub const PRESENT: u32 = 1 << 6;
@@ -183,6 +196,15 @@ pub fn validate(msg: &IpcMsg) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_address_requires_two_high_bits_and_mixed_low_bits() {
+        for address in [0, 0x8000_0000_0001, 0xc000_0000_0000, 0xffff_ffff_ffff, 1 << 48] {
+            assert!(!valid_static(address));
+        }
+        assert!(valid_static(0xc000_0000_0001));
+        assert!(valid_static(0xffff_ffff_fffe));
+    }
 
     #[test]
     fn exact_argument_and_frame_counts() {

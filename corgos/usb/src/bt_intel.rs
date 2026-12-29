@@ -290,12 +290,10 @@ fn complete(event: &[u8], opcode: u16, size: usize) -> Result<&[u8], Error> {
     Ok(&event[5..])
 }
 
-fn secure_result(event: &[u8]) -> Result<(), Error> {
-    // Vendor event, Intel Secure Send Result, success for this exact opcode.
-    if event != [0xff, 5, 0x06, 0, 0x09, 0xfc, 0] {
-        return Err(Error::SecureResult);
-    }
-    Ok(())
+struct SendResult {
+    result: u8,
+    opcode: u16,
+    status: u8,
 }
 
 /// A single Intel firmware inquiry or explicit program attempt. This type
@@ -306,6 +304,7 @@ pub struct Intel {
     version: Option<Version>,
     boot: Option<Boot>,
     image: Option<Image>,
+    send_result: Option<SendResult>,
 }
 
 impl Intel {
@@ -322,6 +321,7 @@ impl Intel {
             version: None,
             boot: None,
             image: None,
+            send_result: None,
         }
     }
 
@@ -382,7 +382,7 @@ impl Intel {
             // final fragment acknowledgment and the secure result, once each.
             Phase::Final => {
                 if event.first() == Some(&0xff) {
-                    secure_result(event)?;
+                    self.secure_result(event)?;
                     self.phase = Phase::FinalAck;
                 } else {
                     complete(event, SECURE_SEND, 1)?;
@@ -395,7 +395,7 @@ impl Intel {
                 Ok(self.boot_command())
             }
             Phase::FinalResult => {
-                secure_result(event)?;
+                self.secure_result(event)?;
                 Ok(self.boot_command())
             }
             Phase::Boot | Phase::BootEvent => {
@@ -454,6 +454,25 @@ impl Intel {
         Ok(packet)
     }
 
+    fn secure_result(&mut self, event: &[u8]) -> Result<(), Error> {
+        // Linux btintel_secure_send_result checks the download result in
+        // Intel subevent 0x06. BlueZ monitor/intel.c decodes its following
+        // fields as command diagnostics. Only the separate Command Complete
+        // must echo 0xfc09. Keep rejecting a nonzero status as well.
+        let &[0xff, 5, 0x06, result, lo, hi, status] = event else {
+            return Err(Error::SecureResult);
+        };
+        self.send_result = Some(SendResult {
+            result,
+            opcode: u16::from_le_bytes([lo, hi]),
+            status,
+        });
+        if result != 0 || status != 0 {
+            return Err(Error::SecureResult);
+        }
+        Ok(())
+    }
+
     fn boot_command(&mut self) -> Step {
         // Legacy SfP/WsP use the zero boot parameter. Do not substitute a
         // boot address parsed for a different controller family.
@@ -502,6 +521,13 @@ impl Intel {
             let _ = write!(text,
                 " dev_revid={} secure_boot={} limited_cce={} min={number}-{week}.{year} otp_valid={} candidate={}",
                 b.revision, b.secure, b.limited, b.valid_address, b.pair.map_or("none", |p| p.image));
+        }
+        if let Some(s) = &self.send_result {
+            let _ = write!(
+                text,
+                " send_result=0x{:02x} opcode=0x{:04x} status=0x{:02x}",
+                s.result, s.opcode, s.status
+            );
         }
         text
     }
