@@ -1,6 +1,11 @@
 //! Bluetooth Core Vol 4, Part E. Serialize commands even when the controller
 //! offers several credits. Never retry an ambiguous command in the same epoch.
-use super::peripheral::{ADV_DATA, ADV_ENABLE, ADV_PARAMS};
+mod extended_reports;
+#[cfg(test)]
+mod extended_tests;
+use super::peripheral::{
+    ADV_DATA, ADV_ENABLE, ADV_PARAMS, EXT_ADV_DATA, EXT_ADV_ENABLE, EXT_ADV_PARAMS,
+};
 use super::*;
 use alloc::vec;
 
@@ -18,6 +23,9 @@ const SHARED_BUFFER: u16 = 0x1005;
 const SCAN_PARAMS: u16 = 0x200b;
 const SCAN_ENABLE: u16 = 0x200c;
 const CREATE: u16 = 0x200d;
+const EXT_SCAN_PARAMS: u16 = 0x2041;
+const EXT_SCAN_ENABLE: u16 = 0x2042;
+const EXT_CREATE: u16 = 0x2043;
 const CANCEL: u16 = 0x200e;
 const DISCONNECT: u16 = 0x0406;
 
@@ -33,7 +41,27 @@ impl Command {
     }
 }
 
+// Vol 6 Part B §4.5.2. The field is in 10 ms units.
+pub(super) fn supervision_ms(bytes: &[u8]) -> Result<u64, Error> {
+    let units = word(bytes);
+    if !(10..=3200).contains(&units) {
+        return Err(Error::Malformed);
+    }
+    Ok(u64::from(units) * 10)
+}
+
 impl Host {
+    // Vol 4 Part E §3.1.1, Table 3.2 forbids mixing command families between
+    // resets. The tested Barrot accepts legacy ADV_IND setup but stays
+    // silent. Use extended commands for all three procedures on this
+    // revision, only on LE 1M. No address changes during an attachment.
+    pub(super) fn extended(&self) -> bool {
+        let c = &self.controller;
+        (c.manufacturer, c.revision, c.subversion) == (0x08e7, 0x0202, 0x0002)
+            && c.le_features[1] & 0x10 != 0
+            && self.static_address.is_none()
+    }
+
     pub(super) fn issue(&mut self, now: u64, opcode: u16, params: &[u8]) {
         debug_assert!(self.command.is_none());
         let [lo, hi] = opcode.to_le_bytes();
@@ -56,24 +84,47 @@ impl Host {
         self.devices.clear();
         self.window_ms = duration_ms;
         self.state = State::StartingScan;
-        // Active scan for 30 ms every 60 ms, public address, no filter list.
-        let own = u8::from(self.static_address.is_some());
-        self.issue(now_ms, SCAN_PARAMS, &[1, 96, 0, 48, 0, own, 0]);
+        // Active scan for 30 ms every 60 ms, no filter list.
+        if self.extended() {
+            self.issue(now_ms, EXT_SCAN_PARAMS, &[0, 0, 1, 1, 96, 0, 48, 0]);
+        } else {
+            let own = u8::from(self.static_address.is_some());
+            self.issue(now_ms, SCAN_PARAMS, &[1, 96, 0, 48, 0, own, 0]);
+        }
         Ok(())
+    }
+
+    fn scan_enable(&mut self, now: u64, enable: bool) {
+        let flag = u8::from(enable);
+        if self.extended() {
+            self.issue(now, EXT_SCAN_ENABLE, &[flag, flag, 0, 0, 0, 0]);
+        } else {
+            self.issue(now, SCAN_ENABLE, &[flag, flag]);
+        }
     }
 
     /// Initiate a connection to one peer using an explicit public or random address.
     pub fn connect(&mut self, now_ms: u64, address: Address) -> Result<(), Error> {
         self.expect(State::Ready)?;
-        let mut params = [0; 25];
-        params[..6].copy_from_slice(&[96, 0, 48, 0, 0, address.random as u8]);
-        params[6..12].copy_from_slice(&address.bytes);
-        // Local address type, 30-50 ms interval, zero latency, 4 s supervision.
-        params[12] = u8::from(self.static_address.is_some());
-        params[13..21].copy_from_slice(&[24, 0, 40, 0, 0, 0, 0x90, 1]);
         self.state = State::Connecting;
         self.peer = address;
-        self.issue(now_ms, CREATE, &params);
+        // 30–50 ms interval, zero latency, 4 s supervision.
+        let link = [24, 0, 40, 0, 0, 0, 0x90, 1];
+        if self.extended() {
+            let mut params = [0; 26];
+            params[2] = u8::from(address.random);
+            params[3..9].copy_from_slice(&address.bytes);
+            params[9..14].copy_from_slice(&[1, 96, 0, 48, 0]);
+            params[14..22].copy_from_slice(&link);
+            self.issue(now_ms, EXT_CREATE, &params);
+        } else {
+            let mut params = [0; 25];
+            params[..6].copy_from_slice(&[96, 0, 48, 0, 0, u8::from(address.random)]);
+            params[6..12].copy_from_slice(&address.bytes);
+            params[12] = u8::from(self.static_address.is_some());
+            params[13..21].copy_from_slice(&link);
+            self.issue(now_ms, CREATE, &params);
+        }
         Ok(())
     }
 
@@ -106,7 +157,7 @@ impl Host {
             if connecting {
                 self.issue(now_ms, CANCEL, &[]);
             } else {
-                self.issue(now_ms, SCAN_ENABLE, &[0, 0]);
+                self.scan_enable(now_ms, false);
             }
         }
         Ok(())
@@ -146,10 +197,27 @@ impl Host {
             0x08 => self.encryption_change(now, data),
             0x13 => self.on_completed(data),
             0x3e if !data.is_empty() => match data[0] {
-                1 if data.len() == 19 => self.connection_complete(now, &data[1..]),
-                1 => Err(Error::Malformed),
+                // Enhanced v1 shares the status, handle, role and peer prefix.
+                // This host never enables controller address resolution.
+                1 if !self.extended() && data.len() == 19 => {
+                    self.connection_complete(now, &data[1..])
+                }
+                0x0a if self.extended() && data.len() == 31 => {
+                    self.connection_complete(now, &data[1..])
+                }
+                1 | 0x0a => Err(Error::Malformed),
+                3 if data.len() == 10 => {
+                    if data[1] == 0 && self.handle == Some(word(&data[2..])) {
+                        self.supervision_ms = supervision_ms(&data[8..])?;
+                    }
+                    Ok(())
+                }
+                3 => Err(Error::Malformed),
                 5 => self.request_key(now, &data[1..]),
-                2 if self.state == State::Scanning => self.reports(&data[1..]),
+                2 if self.state == State::Scanning && !self.extended() => self.reports(&data[1..]),
+                0x0d if self.state == State::Scanning && self.extended() => {
+                    self.extended_reports(&data[1..])
+                }
                 _ => Ok(()),
             },
             0x05 if data.len() == 4 => {
@@ -160,6 +228,7 @@ impl Host {
                     return Err(Error::Controller(data[0]));
                 }
                 self.handle = None;
+                self.supervision_ms = 0;
                 self.peripheral = false;
                 self.pairing.clear_link();
                 self.security = hid::LinkSecurity::default();
@@ -204,7 +273,9 @@ impl Host {
         self.command = None;
         self.credits = credits;
         let (&status, body) = data.split_first().ok_or(Error::Malformed)?;
-        if status == 0 && status_event != matches!(op, CREATE | DISCONNECT | pairing::ENABLE) {
+        if status == 0
+            && status_event != matches!(op, CREATE | EXT_CREATE | DISCONNECT | pairing::ENABLE)
+        {
             return Err(Error::Malformed);
         }
         if self.state == State::Resetting {
@@ -229,8 +300,13 @@ impl Host {
             self.state = State::Ready;
             return Ok(());
         }
-        if matches!(op, ADV_PARAMS | ADV_DATA | ADV_ENABLE) {
-            if !body.is_empty() {
+        if matches!(
+            op,
+            ADV_PARAMS | ADV_DATA | ADV_ENABLE | EXT_ADV_PARAMS | EXT_ADV_DATA | EXT_ADV_ENABLE
+        ) {
+            // Set Extended Advertising Parameters returns selected TX power.
+            if body.len() != usize::from(op == EXT_ADV_PARAMS) && !(status != 0 && body.is_empty())
+            {
                 return Err(Error::Malformed);
             }
             return self.advertising_complete(now, op, status);
@@ -245,6 +321,14 @@ impl Host {
             self.drop_link(now);
             return Ok(());
         }
+        // Match the actual wire opcode first. The two families then share
+        // cancellation, error and deadline logic.
+        let op = match op {
+            EXT_SCAN_PARAMS => SCAN_PARAMS,
+            EXT_SCAN_ENABLE => SCAN_ENABLE,
+            EXT_CREATE => CREATE,
+            _ => op,
+        };
         if status != 0 {
             match op {
                 CANCEL if status == 0x0c => {
@@ -264,13 +348,13 @@ impl Host {
         }
         match op {
             SCAN_PARAMS if self.state == State::StoppingScan => return self.scan_stopped(),
-            SCAN_PARAMS => self.issue(now, SCAN_ENABLE, &[1, 1]),
+            SCAN_PARAMS => self.scan_enable(now, true),
             SCAN_ENABLE if self.state == State::StoppingScan && self.window_ms == 0 => {
                 return self.scan_stopped()
             }
             SCAN_ENABLE if self.state == State::StoppingScan => {
                 self.window_ms = 0;
-                self.issue(now, SCAN_ENABLE, &[0, 0]);
+                self.scan_enable(now, false);
             }
             SCAN_ENABLE => {
                 self.state = State::Scanning;
@@ -280,7 +364,13 @@ impl Host {
             }
             CREATE if self.state == State::Cancelling => self.issue(now, CANCEL, &[]),
             CREATE => self.procedure_due = Some(now.saturating_add(CONNECT_MS)),
-            DISCONNECT | CANCEL => self.procedure_due = Some(now.saturating_add(COMMAND_MS)),
+            // Core Vol 6 Part B §5.1.6. After successful Command Status,
+            // LL termination can still take the active supervision timeout.
+            // Allow one command budget for delivery without rearming on updates.
+            DISCONNECT => {
+                self.procedure_due = Some(now.saturating_add(self.supervision_ms + COMMAND_MS));
+            }
+            CANCEL => self.procedure_due = Some(now.saturating_add(COMMAND_MS)),
             _ => return Err(Error::Malformed),
         }
         Ok(())
@@ -347,7 +437,11 @@ impl Host {
                 // Disconnection complete, encryption change, hardware error, LE meta event.
                 self.issue(now, MASK, &[0x90, 0x80, 0, 0, 0, 0, 0, 0x20]);
             }
-            (MASK, 0) => self.issue(now, LE_MASK, &[0x13, 0, 0, 0, 0, 0, 0, 0]),
+            // Link updates, LTK requests and one connection and report format.
+            (MASK, 0) if self.extended() => {
+                self.issue(now, LE_MASK, &[0x14, 0x12, 0, 0, 0, 0, 0, 0])
+            }
+            (MASK, 0) => self.issue(now, LE_MASK, &[0x17, 0, 0, 0, 0, 0, 0, 0]),
             (LE_MASK, 0) => {
                 self.state = State::Ready;
                 self.emit(Event::Ready)?;
@@ -366,7 +460,11 @@ impl Host {
             }
             return Ok(());
         }
-        if self.command.as_ref().is_some_and(|c| c.opcode == CREATE) {
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|c| matches!(c.opcode, CREATE | EXT_CREATE))
+        {
             // The mandatory Command Status must precede connection complete.
             return Ok(());
         }
@@ -391,6 +489,7 @@ impl Host {
         if handle > 0xeff {
             return Err(Error::Malformed);
         }
+        self.supervision_ms = supervision_ms(&data[data.len() - 3..])?;
         self.handle = Some(handle);
         if cancelled
             || data[3] != 0
@@ -436,40 +535,52 @@ impl Host {
                 ..Address::default()
             };
             address.bytes.copy_from_slice(&data[2..8]);
-            let response = data[0] == 4;
-            let index = self.devices.iter().position(|d| d.address == address);
-            let index = match index {
-                Some(index) => index,
-                None if self.devices.len() < MAX_DEVICES => {
-                    self.devices.push(Device {
-                        address,
-                        connectable: false,
-                        rssi: None,
-                        advertising: Vec::new(),
-                        response: Vec::new(),
-                    });
-                    self.devices.len() - 1
-                }
-                None => {
-                    data = &data[10 + len..];
-                    continue;
-                }
-            };
-            let dev = &mut self.devices[index];
-            let signal = data[9 + len];
-            dev.rssi = (signal != 127).then_some(signal as i8);
-            if response {
-                dev.response = data[9..9 + len].to_vec();
-            } else {
-                dev.advertising = data[9..9 + len].to_vec();
-                dev.connectable = data[0] <= 1;
-            }
+            self.report(
+                address,
+                data[9 + len] as i8,
+                data[0] <= 1,
+                data[0] == 4,
+                &data[9..9 + len],
+            );
             data = &data[10 + len..];
         }
         if data.is_empty() {
             Ok(())
         } else {
             Err(Error::Malformed)
+        }
+    }
+
+    fn report(
+        &mut self,
+        address: Address,
+        rssi: i8,
+        connectable: bool,
+        response: bool,
+        data: &[u8],
+    ) {
+        let dev = match self.devices.iter_mut().find(|d| d.address == address) {
+            Some(d) => d,
+            None => {
+                if self.devices.len() >= MAX_DEVICES {
+                    return;
+                }
+                self.devices.push(Device {
+                    address,
+                    connectable: false,
+                    rssi: None,
+                    advertising: Vec::new(),
+                    response: Vec::new(),
+                });
+                self.devices.last_mut().unwrap()
+            }
+        };
+        dev.rssi = (rssi != 127).then_some(rssi);
+        if response {
+            dev.response = data.to_vec();
+        } else {
+            dev.advertising = data.to_vec();
+            dev.connectable = connectable;
         }
     }
 }

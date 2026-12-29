@@ -443,3 +443,51 @@ fn old_partial_acl_cannot_satisfy_new_read_after_handle_reuse() {
         }))
     );
 }
+
+#[test]
+fn disconnect_ack_and_termination_have_separate_bounded_deadlines() {
+    for units in [10u16, 400, 3200] {
+        let (mut h, id) = live();
+        let [lo, hi] = units.to_le_bytes();
+        // Successful Connection Update Complete for this handle only.
+        h.feed_event(id, 1, &[62, 10, 3, 0, 66, 0, 32, 0, 0, 0, lo, hi])
+            .unwrap();
+        h.feed_event(id, 1, &[62, 10, 3, 0, 67, 0, 32, 0, 0, 0, 50, 0])
+            .unwrap();
+        h.feed_event(id, 1, &[62, 10, 3, 1, 66, 0, 32, 0, 0, 0, 50, 0])
+            .unwrap();
+        h.disconnect(2).unwrap();
+        assert_eq!(h.take_tx(2), Some(Tx::Command(vec![6, 4, 3, 66, 0, 19])));
+        assert_eq!(h.deadline_ms(), Some(2 + COMMAND_MS));
+        h.feed_event(id, 5, &[15, 4, 0, 1, 6, 4]).unwrap();
+        let due = 5 + COMMAND_MS + 10 * u64::from(units);
+        assert_eq!(h.deadline_ms(), Some(due));
+        h.feed_event(id, 6, &[62, 10, 3, 0, 66, 0, 32, 0, 0, 0, 40, 0])
+            .unwrap();
+        assert_eq!(h.deadline_ms(), Some(due));
+        h.tick(due - 1);
+        assert_eq!(h.state(), State::Disconnecting);
+        assert!(h.peer().is_none());
+        if units == 400 {
+            h.feed_event(id, due - 1, &LOST).unwrap();
+            assert_eq!(h.state(), State::Ready);
+            assert_eq!(h.deadline_ms(), None);
+        } else {
+            h.tick(due);
+            assert_eq!(h.state(), State::Fault);
+        }
+    }
+}
+
+#[test]
+fn invalid_supervision_intervals_cannot_extend_a_link() {
+    for units in [0u16, 9, 3201, u16::MAX] {
+        let (mut h, id) = live();
+        let [lo, hi] = units.to_le_bytes();
+        assert_eq!(
+            h.feed_event(id, 1, &[62, 10, 3, 0, 66, 0, 32, 0, 0, 0, lo, hi]),
+            Err(Error::Malformed)
+        );
+        assert_eq!(h.state(), State::Fault);
+    }
+}

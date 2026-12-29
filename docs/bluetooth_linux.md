@@ -22,7 +22,7 @@ The [Bluetooth controller error table](https://www.bluetooth.com/wp-content/uplo
 | GPD | hci1 | 1-4 | Intel `8087:0a2a` | Legacy patch `ibt-hw-37.8.10-fw-22.50.19.14.f.bseq`, patch `0x43` active |
 | GPD | hci2 | 1-6 | TP-Link UB500 `2357:0604` | RTL8761BU, ROM 1, firmware `dfc6d922` |
 
-The two USB dongles on the Dell also paired with one another. The GPD Intel and its own UB500 paired locally. On that first GPD run the four-second disconnect request timed out. The disconnect event arrived later and the final state was clean. Allow time for completion and check both ends. A USB re-enumeration can reuse an HCI index while changing the USB device number.
+Under BlueZ the two USB dongles on the Dell also paired with one another. The GPD Intel and its own UB500 paired locally. On that first GPD run the four-second disconnect request timed out. The disconnect event arrived later and the final state was clean. Allow time for completion and check both ends. A USB re-enumeration can reuse an HCI index while changing the USB device number.
 
 ```sh
 uname -r
@@ -102,7 +102,7 @@ Linux also logged `Unexpected continuation: 1 bytes`. In a separate measurement 
 
 ### Extended scan timeout after disconnect
 
-Twice the Dell Barrot stopped responding to `0x2041` with PHY mask `0x05` (LE 1M and LE Coded). The second time followed successful pairing. Linux submitted the command at 600.216 s, logged timeout at 602.250 s, saw a USB disconnect at 603.232 s and enumerated the same port at 603.841 s. In a separate four-second test, `0x2041` with only LE 1M selected returned successfully and produced five extended report events. The [upstream Barrot workaround](https://github.com/torvalds/linux/commit/e11fc52c7a728fabf130adcb8f87d002b5273477) excludes LE Coded on this device. CorgOS currently issues legacy `0x200b` and `0x200c`, so this Linux timeout cannot by itself explain the earlier CorgOS stall.
+Twice the Dell Barrot stopped responding to `0x2041` with PHY mask `0x05` (LE 1M and LE Coded). The second time followed successful pairing. Linux submitted the command at 600.216 s, logged timeout at 602.250 s, saw a USB disconnect at 603.232 s and enumerated the same port at 603.841 s. In a separate four-second test, `0x2041` with only LE 1M selected returned successfully and produced five extended report events. The [upstream Barrot workaround](https://github.com/torvalds/linux/commit/e11fc52c7a728fabf130adcb8f87d002b5273477) excludes LE Coded on this device. The original CorgOS trial used legacy `0x200b` and `0x200c`, so this Linux timeout cannot by itself explain the earlier CorgOS stall.
 
 ## Repeated version reads
 
@@ -131,7 +131,44 @@ At `a17783f` the Barrot discovered a controlled GPD beacon in one scan and misse
 
 The same setup with the [endpoint fix](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) passed six consecutive Barrot probes. In a second boot, 260 consecutive probes crossed the guest transfer-ring wrap. Each run then attached, stopped a timed scan, cancelled another, finished a third, detached, probed and repeated the attach and scan sequence. Both runs passed, including the two extra probes. Maximum probe wait was 6 ms and maximum command acknowledgment was 16 ms. Both daemons retained their original restart counts and memory accounting balanced. Fedora regained both adapters with their original flags.
 
-With the Barrot initiating, the two dongles repeated the 12 authenticated reads including reconnect. With the UB500 initiating, a direct connection timed out both on a fresh boot and after the successful round. In both cases `btctl result` showed `Timeout` and the last event was `ConnectCancelled` after ten seconds. The Barrot still reported Advertising. The UB500 saw seven devices in a separate six-second scan and missed the Barrot. With the UB500 returned to BlueZ, a name-filtered LE scan also missed the guest Barrot. These observations leave reverse-role discovery and connection open. Verify advertising independently before changing command deadlines.
+With the Barrot initiating, the two dongles repeated the 12 authenticated reads including reconnect. With the UB500 initiating, a direct connection timed out both on a fresh boot and after the successful round. In both cases `btctl result` showed `Timeout` and the last event was `ConnectCancelled` after ten seconds. The Barrot still reported Advertising. The UB500 saw seven devices in a separate six-second scan and missed the Barrot. With the UB500 returned to BlueZ, a name-filtered LE scan also missed the guest Barrot. The controller already acknowledged each advertising command. An independent receiver was needed to tell whether the advertisement reached the air.
+
+### Advertising command comparison
+
+Both Dell radios reported Advertising in the same CorgOS guest. A name-filtered BlueZ scan on the GPD Intel saw the UB500 at −67 dBm and missed the Barrot during the 15-second window. When Fedora advertised a non-connectable local name on the same Barrot, the GPD received it at −65 dBm.
+
+We then claimed the idle Barrot through libusb on Fedora and repeated the CorgOS initialization sequence. Each six-second trial began with HCI Reset, used a distinct suffix on the local name to distinguish cached reports, and ended with advertising disabled. The GPD scanned continuously within each group. Each command completed successfully.
+
+| HCI setup on Dell Barrot | GPD Intel observation |
+| --- | --- |
+| Six legacy trials varying public or static random address, explicit empty scan response, and connectability | 0/6 names |
+| Legacy public connectable control | Missed |
+| Extended commands, public connectable | Seen at −65 dBm |
+| Extended commands, static random connectable | Seen at −71 dBm |
+| Extended commands, static random non-connectable | Seen at −71 dBm |
+| Extended commands, public connectable with empty scan response | Seen at −65 dBm |
+| Repeated legacy public connectable control | Missed |
+
+The connectable cases all requested legacy `ADV_IND` with a 100–150 ms interval on all three advertising channels. Extended HCI commands can still produce this legacy packet. Compare [Linux advertising setup](https://github.com/gregkh/linux/blob/v7.3.10/net/bluetooth/hci_sync.c#L1485-L1625) and the [CorgOS implementation](../corgos/bluetooth/src/peripheral.rs). The observations identify a working setup for this revision. They do not establish what the firmware did internally.
+
+### Delayed Disconnection Complete
+
+The extended commands allowed the two Dell dongles to discover each other, pair in both directions and resume encryption after reconnect. A separate timeout then appeared after the last encrypted read. When the Barrot was central, the UB500 received a remote disconnect (`0x13`) within 100 ms. The local command had been acknowledged, but CorgOS reset the Barrot two seconds later while still waiting for Disconnection Complete. With the UB500 initiating, eight consecutive pairings, eight reconnects and 96 reads completed without this reset.
+
+A diagnostic guest retained the two-second command watchdog and allowed five seconds after a successful Disconnect status. Twelve alternating pairings, twelve reconnects and 144 encrypted reads completed. In two of the 24 disconnects the local controller reported connection timeout (`0x08`) after 3,968 and 4,013 ms, measured through the console. The other side had already reported `0x13`. The maximum command acknowledgment was 17 ms and neither daemon restarted.
+
+These measurements explain the premature host reset. The delay is consistent with the four-second supervision timeout. The experiment did not capture link-layer acknowledgments, so the cause of the controller delay is still open. The [driver deadline](bluetooth_usb.md#specification-and-model-coverage) now follows the actual connection parameters.
+
+### Verification with the negotiated timeout
+
+The Dell built and ran the updated host on Fedora in x86-64-v3 and AArch64 software-controller guests. The physical tests used the x86-64 guest and the same two external dongles.
+
+| Run | New pairings | Encrypted reconnects | Verified reads | Disconnects |
+| --- | ---: | ---: | ---: | ---: |
+| Alternate central every round, use both known addresses | 12 | 12 | 144 | 24 |
+| Discover before connecting, one round per direction | 2 | 2 | 24 | 4 |
+
+Both radios returned to Ready after each disconnect. The stress run included one 4,008 ms termination with local reason `0x08`. The longest command acknowledgment in that run was 16 ms. Memory accounting balanced, neither daemon restarted and both controllers returned to Fedora idle and unpaired. The measurements cover one physical pair on one laptop. See the [remaining release checks](bluetooth_plan.md#release-criteria-for-030).
 
 ## Follow the kernel path
 

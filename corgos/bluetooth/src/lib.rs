@@ -191,6 +191,7 @@ pub struct Host {
     command: Option<hci::Command>,
     credits: u8,
     procedure_due: Option<u64>,
+    supervision_ms: u64,
     // Scanning and advertising are mutually exclusive. A nonzero duration
     // tracks setup until enable completes, then procedure_due owns the timer.
     window_ms: u32,

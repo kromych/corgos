@@ -1,8 +1,9 @@
 //! One LE central attempt, followed by reuse of the same peer and handle
 //! on a fresh attachment. Explore command submission, HCI replies, remote
 //! disconnect and local deadlines independently. Each prefix is replayed
-//! against the production Host, so equal public states with different
-//! outstanding commands or handles are never merged.
+//! against the production Host for both legacy and Barrot extended 1M
+//! initiation. Equal public states with different outstanding commands
+//! or handles are never merged.
 //!
 //! The controller sends Command Status before LE Connection Complete.
 //! A submitted command can lose its reply. Time advances to the next
@@ -11,6 +12,7 @@ use crate::model_checker::{check_progress, FormalModel};
 use corgos_bluetooth::{Address, Error, Event, Host, State, Tx, COMMAND_MS, CONNECT_MS};
 
 const CREATE: u16 = 0x200d;
+const EXT_CREATE: u16 = 0x2043;
 const CANCEL: u16 = 0x200e;
 const DISCONNECT: u16 = 0x0406;
 const PEER: Address = Address {
@@ -22,7 +24,42 @@ const LINK: [u8; 21] = [
 ];
 const LOST: [u8; 6] = [5, 4, 0, 0x42, 0, 0x16];
 
-fn submit(host: &mut Host, now: u64, opcode: u16) {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Family {
+    Legacy,
+    Barrot,
+}
+
+const FAMILIES: [Family; 2] = [Family::Legacy, Family::Barrot];
+
+impl Family {
+    // Keep the transition graph and traces identical. Only translate to the
+    // controller's command and event formats at the Host boundary.
+    fn opcode(self, op: u16) -> u16 {
+        match (self, op) {
+            (Self::Barrot, CREATE) => EXT_CREATE,
+            _ => op,
+        }
+    }
+
+    fn create_status(self) -> [u8; 6] {
+        let [lo, hi] = self.opcode(CREATE).to_le_bytes();
+        [15, 4, 0, 1, lo, hi]
+    }
+
+    fn link(self) -> Vec<u8> {
+        let mut frame = LINK.to_vec();
+        if self == Self::Barrot {
+            frame[1..3].copy_from_slice(&[31, 0x0a]);
+            // Enhanced Connection Complete v1 inserts two unused RPAs.
+            frame.splice(14..14, [0; 12]);
+        }
+        frame
+    }
+}
+
+fn submit(host: &mut Host, now: u64, family: Family, op: u16) {
+    let opcode = family.opcode(op);
     let Some(Tx::Command(bytes)) = host.take_tx(now) else {
         panic!("missing HCI command {opcode:#06x}");
     };
@@ -33,6 +70,20 @@ fn submit(host: &mut Host, now: u64, opcode: u16) {
             assert_eq!(bytes[8], u8::from(PEER.random));
             assert_eq!(bytes[9..15], PEER.bytes);
         }
+        EXT_CREATE => {
+            assert_eq!(bytes[2..6], [26, 0, 0, u8::from(PEER.random)]);
+            assert_eq!(bytes[6..12], PEER.bytes);
+            assert_eq!(bytes[12..17], [1, 96, 0, 48, 0]);
+        }
+        0x0c6d => assert_eq!(bytes[3..], [1, 0]),
+        0x2001 => {
+            let mask = match family {
+                Family::Legacy => [0x17, 0],
+                Family::Barrot => [0x14, 0x12],
+            };
+            assert_eq!(bytes[3..5], mask);
+            assert_eq!(bytes[5..], [0; 6]);
+        }
         CANCEL => assert_eq!(bytes.len(), 3),
         DISCONNECT => assert_eq!(&bytes[3..], &[0x42, 0, 0x13]),
         _ => {}
@@ -40,25 +91,34 @@ fn submit(host: &mut Host, now: u64, opcode: u16) {
     assert!(host.take_tx(now).is_none());
 }
 
-// Minimal LE-only software controller with one dedicated ACL buffer.
-fn attach(host: &mut Host, now: u64) -> u64 {
+// Both controller profiles have one dedicated ACL buffer.
+fn attach(host: &mut Host, now: u64, family: Family) -> u64 {
     let id = host.attach(now).unwrap();
-    for (opcode, payload) in [
-        (0x0c03, &[][..]),
-        (0x1001, &[8, 0, 0, 8, 2, 0, 0, 0]),
-        (0x1003, &[0, 0, 0, 0, 0x60, 0, 0, 0]),
-        (0x2003, &[1, 0, 0, 0, 0, 0, 0, 0]),
-        (0x1009, &[6, 5, 4, 3, 2, 1]),
-        (0x2002, &[27, 0, 1]),
-        (0x0c01, &[]),
-        (0x2001, &[]),
-    ] {
-        submit(host, now, opcode);
+    let mut complete = |opcode: u16, payload: &[u8]| {
+        submit(host, now, family, opcode);
         let [lo, hi] = opcode.to_le_bytes();
         let mut reply = vec![0x0e, 4 + payload.len() as u8, 1, lo, hi, 0];
         reply.extend_from_slice(payload);
         host.feed_event(id, now, &reply).unwrap();
+    };
+    complete(0x0c03, &[]);
+    match family {
+        Family::Legacy => {
+            complete(0x1001, &[8, 0, 0, 8, 2, 0, 0, 0]);
+            complete(0x1003, &[0, 0, 0, 0, 0x60, 0, 0, 0]);
+            complete(0x2003, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        Family::Barrot => {
+            complete(0x1001, &[13, 2, 2, 13, 0xe7, 8, 2, 0]);
+            complete(0x1003, &[0, 0, 0, 0, 0x40, 0, 0, 0]);
+            complete(0x0c6d, &[]);
+            complete(0x2003, &[1, 16, 0, 0, 0, 0, 0, 0]);
+        }
     }
+    complete(0x1009, &[6, 5, 4, 3, 2, 1]);
+    complete(0x2002, &[27, 0, 1]);
+    complete(0x0c01, &[]);
+    complete(0x2001, &[]);
     assert_eq!(host.pop_event(), Some(Event::Ready));
     id
 }
@@ -114,7 +174,8 @@ impl Phase {
             }
             Live => (State::Connected, None, None),
             QueueDisconnect => (State::Disconnecting, Some(DISCONNECT), short),
-            AwaitCancelWithHandle | DrainCancel | SentDisconnect | DrainDisconnect | AwaitLoss => {
+            AwaitLoss => (State::Disconnecting, None, Some(4000 + COMMAND_MS)),
+            AwaitCancelWithHandle | DrainCancel | SentDisconnect | DrainDisconnect => {
                 (State::Disconnecting, None, short)
             }
             Idle | Recovered => (State::Ready, None, None),
@@ -130,13 +191,17 @@ struct Attempt {
 }
 
 struct Connection {
+    family: Family,
     reuse_on_cancel_ack: bool,
 }
 
 impl FormalModel for Connection {
     type State = Attempt;
     fn name(&self) -> &'static str {
-        "Bluetooth LE connection lifetime"
+        match self.family {
+            Family::Legacy => "Bluetooth LE connection lifetime (legacy)",
+            Family::Barrot => "Bluetooth LE connection lifetime (Barrot extended 1M)",
+        }
     }
 
     fn initial_states(&self) -> Vec<Attempt> {
@@ -241,13 +306,15 @@ impl FormalModel for Connection {
         use Action::*;
         let mut host = Host::new();
         let mut now = 0;
-        let id = attach(&mut host, now);
+        let family = self.family;
+        let link = family.link();
+        let id = attach(&mut host, now, family);
         host.connect(now, PEER).unwrap();
         let mut published = None;
         for &step in &s.trace {
             let before = host.state();
             match step {
-                Send(op) => submit(&mut host, now, op),
+                Send(op) => submit(&mut host, now, family, op),
                 Cancel => host.cancel(now).unwrap(),
                 Disconnect => host.disconnect(now).unwrap(),
                 Deadline => {
@@ -255,7 +322,7 @@ impl FormalModel for Connection {
                     host.tick(now);
                 }
                 Reply(op, status) => {
-                    let [lo, hi] = op.to_le_bytes();
+                    let [lo, hi] = family.opcode(op).to_le_bytes();
                     let frame = if op == CANCEL {
                         [14, 4, 1, lo, hi, status]
                     } else {
@@ -269,7 +336,7 @@ impl FormalModel for Connection {
                     }
                 }
                 Connected | WrongType | Failed => {
-                    let mut frame = LINK;
+                    let mut frame = link.clone();
                     frame[3] = u8::from(step == Failed) * 2;
                     frame[7] = u8::from(step != WrongType);
                     host.feed_event(id, now, &frame).unwrap();
@@ -277,17 +344,18 @@ impl FormalModel for Connection {
                 Lost => host.feed_event(id, now, &LOST).unwrap(),
                 Reattach => {
                     if before == State::Fault {
-                        assert_eq!(host.feed_event(id, now, &LINK), Err(Error::Detached));
+                        assert_eq!(host.feed_event(id, now, &link), Err(Error::Detached));
                         assert!(host.connection().is_none());
                     }
                     host.detach(id).unwrap();
-                    let fresh = attach(&mut host, now);
+                    let fresh = attach(&mut host, now, family);
                     host.connect(now, PEER).unwrap();
-                    submit(&mut host, now, CREATE);
-                    host.feed_event(fresh, now, &[15, 4, 0, 1, 13, 32]).unwrap();
-                    assert_eq!(host.feed_event(id, now, &LINK), Err(Error::Stale));
+                    submit(&mut host, now, family, CREATE);
+                    host.feed_event(fresh, now, &family.create_status())
+                        .unwrap();
+                    assert_eq!(host.feed_event(id, now, &link), Err(Error::Stale));
                     assert!(host.connection().is_none());
-                    host.feed_event(fresh, now, &LINK).unwrap();
+                    host.feed_event(fresh, now, &link).unwrap();
                     assert_eq!(host.pop_event(), Some(Event::Connected(PEER)));
                     assert_eq!(host.connection().unwrap().peer, PEER);
                     assert_ne!(host.connection(), published);
@@ -321,7 +389,7 @@ impl FormalModel for Connection {
             return Err("peer exposed outside a live connection".into());
         }
         if let Some(op) = command {
-            submit(&mut host, now, op);
+            submit(&mut host, now, family, op);
         } else if host.take_tx(now).is_some() {
             return Err("unexpected command or double submission".into());
         }
@@ -338,33 +406,38 @@ impl FormalModel for Connection {
 
 #[test]
 fn connection_progress_and_negative_control() {
-    let model = |reuse_on_cancel_ack| Connection {
-        reuse_on_cancel_ack,
-    };
-    let stats = check_progress(&model(false), 2048).unwrap();
-    println!("{stats:?}");
-    assert!(stats.states_explored > 200);
-    let error = check_progress(&model(true), 2048).unwrap_err();
-    assert!(error.contains("cancel accepted"), "{error}");
+    for family in FAMILIES {
+        let model = |reuse_on_cancel_ack| Connection {
+            family,
+            reuse_on_cancel_ack,
+        };
+        let stats = check_progress(&model(false), 2048).unwrap();
+        println!("{stats:?}");
+        assert!(stats.states_explored > 200);
+        let error = check_progress(&model(true), 2048).unwrap_err();
+        assert!(error.contains("cancel accepted"), "{error}");
+    }
 }
 
 #[test]
 fn create_deadline_precedes_delivery_at_the_same_instant() {
-    for time in [CONNECT_MS - 1, CONNECT_MS, CONNECT_MS + 1] {
-        let mut host = Host::new();
-        let id = attach(&mut host, 0);
-        host.connect(0, PEER).unwrap();
-        submit(&mut host, 0, CREATE);
-        host.feed_event(id, 0, &[15, 4, 0, 1, 13, 32]).unwrap();
-        host.feed_event(id, time, &LINK).unwrap();
-        if time < CONNECT_MS {
-            assert_eq!(host.peer(), Some(PEER));
-            assert_eq!(host.pop_event(), Some(Event::Connected(PEER)));
-        } else {
-            assert_eq!(host.peer(), None);
-            assert_eq!(host.pop_event(), Some(Event::Error(Error::Timeout)));
-            assert_eq!(host.pop_event(), Some(Event::ConnectCancelled));
-            submit(&mut host, time, DISCONNECT);
+    for family in FAMILIES {
+        for time in [CONNECT_MS - 1, CONNECT_MS, CONNECT_MS + 1] {
+            let mut host = Host::new();
+            let id = attach(&mut host, 0, family);
+            host.connect(0, PEER).unwrap();
+            submit(&mut host, 0, family, CREATE);
+            host.feed_event(id, 0, &family.create_status()).unwrap();
+            host.feed_event(id, time, &family.link()).unwrap();
+            if time < CONNECT_MS {
+                assert_eq!(host.peer(), Some(PEER));
+                assert_eq!(host.pop_event(), Some(Event::Connected(PEER)));
+            } else {
+                assert_eq!(host.peer(), None);
+                assert_eq!(host.pop_event(), Some(Event::Error(Error::Timeout)));
+                assert_eq!(host.pop_event(), Some(Event::ConnectCancelled));
+                submit(&mut host, time, family, DISCONNECT);
+            }
         }
     }
 }
