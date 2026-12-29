@@ -408,7 +408,7 @@ fn stat_fd_kind(st: &PosixState, kind: &FdKind) -> Result<PosixStat, i32> {
     }
 }
 
-fn stat_virt_or_host(
+pub(super) fn stat_virt_or_host(
     st: &mut PosixState,
     pid: u32,
     dirfd: i32,
@@ -1321,14 +1321,15 @@ pub fn handle_linux_path_ops(
                     if let Err(e) = st.check_dir_read_perm(pid, &path) {
                         return Some(e as i64);
                     }
-                    match st.vfs_call_owned(PosixOp::GetDents, &path, offset as u64, 0, media_id) {
+                    match st.vfs_call_owned(PosixOp::GetDentsLong, &path, offset as u64, 0, media_id) {
                         Ok(r) if (r.words[0] as i64) > 0 => {
-                            let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirent>();
+                            let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirentLong>();
                             let cnt = (r.words[0] as usize).min(max_ents);
-                            // SAFETY: `st.shm_data_va` maps `IPC_SHM_MAX` bytes populated by `vfsd` with `cnt` `PosixDirent`s.
+                            // SAFETY: GetDentsLong writes aligned PosixDirentLong records
+                            // to the mapped data window. The count is bounded by that window.
                             let ents = unsafe {
                                 core::slice::from_raw_parts(
-                                    st.shm_data_va as *const PosixDirent,
+                                    st.shm_data_va as *const PosixDirentLong,
                                     cnt,
                                 )
                             };
@@ -1364,8 +1365,6 @@ pub fn handle_linux_path_ops(
             Some(0)
         }
         LinuxSyscall::UtimensAt => {
-            const LINUX_UTIME_NOW: i64 = 0x3FFF_FFFF;
-            const LINUX_UTIME_OMIT: i64 = 0x3FFF_FFFE;
             let nofollow = (a3 as u32 & AT_SYMLINK_NOFOLLOW) != 0;
             let (atime, mtime) = if a2 == 0 {
                 (UTIME_NOW_IPC, UTIME_NOW_IPC)
@@ -1374,19 +1373,19 @@ pub fn handle_linux_path_ops(
                 if sys::vm_read(aspace, a2, &mut ts).is_err() {
                     return Some(-EFAULT as i64);
                 }
-                let parse_ts = |off: usize| -> u32 {
-                    let sec = i64::from_le_bytes(ts[off..off + 8].try_into().unwrap());
-                    let nsec = i64::from_le_bytes(ts[off + 8..off + 16].try_into().unwrap());
-                    if nsec == LINUX_UTIME_NOW {
-                        UTIME_NOW_IPC
-                    } else if nsec == LINUX_UTIME_OMIT {
-                        UTIME_OMIT_IPC
-                    } else {
-                        (sec.max(0) as u64).min((u32::MAX - 2) as u64) as u32
-                    }
-                };
-                (parse_ts(0), parse_ts(16))
+                match decode_file_times(&ts, st.procs.get(&pid)?.abi) {
+                    Ok(pair) => pair,
+                    Err(e) => return Some(-i64::from(e)),
+                }
             };
+            if atime == UTIME_OMIT_IPC && mtime == UTIME_OMIT_IPC {
+                // FreeBSD still looks up the path. Neither ABI changes ctime.
+                if super::freebsd::active(st, pid) {
+                    let raw = st.read_remote_cstr(aspace, a1);
+                    return Some(stat_virt_or_host(st, pid, a0 as i32, &raw, a3 as u32).map_or_else(i64::from, |_| 0));
+                }
+                return Some(0);
+            }
             let target_host = if a1 == 0 {
                 // `futimens(dirfd, times)`
                 match st.checked_fd_path(pid, a0 as usize) {

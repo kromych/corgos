@@ -368,6 +368,55 @@ fn freebsd_rfork_rejects_rfspawn_for_libc_vfork_fallback() {
 }
 
 #[test]
+fn freebsd_file_metadata_translates_flags_before_dispatch() {
+    use corgos_abi::posix::{EFAULT, EINVAL, EOPNOTSUPP};
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut a = [0x2000, 1, 0, 0, 0, 0];
+        assert_eq!(decode(arch, 376, &mut a), Ok(LinuxSyscall::Access));
+        a[1] = 8;
+        assert_eq!(decode(arch, 376, &mut a), Err(EINVAL));
+        let mut path = [AT_FDCWD as u64, 0x2000, 0o755, 0, 0, 0];
+        assert_eq!(decode(arch, 490, &mut path), Ok(LinuxSyscall::FchmodAt));
+        path[3] = 0x200;
+        assert_eq!(decode(arch, 490, &mut path), Err(EOPNOTSUPP));
+        path[2] = 0x3000;
+        assert_eq!(decode(arch, 547, &mut path), Ok(LinuxSyscall::UtimensAt));
+        assert_eq!(path[3], u64::from(AT_SYMLINK_NOFOLLOW));
+        assert_eq!(decode(arch, 547, &mut path), Err(EINVAL));
+        path[2] = 1;
+        assert_eq!(decode(arch, 489, &mut path), Ok(LinuxSyscall::FaccessAt));
+        path[1] = 0;
+        path[3] = 0;
+        assert_eq!(decode(arch, 547, &mut path), Err(EFAULT));
+    }
+}
+
+#[test]
+fn file_time_sentinels_are_specific_to_each_guest_abi() {
+    use corgos_abi::posix::{EINVAL, UTIME_NOW_IPC, UTIME_OMIT_IPC};
+    for (abi, other, now) in [
+        (ImageAbi::FreeBsd, ImageAbi::Linux, -1_i64),
+        (ImageAbi::Linux, ImageAbi::FreeBsd, 0x3fff_ffff),
+    ] {
+        let mut times = [0; 32];
+        times[..8].copy_from_slice(&(-1_i64).to_le_bytes());
+        times[8..16].copy_from_slice(&now.to_le_bytes());
+        times[24..].copy_from_slice(&(now - 1).to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Ok((UTIME_NOW_IPC, UTIME_OMIT_IPC)));
+        times[..8].copy_from_slice(&42_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, other), Err(EINVAL));
+        times[8..16].copy_from_slice(&999_999_999_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Ok((42, UTIME_OMIT_IPC)));
+        times[8..16].copy_from_slice(&1_000_000_000_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Err(EINVAL));
+        times[8..16].fill(0);
+        times[..8].copy_from_slice(&i64::from(UTIME_OMIT_IPC).to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Err(EINVAL));
+    }
+}
+
+#[test]
 fn freebsd_numbers_never_fall_through_to_linux() {
     use corgos_elf_posix::freebsd_abi::decode;
     for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
@@ -397,6 +446,25 @@ fn freebsd_numbers_never_fall_through_to_linux() {
         assert_eq!(a[2], 0o2001101);
         a[2] = 0x100;
         assert!(decode(arch, 499, &mut a).is_err());
+    }
+}
+
+#[test]
+fn guest_directory_records_preserve_long_names_and_record_boundaries() {
+    use corgos_abi::posix::PosixDirentLong;
+    let name = "x".repeat(255);
+    let entry = PosixDirentLong::encode(7, 1, &name).unwrap();
+    for (abi, header) in [(ImageAbi::Linux, 19), (ImageAbi::FreeBsd, 24)] {
+        let (wire, count) = directory_records(&[entry, entry], 280, 9, abi);
+        assert_eq!((wire.len(), count), (280, 1));
+        assert_eq!(&wire[8..16], &10_u64.to_le_bytes());
+        assert_eq!(&wire[16..18], &280_u16.to_le_bytes());
+        if abi == ImageAbi::FreeBsd {
+            assert_eq!(&wire[20..22], &255_u16.to_le_bytes());
+        }
+        assert_eq!(&wire[header..header + name.len()], name.as_bytes());
+        assert_eq!(wire[header + name.len()], 0);
+        assert_eq!(directory_records(&[entry], 279, 9, abi).1, 0);
     }
 }
 

@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-from test_jails import ARCHES, Jail, ROOT, run, snapshot, usage, wait_listener
+from test_jails import ARCHES, Jail, ROOT, long_names, run, snapshot, usage, wait_listener
 
 # SHA-256 of base.txz from each release MANIFEST on download.freebsd.org.
 BASE = {
@@ -23,6 +23,7 @@ BASE = {
     "aarch64": ("arm64", "aarch64", "c456bf75ee3d0b4da0b0b527402b0a9e61497f02756b2cc5801b51e80b3f90c4"),
 }
 FILES = {
+    "bin/chmod", "usr/bin/touch",
     "bin/echo", "bin/cat", "bin/pwd", "bin/cp", "bin/ln", "bin/ls", "bin/mkdir", "bin/sh",
     "usr/bin/true", "usr/bin/false", "usr/bin/nc", "usr/bin/uname", "usr/bin/make", "libexec/ld-elf.so.1",
     "lib/libc.so.7", "lib/libutil.so.9", "lib/libtinfow.so.9", "lib/libedit.so.8",
@@ -120,10 +121,19 @@ def exercise(g: Jail) -> None:
     g.check(prefix + "/bin/cp /etc/message /tmp/copy/data")
     expect_line(g.check(prefix + "/bin/ls -1 /tmp/copy"), "data")
     expect_line(g.check(prefix + "/bin/cat /tmp/copy/data"), MESSAGE)
+    # Kernel link recipes use these tools on the version file and final ELF.
+    for mode in ("0755", "0644"):
+        result = g.check(prefix + f"/bin/chmod {mode} /tmp/copy/data")
+        if "Function not implemented" in result:
+            raise RuntimeError("chmod could not probe ACL support")
+        g.check(prefix + "/bin/sh -c 'test -x /tmp/copy/data'", ok=mode == "0755")
+    g.check(prefix + "/usr/bin/touch /tmp/copy/data")
+    expect_line(g.check(prefix + "/bin/cat /tmp/copy/data"), MESSAGE)
     g.check(prefix + "/bin/ln /tmp/copy/data /tmp/hard")
     g.check(prefix + "/bin/ln -s hard /tmp/relative")
     expect_line(g.check(prefix + "/bin/cat /tmp/relative"), MESSAGE)
     g.check("jail exec server /bin/cat /tmp/copy/data", ok=False)
+    long_names(g, prefix + "/bin/")
     print("PASS FreeBSD startup, file and directory operations, independent roots")
     # Both nc processes are stock FreeBSD binaries, including their socket ABI.
     g.command("jail exec server /usr/bin/nc -4 -n -l -d -w 3 127.0.0.1 19091 > /jails/server/tmp/result &")

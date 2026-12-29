@@ -1,7 +1,7 @@
 //! FreeBSD 14 ELF64 wire formats for amd64 and arm64.
 //! See FreeBSD releng/14.4 sys/sys/{syscall,fcntl,stat,mman}.h.
 
-use crate::linux_abi::{linux_o_directory, LinuxArch, LinuxSyscall, AT_FDCWD, AT_SYMLINK_FOLLOW};
+use crate::linux_abi::{linux_o_directory, LinuxArch, LinuxSyscall, AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW};
 use alloc::{vec, vec::Vec};
 use corgos_abi::posix::*;
 
@@ -101,7 +101,13 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         30 => Accept,
         31 => GetPeerName,
         32 => GetSockName,
-        33 => Access,
+        33 | 376 => {
+            // eaccess uses the effective credentials checked by the jail.
+            if a[1] as u32 & !7 != 0 {
+                return Err(EINVAL);
+            }
+            Access
+        }
         39 => GetPPid,
         41 => Dup,
         43 => GetEgid,
@@ -213,7 +219,15 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
         478 => Lseek,
         479 => Truncate,
         480 => Ftruncate,
-        489 if a[3] == 0 => FaccessAt,
+        489 if matches!(a[3] as u32, 0 | 0x100) => {
+            if a[2] as u32 & !7 != 0 {
+                return Err(EINVAL);
+            }
+            FaccessAt
+        }
+        // The shared chmod handler always follows the final symlink.
+        490 if a[3] as u32 == 0 => FchmodAt,
+        490 => return Err(EOPNOTSUPP),
         495 if a[4] as u32 & !AT_SYMLINK_FOLLOW == 0 => LinkAt,
         496 => MkdirAt,
         499 => {
@@ -239,11 +253,23 @@ pub fn decode(arch: LinuxArch, nr: u64, a: &mut [u64; 6]) -> Result<LinuxSyscall
             Pipe2
         }
         545 if a[3] == 0 => PPoll,
+        547 => {
+            // A null pathname selects futimens in the shared handler.
+            if a[1] == 0 {
+                return Err(EFAULT);
+            }
+            a[3] = match a[3] as u32 {
+                0 => 0,
+                0x200 => u64::from(AT_SYMLINK_NOFOLLOW),
+                _ => return Err(EINVAL),
+            };
+            UtimensAt
+        }
         551 => Fstat,
         552 => {
             a[3] = match a[3] {
                 0 => 0,
-                0x200 => 0x100,
+                0x200 => u64::from(AT_SYMLINK_NOFOLLOW),
                 _ => return Err(EINVAL),
             };
             NewFstatAt

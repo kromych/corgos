@@ -4,7 +4,7 @@ use corgos_abi::{cap::CapId, ipc::IpcMsg, posix::*};
 use corgos_elf_posix::{
     elf_loader::ImageAbi,
     freebsd_abi,
-    linux_abi::{serialize_linux_stat, LinuxArch, LinuxSyscall, ARCH_SET_FS},
+    linux_abi::{serialize_linux_stat, LinuxArch, LinuxSyscall, ARCH_SET_FS, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
 };
 use libcorgo::sys;
 
@@ -42,6 +42,14 @@ pub(super) fn translate(
             a[0] = ARCH_SET_FS;
             a[1] = u64::from_le_bytes(fs);
             Ok(LinuxSyscall::ArchPrctl)
+        }
+        191 | 513 if matches!(a[1] as u32, 59 | 64) => {
+            // pathconf/lpathconf for _PC_ACL_EXTENDED and _PC_ACL_NFS4.
+            // Neither ACL model is present. Still require a valid, accessible path.
+            let flags = if msg.tag == 513 { AT_SYMLINK_NOFOLLOW } else { 0 };
+            let path = st.read_remote_cstr(aspace, a[0]);
+            super::fs::stat_virt_or_host(st, pid, AT_FDCWD, &path, flags).map_err(i64::from)?;
+            Err(0)
         }
         194 => {
             let proc = st.procs.get(&pid).ok_or(-(ESRCH as i64))?;
