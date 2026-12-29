@@ -55,6 +55,33 @@ fn passwords_never_render_and_endpoint_edits_require_reentry() {
 }
 
 #[test]
+fn login_navigation_keeps_the_password_and_provider_defaults() {
+    let mut m = Mail::new("/home/test");
+    for _ in 0..3 {
+        m.key(KEY_F2, 10);
+    }
+    type_text(&mut m, "me@example.test");
+    m.focus_field(PASSWORD);
+    type_text(&mut m, "testpass");
+    for field in 0..PASSWORD {
+        m.focus_field(field);
+        for key in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END, KEY_DELETE] {
+            m.key(key, 10);
+        }
+        if m.field(field).is_empty() {
+            m.key(21, 10);
+        }
+        assert!(m.account.profile == Profile::ICloud);
+        assert_eq!(m.account.imap_user(), "me");
+        assert_eq!(m.field(PASSWORD), "********");
+    }
+    m.focus_field(1);
+    m.key(KEY_BS, 10);
+    assert!(m.account.profile == Profile::Manual);
+    assert!(m.account.password().is_empty());
+}
+
+#[test]
 fn cancellation_cannot_publish_a_stale_reply() {
     let mut m = logged_in();
     m.key(KEY_ENTER, 10);
@@ -117,6 +144,28 @@ fn reply_uses_explicit_address_and_never_forwards_original_files() {
     m.key(b'y' as u16, 10);
     assert_eq!(m.page, Page::Inbox);
     assert!(m.draft.body.is_empty());
+}
+
+#[test]
+fn reply_subject_fits_the_draft_even_after_prefixing_unicode_text() {
+    for (subject, expected, shortened) in [
+        ("x".repeat(180), format!("Re: {}", "x".repeat(176)), true),
+        (
+            format!("RE: x{}", "🐾".repeat(100)),
+            format!("RE: x{}", "🐾".repeat(43)),
+            true,
+        ),
+        ("π".repeat(88), format!("Re: {}", "π".repeat(88)), false),
+    ] {
+        let mut m = logged_in();
+        m.page = Page::Read;
+        m.letter.row.subject = subject;
+        m.act(Action::Reply);
+        assert_eq!(m.draft.subject, expected);
+        assert!(m.draft.subject.len() <= corgos_net::mail::MAX_SUBJECT);
+        assert_eq!(m.status.contains("shortened"), shortened);
+        assert!(m.status.contains("reply address"));
+    }
 }
 
 #[test]

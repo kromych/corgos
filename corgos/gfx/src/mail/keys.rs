@@ -36,7 +36,7 @@ impl Mail {
             (Page::Login, 4) => Some((&mut self.account.incoming, 254)),
             (Page::Login, 5) => Some((&mut self.account.outgoing, 254)),
             (Page::Compose, 0) => Some((&mut self.draft.to, 254)),
-            (Page::Compose, 1) => Some((&mut self.draft.subject, 180)),
+            (Page::Compose, 1) => Some((&mut self.draft.subject, SUBJECT_BYTES)),
             (Page::Compose, BODY) => Some((&mut self.draft.body, 256 * 1024)),
             (Page::Attach | Page::Save, 0) => Some((&mut self.path, 1024)),
             _ => None,
@@ -90,7 +90,8 @@ impl Mail {
         let Some((field, limit)) = self.edit_field() else {
             return;
         };
-        let mut pos = field.floor_char_boundary(pos.min(field.len()));
+        let previous_len = field.len();
+        let mut pos = field.floor_char_boundary(pos.min(previous_len));
         match key {
             KEY_LEFT => pos = field.floor_char_boundary(pos.saturating_sub(1)),
             KEY_RIGHT => pos = field.ceil_char_boundary(pos + 1),
@@ -139,8 +140,9 @@ impl Mail {
                 pos += c.len_utf8();
             }
         }
+        let edited = field.len() != previous_len;
         self.cursor = pos;
-        if self.page == Page::Login {
+        if edited && self.page == Page::Login {
             self.account.forget();
             if matches!(self.focus, 1..=3) {
                 self.account.profile = Profile::Manual;

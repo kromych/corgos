@@ -8,6 +8,8 @@ use corgos_elf_posix::editor::{Decoder, Key};
 use corgos_gfx::mail::{Mail, Page};
 use libposix as posix;
 
+#[path = "tui/prompt.rs"]
+mod prompt;
 #[path = "tui/view.rs"]
 mod view;
 
@@ -64,6 +66,49 @@ impl Keys {
     }
 }
 
+enum Input {
+    Idle,
+    Retry,
+    Bytes(usize),
+}
+
+fn read_input(input: &mut [u8], timeout: i32) -> Result<Input> {
+    let mut poll = [PollFd {
+        fd: 0,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let ready = posix::poll_timeout(&mut poll, timeout);
+    if ready == -EINTR {
+        return Ok(Input::Retry);
+    }
+    if ready == 0 {
+        return Ok(Input::Idle);
+    }
+    if ready < 0
+        || poll[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0
+        || poll[0].revents & POLLIN == 0
+    {
+        return Err("terminal disconnected");
+    }
+    let n = posix::read_private(0, input);
+    if n == -EINTR as isize || n == -EAGAIN as isize {
+        return Ok(Input::Retry);
+    }
+    if n <= 0 {
+        return Err("terminal read failed");
+    }
+    Ok(Input::Bytes(n as usize))
+}
+
+fn discard_pending() -> Result<bool> {
+    let mut extra = [0; 256];
+    let result = read_input(&mut extra, 20);
+    extra.fill(0);
+    core::hint::black_box(&extra);
+    result.map(|input| !matches!(input, Input::Idle))
+}
+
 fn interactive(mail: &mut Mail) -> Result<()> {
     let mut loader = Loader::default();
     let mut keys = Keys::default();
@@ -81,11 +126,6 @@ fn interactive(mail: &mut Mail) -> Result<()> {
             redraw = false;
         }
         let rows = view.visible(mail.page);
-        let mut poll = [PollFd {
-            fd: 0,
-            events: POLLIN,
-            revents: 0,
-        }];
         let timeout = if keys.decoder.waiting() {
             100
         } else if mail.busy() {
@@ -93,48 +133,32 @@ fn interactive(mail: &mut Mail) -> Result<()> {
         } else {
             400
         };
-        let ready = posix::poll_timeout(&mut poll, timeout);
-        if ready == -EINTR {
-            continue;
-        }
-        if ready == 0 {
-            if keys.decoder.timeout().is_some() {
-                mail.key(KEY_ESC, rows);
-                redraw = true;
-            }
-            continue;
-        }
-        if ready < 0
-            || poll[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0
-            || poll[0].revents & POLLIN == 0
-        {
-            return Err("terminal disconnected");
-        }
-        let n = posix::read_private(0, &mut input);
-        if n == -EINTR as isize || n == -EAGAIN as isize {
-            continue;
-        }
-        if n <= 0 {
-            return Err("terminal read failed");
-        }
-        for &byte in &input[..n as usize] {
-            let old = mail.page;
-            if size.0 >= view::MIN_COLS && size.1 >= view::MIN_ROWS {
-                keys.feed(mail, byte, rows);
-            } else if old == Page::Discard && size.0 >= 13 && matches!(byte, b'y' | b'n') {
-                mail.key(u16::from(byte), rows);
-            } else if byte == 3 || byte == 27 {
-                mail.close();
-            }
-            // Draw the review prompt before accepting a separate confirmation.
-            if mail.closed
-                || (old != mail.page && matches!(mail.page, Page::Confirm | Page::Discard))
-            {
-                break;
-            }
-        }
+        let (n, escape) = match read_input(&mut input, timeout)? {
+            Input::Retry => continue,
+            Input::Idle if keys.decoder.timeout().is_some() => (1, true),
+            Input::Idle => continue,
+            Input::Bytes(n) => (n, false),
+        };
+        let result = prompt::batch(
+            mail,
+            &input[..n],
+            |mail, byte| {
+                if escape {
+                    mail.key(KEY_ESC, rows);
+                } else if size.0 >= view::MIN_COLS && size.1 >= view::MIN_ROWS {
+                    keys.feed(mail, byte, rows);
+                } else if mail.page == Page::Discard && size.0 >= 13 && matches!(byte, b'y' | b'n')
+                {
+                    mail.key(u16::from(byte), rows);
+                } else if byte == 3 || byte == 27 {
+                    mail.close();
+                }
+            },
+            discard_pending,
+        );
         input.fill(0);
         core::hint::black_box(&input);
+        result?;
         redraw = true;
     }
     Ok(())

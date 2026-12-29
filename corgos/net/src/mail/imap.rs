@@ -2,7 +2,7 @@ use super::{
     headers::Headers,
     parse_message,
     wire::{credentials, plain, Secret, Wire},
-    Error, Inbox, Message, Result, MAX_COUNT, MAX_MESSAGE,
+    Error, Inbox, Message, Result, Summary, MAX_COUNT, MAX_MESSAGE,
 };
 use crate::http::HttpStream;
 use alloc::{format, vec::Vec};
@@ -260,12 +260,7 @@ fn literal(
         .and_then(|s| s.rsplit_once('{'))
         .ok_or(Error::Protocol)?;
     let len = number(count)? as usize;
-    let limit = if wanted.is_some() {
-        MAX_MESSAGE
-    } else {
-        64 * 1024
-    };
-    if len > limit {
+    if wanted.is_some() && len > MAX_MESSAGE {
         return Err(Error::TooLarge);
     }
     let mut parts = head.splitn(4, ' ');
@@ -293,7 +288,9 @@ fn literal(
     }
     let mut meta = Attributes::default();
     meta.parse(&attrs[..start])?;
-    let bytes = wire.literal(len)?;
+    // Drain oversized summary headers within the response budget. Their
+    // trailing attributes, including UID, still need to be validated.
+    let bytes = wire.literal(len, wanted.is_some() || len <= 64 * 1024)?;
     let tail = wire.line()?;
     meta.parse(tail.strip_suffix(')').ok_or(Error::Protocol)?)?;
     let uid = meta.uid.filter(|&n| n != 0).ok_or(Error::Protocol)?;
@@ -357,7 +354,16 @@ pub(super) fn list(stream: impl HttpStream, user: &str, pass: &str, count: u32) 
             .as_bytes(),
         )?;
         for (uid, bytes) in fetch(&mut wire, uid_validity, None, count.min(total))? {
-            messages.push(Headers::split(&bytes)?.0.summary(uid));
+            messages.push(match Headers::split(&bytes) {
+                Ok((headers, _)) => headers.summary(uid),
+                Err(Error::BadMime | Error::TooLarge) => Summary {
+                    uid,
+                    from: Default::default(),
+                    subject: "[Unreadable headers]".into(),
+                    date: Default::default(),
+                },
+                Err(e) => return Err(e),
+            });
         }
         messages.sort_unstable_by_key(|s| core::cmp::Reverse(s.uid));
     }

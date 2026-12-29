@@ -72,14 +72,23 @@ impl<S: HttpStream> Wire<S> {
         Ok(())
     }
 
-    pub fn literal(&mut self, size: usize) -> Result<Vec<u8>> {
+    pub fn literal(&mut self, size: usize, keep: bool) -> Result<Vec<u8>> {
+        if size.saturating_sub(self.end - self.pos) > self.budget {
+            return Err(Error::TooLarge);
+        }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| Error::TooLarge)?;
-        while bytes.len() < size {
+        if keep {
+            bytes.try_reserve_exact(size).map_err(|_| Error::TooLarge)?;
+        }
+        let mut remaining = size;
+        while remaining > 0 {
             self.fill()?;
-            let n = (self.end - self.pos).min(size - bytes.len());
-            bytes.extend_from_slice(&self.buf[self.pos..self.pos + n]);
+            let n = (self.end - self.pos).min(remaining);
+            if keep {
+                bytes.extend_from_slice(&self.buf[self.pos..self.pos + n]);
+            }
             self.pos += n;
+            remaining -= n;
         }
         Ok(bytes)
     }

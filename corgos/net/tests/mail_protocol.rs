@@ -278,6 +278,49 @@ fn imap_summaries_have_stable_uids_and_safe_display_text() {
 }
 
 #[test]
+fn imap_bad_headers_do_not_hide_other_messages_or_bypass_fetch_checks() {
+    let section = "BODY[HEADER.FIELDS (FROM SUBJECT DATE)]";
+    let good = "Subject: Still visible\r\n\r\n";
+    for bad in [
+        "Not a header\r\n\r\n".to_owned(),
+        format!("Subject: {}\r\n\r\n", "x".repeat(8192)),
+        "x".repeat(65537),
+    ] {
+        let response = format!(
+            "* 7 FETCH ({section} {{{}}}\r\n{bad} UID 12)\r\n\
+             * 8 FETCH (UID 13 {section} {{{}}}\r\n{good})\r\nA3 OK done\r\n",
+            bad.len(),
+            good.len()
+        );
+        let wire = Replay::new(&[GREETING, LOGIN, SELECT, &response]);
+        let inbox = imap::list(wire, "u", "p", 2).unwrap();
+        assert_eq!(inbox.uid_validity, 21);
+        assert_eq!(inbox.messages.len(), 2);
+        assert_eq!(inbox.messages[0].uid, 13);
+        assert_eq!(inbox.messages[0].subject, "Still visible");
+        assert_eq!(inbox.messages[1].uid, 12);
+        assert_eq!(inbox.messages[1].subject, "[Unreadable headers]");
+    }
+    let bad = "x".repeat(65537);
+    for (tail, error) in [
+        (")\r\nA3 OK done\r\n", Error::Protocol),
+        (" UID 12 UID 12)\r\nA3 OK done\r\n", Error::Protocol),
+        (" UID 12)\r\nA3 NO denied\r\n", Error::Rejected),
+        (
+            " UID 12)\r\n* OK [UIDVALIDITY 22] changed\r\n",
+            Error::MailboxChanged,
+        ),
+    ] {
+        let response = format!("* 8 FETCH ({section} {{65537}}\r\n{bad}{tail}");
+        let wire = Replay::new(&[GREETING, LOGIN, SELECT, &response]);
+        assert_eq!(imap::list(wire, "u", "p", 1), Err(error));
+    }
+    let oversized = format!("* 8 FETCH (UID 12 {section} {{4194304}}\r\n");
+    let wire = Replay::new(&[GREETING, LOGIN, SELECT, &oversized]);
+    assert_eq!(imap::list(wire, "u", "p", 1), Err(Error::TooLarge));
+}
+
+#[test]
 fn imap_complete_binary_literal_precedes_tag_and_size_checks() {
     let files = [Attachment {
         name: "bytes.dat".into(),

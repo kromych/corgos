@@ -74,6 +74,7 @@ pub const FIELDS: [&str; 7] = [
 pub const COMPOSE: [&str; 3] = ["To", "Subject", "Message"];
 pub const PASSWORD: usize = FIELDS.len() - 1;
 pub const BODY: usize = 2;
+const SUBJECT_BYTES: usize = 180;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Profile {
@@ -345,6 +346,11 @@ impl Mail {
             } else {
                 format!("Re: {subject}")
             };
+            let shortened = self.draft.subject.len() > SUBJECT_BYTES;
+            if shortened {
+                let end = self.draft.subject.floor_char_boundary(SUBJECT_BYTES);
+                self.draft.subject.truncate(end);
+            }
             let mut quoted = String::from("\n\n");
             for line in self.letter.body.lines() {
                 if quoted.len() + line.len() + 3 > 192 * 1024 {
@@ -361,6 +367,9 @@ impl Mail {
                 self.focus_field(BODY);
                 self.cursor = 0;
                 self.status = "Check the reply address before sending".into();
+            }
+            if shortened {
+                self.status.insert_str(0, "Subject shortened. ");
             }
         }
     }
