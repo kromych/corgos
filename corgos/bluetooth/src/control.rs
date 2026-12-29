@@ -5,6 +5,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use corgos_abi::{bt_control as ctl, bt_usb, ipc::IpcMsg, posix::*};
 
+mod input;
 mod radios;
 pub use radios::Radios;
 
@@ -14,6 +15,13 @@ pub enum Rx {
 }
 
 pub trait Transport {
+    fn bind_input(&mut self, _source: crate::ConnectionId) -> Result<(), i32> {
+        Err(-EOPNOTSUPP)
+    }
+    fn input(&mut self, _update: &crate::hid::WirelessInput) -> Result<(), i32> {
+        Err(-EOPNOTSUPP)
+    }
+    fn unbind_input(&mut self) {}
     /// Only real transports with OS entropy may initiate pairing.
     fn entropy(&mut self, _bytes: &mut [u8; 48]) -> Result<(), i32> {
         Err(-EOPNOTSUPP)
@@ -66,6 +74,8 @@ pub struct Control<T> {
     cleanup: Option<Cleanup>,
     preparing: Option<Preparing>,
     firmware: String,
+    input: Option<crate::hid::remote::Remote>,
+    private_link: bool,
     host: Host,
     pending: Option<Tx>,
     last: String,
@@ -131,6 +141,8 @@ impl<T: Transport> Control<T> {
             cleanup: None,
             preparing: None,
             firmware: String::new(),
+            input: None,
+            private_link: false,
             host: Host::new(),
             pending: None,
             last: String::new(),
@@ -247,6 +259,8 @@ impl<T: Transport> Control<T> {
     }
 
     fn forget_transport(&mut self) {
+        self.private_link = false;
+        debug_assert!(self.input.is_none());
         if let Some(adapter) = self.adapter.take() {
             if adapter.generation != 0 {
                 let _ = self.host.detach(adapter.generation);
@@ -276,8 +290,19 @@ impl<T: Transport> Control<T> {
         released
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, now: u64) {
         while let Some(event) = self.host.pop_event() {
+            if self.private_link {
+                self.input_event(&event, now);
+                // HID values and notifications are never a command result.
+                // Suppress them until disconnection even after revocation.
+                if matches!(event, Event::Gatt(_)) {
+                    continue;
+                }
+                if matches!(event, Event::Disconnected(_)) {
+                    self.private_link = false;
+                }
+            }
             match event {
                 Event::Gatt(gatt) => self.result = describe(gatt),
                 Event::Disconnected(reason) => {
@@ -295,7 +320,15 @@ impl<T: Transport> Control<T> {
 
     fn step(&mut self, id: u64, now: u64, clock: &impl Fn() -> u64) -> Result<bool, i32> {
         self.host.tick(now);
-        self.drain();
+        self.drain(now);
+        if self.private_link && self.host.state() == State::Connected {
+            if self.host.pairing_status() != crate::PairStatus::Authenticated {
+                self.stop_input(now);
+            }
+            if self.input.is_none() && self.host.command.is_none() {
+                self.host.disconnect(now).map_err(errno)?;
+            }
+        }
         if self.host.state() == State::Fault {
             return Err(-EIO);
         }
@@ -337,7 +370,7 @@ impl<T: Transport> Control<T> {
             Some(Rx::Event(frame)) => self.host.feed_event(id, now, &frame),
             Some(Rx::Acl(frame)) => self.host.feed_acl(id, now, &frame),
         };
-        self.drain();
+        self.drain(now);
         result.map_err(errno)?;
         self.stats.rx += 1;
         self.stats.last_progress = Some(now);
@@ -353,6 +386,7 @@ impl<T: Transport> Control<T> {
     /// is still usable, reset once and wait for its Command Complete before
     /// giving up the lease. A failed IPC call may already have had effects.
     fn close_after_fault(&mut self, previous: State, code: i32, now: u64) {
+        self.stop_input(now);
         let reason = if self.host.state() == State::Fault {
             core::mem::take(&mut self.last)
         } else {
@@ -496,6 +530,13 @@ impl<T: Transport> Control<T> {
                     }
                 }
             }
+            if let Some(input) = &self.input {
+                out.push_str(if input.active() {
+                    "\nDesktop input enabled"
+                } else {
+                    "\nDiscovering HID reports"
+                });
+            }
             if let Some(peer) = self.host.bond() {
                 out.push_str("\nVolatile bond ");
                 address(&mut out, peer);
@@ -586,6 +627,15 @@ impl<T: Transport> Control<T> {
             ctl::DETACH => self.detach()?,
             _ if self.adapter.is_none() => return Err(-ENODEV),
             ctl::DEVICES => return Ok(self.devices()),
+            ctl::HID_OFF if self.input.is_some() => self.stop_input(now),
+            ctl::HID_OFF => return Err(-ENODATA),
+            ctl::DISCONNECT if self.private_link => self.stop_input(now),
+            ctl::FORGET if self.private_link => {
+                self.stop_input(now);
+                self.host.forget(now).map_err(errno)?;
+            }
+            _ if self.private_link => return Err(-EBUSY),
+            ctl::HID_ON => self.start_input(a, b, now)?,
             ctl::ADVERTISE => self.host.advertise(now, a as u32 * 1000).map_err(errno)?,
             ctl::PAIR => {
                 let mut entropy = zeroize::Zeroizing::new([0u8; 48]);

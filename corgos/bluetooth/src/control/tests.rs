@@ -271,9 +271,17 @@ fn control_scan_connect_gatt_read_and_detach() {
     assert_eq!(call(&mut c, ctl::DETACH, 0, 0, 6), Err(-EBUSY));
     c.pump(1005);
     assert_eq!(c.host.state(), State::Ready);
-    call(&mut c, ctl::CONNECT, 0x0605_0403_0201, 0, 1006).unwrap();
+    let peer = 0x0605_0403_0201;
+    assert_eq!(call(&mut c, ctl::HID_ON, peer, 0, 1006), Err(-ENOTCONN));
+    call(&mut c, ctl::CONNECT, peer, 0, 1006).unwrap();
     c.pump(1006);
     assert_eq!(c.host.state(), State::Connected);
+    // A connected peer is not an authenticated input device. A refused
+    // request must leave normal GATT reads available.
+    assert_eq!(call(&mut c, ctl::HID_ON, peer, 0, 1007), Err(-EACCES));
+    assert_eq!(call(&mut c, ctl::HID_ON, peer, 1, 1007), Err(-EACCES));
+    assert_eq!(call(&mut c, ctl::HID_OFF, 0, 0, 1007), Err(-ENODATA));
+    assert!(!c.private_link && c.input.is_none());
     call(&mut c, ctl::READ, 3, 0, 1007).unwrap();
     assert_eq!(call(&mut c, ctl::RESULT, 0, 0, 1007).unwrap(), "pending");
     c.pump(1008);

@@ -91,6 +91,14 @@ impl<T: Transport> Radios<T> {
         self.first = (self.first + 1) % count;
     }
 
+    /// The desktop withdrew its lease, e.g. during console lock.
+    pub fn revoke_input(&mut self, index: usize, now: u64) {
+        if let Some(radio) = self.slots.get_mut(index) {
+            radio.control.stop_input(now);
+            radio.due = Some(now);
+        }
+    }
+
     pub fn wait_ms(&self, now: u64) -> u64 {
         self.slots
             .iter()

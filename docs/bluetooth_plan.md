@@ -26,7 +26,7 @@ python3 tools/test_wifi_firmware.py
 
 The software controller exercises HCI setup, advertising, cancellation, 100 reconnects, ACL flow control, L2CAP reassembly and ATT/GATT discovery, reads and notifications. USB tests simulate device removal and ring ownership. An active controller fault triggers a bounded reset when the command channel is usable. If that reset cannot be confirmed, status reports the uncertainty. A daemon crash can leave the physical radio state unknown even after the USB lease expires.
 
-The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. The [pairing test](bluetooth_pairing.md) supports Numeric Comparison and one in-memory bond per radio. Real controller revisions, firmware loading, persistent bonds and authenticated wireless input still need separate qualification. Simulated HID reports do not authorize input from a radio. Hardware trials are a separate step.
+The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. The [pairing test](bluetooth_pairing.md) supports Numeric Comparison and one in-memory bond per radio. The [desktop input path](bluetooth_pairing.md#desktop-input) requires local consent for the current login. Simulated reports exercise the software path. Hardware trials qualify each controller revision and input device separately. Bonds expire on detach.
 
 ## Roadmap
 

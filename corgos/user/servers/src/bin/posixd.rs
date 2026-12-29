@@ -1701,9 +1701,9 @@ fn bluetooth_control(st: &mut PosixState, pid: u32, msg: &IpcMsg) -> Result<IpcM
         return Err(-EPERM);
     }
     corgos_abi::bt_control::validate(msg)?;
-    // bt_control::HID_ON. Only enabling this sink needs physical consent.
+    // Only enabling this sink needs physical consent.
     // Disabling it must remain possible from a remote administrator session.
-    let grant = if msg.words[0] == 27 {
+    let grant = if msg.words[0] == corgos_abi::bt_control::HID_ON {
         st.refresh_active_vt()?;
         let mut arm = IpcMsg { tag: hid::AUTHORIZE, ..IpcMsg::default() };
         arm.words[0] = u64::from(st.hid_console_login(pid)?);

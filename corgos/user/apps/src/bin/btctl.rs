@@ -41,6 +41,8 @@ fn usage() {
     pprintln!("Listing is passive. Attach initializes one controller. Handles are decimal or 0x-prefixed.");
     pprintln!("       btctl advertise [1..60 seconds] | pair | confirm NNNNNN | reject");
     pprintln!("       btctl encrypt | forget");
+    pprintln!("       btctl input on ADDRESS [public|random] | input off");
+    pprintln!("Allow desktop input only from an authenticated device at the local console.");
     pprintln!("Host root required. Compare both displays before confirming.");
     pprintln!("One in-memory bond per adapter. Detaching or rebooting clears it.");
 }
@@ -96,6 +98,18 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
         ("detach", []) => (ctl::DETACH, 0, 0, 0),
         ("advertise", []) => (ctl::ADVERTISE, 30, 0, 0),
         ("advertise", [secs]) => (ctl::ADVERTISE, secs.parse().ok()?, 0, 0),
+        ("input", [mode]) if mode == "off" => (ctl::HID_OFF, 0, 0, 0),
+        ("input", [mode, addr]) if mode == "on" => (ctl::HID_ON, mac(addr)?, 0, 0),
+        ("input", [mode, addr, kind]) if mode == "on" => (
+            ctl::HID_ON,
+            mac(addr)?,
+            match kind.as_str() {
+                "public" => 0,
+                "random" => 1,
+                _ => return None,
+            },
+            0,
+        ),
         ("pair", []) => (ctl::PAIR, 0, 0, 0),
         ("confirm", [n]) if n.len() == 6 && n.bytes().all(|v| v.is_ascii_digit()) => {
             (ctl::CONFIRM, n.parse().ok()?, 0, 0)
@@ -178,6 +192,9 @@ fn run(args: &[String]) -> i32 {
         }
         Err(e) => {
             let why = match e.saturating_neg() {
+                EPERM | EACCES if msg.words[0] == ctl::HID_ON => {
+                    "input requires local host root and an authenticated matching peer"
+                }
                 EPERM => "host root required",
                 EACCES => "operation denied or comparison rejected",
                 ENODEV => "no matching adapter or Bluetooth service",

@@ -213,6 +213,8 @@ PAGES: list[tuple[str, str, str, str, str, list[tuple[str, str]], str]] = [
       ("confirm NNNNNN", "Approve only matching six-digit displays"),
       ("reject", "Decline pairing and require reconnection"),
       ("encrypt", "Resume encryption from the central after reconnecting a bonded peer"),
+      ("input on ADDRESS [public|random]", "From a physical text console, authorize a matching authenticated HID peer for this login. Start desktop after authorization"),
+      ("input off", "Release wireless keys and buttons, revoke the grant and disconnect"),
       ("forget", "Delete the current bond and disconnect"),
       ("cancel", "Cancel discovery, a connection attempt or pairing"),
       ("services [START END]", "Discover primary services within an inclusive handle range"),

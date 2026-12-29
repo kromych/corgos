@@ -4,7 +4,7 @@ The [xHCI server](../corgos/user/servers/src/bin/xhcid.rs) records the active co
 
 ## Selecting a controller
 
-Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port. Use `sudo lsbth -v` for the IDs of compatible controllers, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio.
+Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port. Use `sudo lsbth -v` for the IDs of compatible controllers, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio. [Desktop input](bluetooth_pairing.md#desktop-input) requires a separate local grant for an authenticated peer.
 
 Run `sudo btctl controllers` to list compatible built-in radios and external USB dongles. The command reads a snapshot of up to 96 compatible interfaces and reports truncation. Each line includes a decimal ID, hexadecimal VID:PID, bus, slot and dotted port path. An attached controller is marked. The separate `btctl devices` command shows nearby LE devices after a scan.
 

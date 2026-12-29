@@ -4,6 +4,10 @@
 #![no_main]
 
 extern crate alloc;
+#[path = "bluetoothd/input.rs"]
+mod input;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 
 use alloc::{string::String, vec, vec::Vec};
 use corgos_abi::{
@@ -82,6 +86,8 @@ fn call(msg: IpcMsg) -> Result<IpcMsg, i32> {
 }
 
 struct Usb {
+    radio: usize,
+    desktop: Rc<RefCell<input::Input>>,
     present: bool,
     lease: Option<(u64, Page)>,
 }
@@ -110,6 +116,16 @@ impl Usb {
 }
 
 impl Transport for Usb {
+    fn bind_input(&mut self, source: corgos_bluetooth::ConnectionId) -> Result<(), i32> {
+        self.desktop.borrow_mut().bind(self.radio, source)
+    }
+    fn input(&mut self, update: &corgos_bluetooth::hid::WirelessInput) -> Result<(), i32> {
+        self.desktop.borrow_mut().feed(self.radio, update)
+    }
+    fn unbind_input(&mut self) {
+        self.desktop.borrow_mut().revoke(self.radio)
+    }
+
     fn entropy(&mut self, bytes: &mut [u8; 48]) -> Result<(), i32> {
         sys::random_bytes(bytes);
         Ok(())
@@ -225,12 +241,24 @@ fn ms() -> u64 {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let cfg = read_boot_config(arg0);
     let _ = sys::thread_set_affinity(cfg.target_cpu);
-    let mut service = Radios::new(|| Usb {
-        present: cfg.hw_present & usb::PRESENT != 0,
-        lease: None,
+    let desktop = Rc::new(RefCell::new(input::Input::new()));
+    let mut next = 0;
+    let mut service = Radios::new(|| {
+        let radio = next;
+        next += 1;
+        Usb {
+            radio,
+            desktop: desktop.clone(),
+            present: cfg.hw_present & usb::PRESENT != 0,
+            lease: None,
+        }
     });
     signal_daemon_ready();
     loop {
+        let revoked = desktop.borrow_mut().poll();
+        if let Some(index) = revoked {
+            service.revoke_input(index, ms());
+        }
         service.pump(ms);
         let mut items = [EventWaitItem {
             cap: SLOT_SVC_EP,
@@ -238,7 +266,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 0,
             triggered_badge: 0,
         }];
-        let _ = sys::event_wait(&mut items, service.wait_ms(ms()) * 1_000_000);
+        let radio_wait = service.wait_ms(ms());
+        let desktop_wait = desktop.borrow().wait_ms();
+        let wait = match (radio_wait, desktop_wait) {
+            (0, u64::MAX) => 0,
+            (0, t) => t,
+            (t, u) => t.min(u),
+        };
+        let _ = sys::event_wait(&mut items, wait.saturating_mul(1_000_000));
         if items[0].triggered_badge != 0 {
             let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) else {
                 continue;

@@ -33,6 +33,9 @@ pub const REJECT: u64 = 23;
 pub const FORGET: u64 = 24;
 pub const ENCRYPT: u64 = 25;
 pub const STATS: u64 = 26;
+/// Only posixd may forward a local, physical-console grant for this peer.
+pub const HID_ON: u64 = 27;
+pub const HID_OFF: u64 = 28;
 /// Logical adapter index in word 4, independent of the USB enumeration ID.
 pub const MAX_RADIOS: usize = 3;
 pub const CHUNK: usize = 24;
@@ -58,10 +61,10 @@ pub fn validate(message: &IpcMsg) -> Result<(), i32> {
         ATTACH | PROBE | INITIALIZE => {
             (op == ATTACH || c != 0) && (1..=65535).contains(&a) && (1..=65535).contains(&b)
         }
-        PAIR | REJECT | FORGET | ENCRYPT => [a, b, c] == [0; 3],
+        PAIR | REJECT | FORGET | ENCRYPT | HID_OFF => [a, b, c] == [0; 3],
         CONFIRM => a <= 999_999 && b == 0 && c == 0,
         SCAN | ADVERTISE => (1..=60).contains(&a) && b == 0 && c == 0,
-        CONNECT => (1..0xffff_ffff_ffff).contains(&a) && b <= 1 && c == 0,
+        CONNECT | HID_ON => (1..0xffff_ffff_ffff).contains(&a) && b <= 1 && c == 0,
         SERVICES | CHARACTERISTICS | DESCRIPTORS => {
             (1..=65535).contains(&a) && (a..=65535).contains(&b) && c == 0
         }
@@ -108,6 +111,8 @@ mod tests {
         for m in [
             request(CONTROLLERS, 0, 0, 0),
             request(PAIR, 0, 0, 0),
+            request(HID_ON, 0xaabbccddeeff, 0, 0),
+            request(HID_OFF, 0, 0, 0),
             request(CONFIRM, 0, 0, 0),
             request(CONFIRM, 999_999, 0, 0),
             request(ADVERTISE, 60, 0, 0),
@@ -133,6 +138,9 @@ mod tests {
         for m in [
             request(CONTROLLERS, 0, 0, 1),
             request(FORGET, 1, 0, 0),
+            request(HID_ON, 0, 0, 0),
+            request(HID_ON, 42, 2, 0),
+            request(HID_OFF, 1, 0, 0),
             request(CONFIRM, 1_000_000, 0, 0),
             request(ADVERTISE, 61, 0, 0),
             request(ATTACH, 0, 1, 0),

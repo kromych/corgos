@@ -27,3 +27,14 @@ Use `--dell-only ./dell` or `--x1-only ./x1` instead of `--hosts` for the three 
 Use `sudo btctl disconnect` and repeat the first two steps to reconnect. Run `sudo btctl encrypt` on the central to resume the bonded link. Run `sudo btctl forget` on each host to erase the bond. A failed comparison requires a new connection. Repeated failures trigger a delay before the next attempt.
 
 The software-controller replay in `btctl selftest` exercises both host roles, sends fragmented pairing traffic through the ACL path, compares the encryption commands, reconnects and forgets the bond. Controller events are simulated. Physical radio operation and interoperability require separate qualification. This flow does not provision a HID device, exchange identity resolving keys, or enable Classic Bluetooth.
+
+## Desktop input
+
+An encrypted link alone grants no input access. Use a peer that supports LE Secure Connections with Numeric Comparison and the HID over GATT service. The two-host pairing example above exercises a test service. It does not act as a keyboard.
+
+1. Sign in at the active physical text console. Connect, pair and verify both displays. After reconnecting a bonded peer, resume encryption first.
+2. Check the slot, address and address type in `sudo btctl -a 1 status`. Run `sudo btctl -a 1 input on ADDRESS public` with that address. Use `random` for a random address. SSH and tmux cannot issue this grant.
+3. Wait for `Desktop input enabled` in status. The host discovers the report map and subscribes to eligible reports. Start `desktop` from the same login. Generic GATT results are unavailable on the dedicated input link.
+4. Run `sudo btctl -a 1 input off` to revoke the grant and disconnect. A remote administrator can also revoke it. A lost connection, console lock or logout releases wireless keys and buttons. Reconnect and grant permission again to resume.
+
+The broker permits one wireless input source at a time. Wired input remains available. Devices that only offer Just Works or a passkey entry flow cannot complete this pairing procedure. Physical compatibility must be checked separately for each device.
