@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod bt_intel;
 pub mod dbc;
 pub mod descriptors;
 pub mod hid;
