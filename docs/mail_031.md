@@ -1,10 +1,10 @@
-# Mail for the terminal and desktop in CorgOS 0.3.1
+# PawPost for the terminal and desktop in CorgOS 0.3.1
 
 **Proposed release plan.** A user should be able to sign in to a public mail server, find a message, save an attachment, reply with another file and confirm receipt from either interface. Start with mailbox.org and a manual IMAP/SMTP profile. Exercise the same path with iCloud and eligible Gmail accounts. Record each provider and sign-in method tested. This plan expands the [earlier desktop mail estimate](cloud_and_desktop_mail.md#desktop-mail).
 
 ## Delivery status
 
-The [user guide](mail.md) describes the implemented clients and the exact scope of the public server checks. This document keeps the original plan for comparison.
+Start PawPost from the desktop menu, with `desktop --pawpost` or with `pawpost tui`. The `mail` and `desktop --mail` aliases preserve existing scripts. The [user guide](mail.md) describes the implemented clients and the exact scope of the public server checks. This document keeps the original plan for comparison.
 
 Both interfaces now use the same interactive model, verified transport and file operations. A fresh worker inherits a request and returns bounded display data over one pipe. Cancelling an operation stops the worker. The one-shot text commands retain their original implementation.
 
@@ -12,7 +12,7 @@ The first release uses bounded whole-message fetches. Saving rechecks the mailbo
 
 ## Starting point before 0.3.1
 
-The [mail command](../corgos/user/apps/src/bin/mail.rs) is a one-shot CLI. Keep `mail list`, `mail read` and `mail send`, their prompts and exit status. The [manual](../data/man/man1/mail.1) describes the current limits. These were the only mail interfaces at the start of this work.
+The [mail command](../corgos/user/apps/src/bin/pawpost.rs) is a one-shot CLI. Keep `mail list`, `mail read` and `mail send`, their prompts and exit status. The [manual](../data/man/man1/pawpost.1) describes the current limits. These were the only mail interfaces at the start of this work.
 
 - The [protocol client](../corgos/user/apps/src/bin/mail/protocol.rs) uses verified implicit TLS, IMAP LOGIN, read-only EXAMINE and BODY.PEEK, and SMTP AUTH PLAIN. It lists up to 50 recent messages, buffers a whole message up to 256 KiB and limits the session to 2 MiB of input. It logs out after a fetch. A UID alone does not identify a message across mailbox resets.
 - The [text renderer](../corgos/user/apps/src/bin/mail/text.rs) handles encoded subjects and some multipart bodies. It converts the whole message to lossy UTF-8 and skips attachments. Keep its display filtering and text composition tests. Handle binary parts as bytes throughout.

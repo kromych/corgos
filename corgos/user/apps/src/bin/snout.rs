@@ -124,7 +124,7 @@ fn usage() {
     pprintln!("Usage: snout [-l | --list]");
     pprintln!("       snout [--camera BUS:SLOT] --capture FILE.jpg|FILE.png");
     pprintln!("       snout [--camera BUS:SLOT] --preview [FILE.jpg|FILE.png]");
-    pprintln!("       snout --record [--seconds N] FILE.wav|FILE.mp3");
+    pprintln!("       snout --record [--seconds N] FILE.wav|FILE.mp3  (opens Howl)");
     pprintln!("       snout --identity KEYFILE");
     pprintln!("       snout --voice-answer PORT KEYFILE PEER_PIN");
     pprintln!("       snout --voice-call IPv4:PORT KEYFILE PEER_PIN");
@@ -182,10 +182,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             posix::exit(0)
         }
         [opt, rest @ ..] if opt == "--record" && camera == (0, 0) => {
-            let mut args = vec!["record"];
+            let mut args = vec!["howl"];
             args.extend(rest.iter().map(|arg| arg.as_str()));
-            posix::execve("/bin/record", &args);
-            Err("cannot start voice recorder")
+            posix::execve("/bin/howl", &args);
+            Err("cannot start Howl")
         }
         [opt, path] if opt == "--capture" => capture(camera, Some(path), false),
         [opt] if opt == "--preview" => capture(camera, None, true),

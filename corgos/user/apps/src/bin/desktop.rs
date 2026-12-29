@@ -1777,10 +1777,10 @@ fn run_smoke_test(
     }
     if opts.mail {
         if shell.focused_window() != Some(WindowKind::Mail) || shell.mail.is_none() {
-            pprintln!("[desktop-smoke] FAIL Mail launch or core dump protection");
+            pprintln!("[desktop-smoke] FAIL PawPost launch or core dump protection");
             return 1;
         }
-        pprintln!("[desktop-smoke] Mail sign-in ready");
+        pprintln!("[desktop-smoke] PawPost sign-in ready");
     }
     if opts.view.is_some() && shell.picture.is_none() {
         pprintln!("[desktop-smoke] FAIL viewer: {}", shell.explorer.status_msg);
@@ -1895,7 +1895,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         });
         match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--mail] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--pawpost] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Screen capture and --scale require root. Captures create new files only.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
@@ -1919,7 +1919,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 smoke_opts.view = Some(value().clone());
             }
             "--browser" => smoke_opts.browser = true,
-            "--mail" => smoke_opts.mail = true,
+            "--pawpost" | "--mail" => smoke_opts.mail = true,
             "--snout" => smoke_opts.snout = true,
             "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
@@ -2119,7 +2119,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
 
         // One full seat queue covers anything buffered before the last commit.
-        // While Mail is open, keep painting and polling even under steady input.
+        // While PawPost is open, keep painting and polling even under steady input.
         let mut exit_requested = false;
         let limit = if shell.mail.is_some() { MAX_SEAT_EVENTS } else { usize::MAX };
         for ev in core::iter::from_fn(|| wl.poll_event()).take(limit) {

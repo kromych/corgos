@@ -13,14 +13,14 @@ The report comes from configuration descriptors read by `xhcid` during enumerati
 
 ## Voice notes
 
-Run either command in the foreground on the active local console. The camera stays off.
+Run Howl directly or through Snout in the foreground on the active local console. Both use the same recorder. The camera stays off.
 
 ```sh
-record --seconds 10 note.wav
+howl --seconds 10 note.wav
 snout --record --seconds 15 note.mp3
 ```
 
-The microphone requires an HDA analog input route. Enter the four digits shown by the system and press Enter. Press **Q** at the prompt to cancel. Each grant covers one recording of 1 to 59 seconds, with 10 seconds as the default. Brief overruns are reported and filled with silence. Switching consoles or losing input discards the take. Capture ends before encoding and saving.
+The `record` alias accepts the same options as `howl`. The microphone requires an HDA analog input route. Enter the four digits shown by the system and press Enter. Press **Q** at the prompt to cancel. Each grant covers one recording of 1 to 59 seconds, with 10 seconds as the default. Brief overruns are reported and filled with silence. Switching consoles or losing input discards the take. Capture ends before encoding and saving.
 
 Choose a new name in your home directory. Both formats use mono 48 kHz audio and mode `0600`. WAV preserves every 16-bit sample. The voice MP3 encoder retains frequencies up to about 12 kHz, uses 192 kbit/s and adds a short filter delay and final padding. Play an MP3 with Bark. No call audio is saved.
 

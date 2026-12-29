@@ -295,7 +295,7 @@ pub(in crate::desktop) fn draw(
 ) {
     let layout = Layout::new(r);
     let Some(mail) = &shell.mail else {
-        text(canvas, layout.bar, "Mail is locked", p.amber);
+        text(canvas, layout.bar, "PawPost is locked", p.amber);
         text(
             canvas,
             line(layout.content, 0),

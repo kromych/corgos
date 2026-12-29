@@ -153,7 +153,7 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
     },
     StartMenuItem {
         kind: StartItemKind::OpenMail,
-        label: "Mail",
+        label: "PawPost",
         badge: "MSG",
     },
     StartMenuItem {
@@ -737,7 +737,7 @@ impl DesktopShell {
         let windows = vec![
             WindowFrame {
                 kind: WindowKind::Mail,
-                title: String::from("Mail"),
+                title: String::from("PawPost"),
                 rect: picture_rect(w, avail_h, pad),
                 open: false,
             },
@@ -2556,6 +2556,25 @@ mod tests {
         sh.explorer_open_selected(&mut actions);
         assert_eq!(actions, [DesktopAction::OpenFile(String::from("/etc/shadow"))]);
         assert_eq!(sh.textpad.path, "/home/corgi/notes.txt");
+    }
+
+    #[test]
+    fn pawpost_launcher_opens_the_named_window() {
+        let mut shell = DesktopShell::new(1280, 720);
+        let item = START_MENU_ITEMS
+            .iter()
+            .find(|item| item.label == "PawPost")
+            .unwrap();
+        let mut actions = Vec::new();
+        shell.activate_start_item(item.kind, &mut actions);
+        assert_eq!(actions, vec![DesktopAction::OpenMail]);
+        assert_eq!(shell.focused_window(), Some(WindowKind::Mail));
+        let window = shell
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::Mail)
+            .unwrap();
+        assert_eq!(window.title, item.label);
     }
 
     #[test]

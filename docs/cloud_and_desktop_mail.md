@@ -23,7 +23,7 @@ Two issues affect the schedule.
 
 ## Desktop mail
 
-The [current command](../corgos/user/apps/src/bin/mail.rs) lists recent inbox messages, reads by UID and submits text mail. Its [protocol client](../corgos/user/apps/src/bin/mail/protocol.rs) implements implicit TLS on IMAP 993 and SMTP 465 with IMAP LOGIN and SMTP AUTH PLAIN. Its [MIME support](../corgos/user/apps/src/bin/mail/text.rs) is text-oriented. These are useful foundations. Live provider interoperability still needs verification.
+The [current command](../corgos/user/apps/src/bin/pawpost.rs) lists recent inbox messages, reads by UID and submits text mail. Its [protocol client](../corgos/user/apps/src/bin/mail/protocol.rs) implements implicit TLS on IMAP 993 and SMTP 465 with IMAP LOGIN and SMTP AUTH PLAIN. Its [MIME support](../corgos/user/apps/src/bin/mail/text.rs) is text-oriented. These are useful foundations. Live provider interoperability still needs verification.
 
 | Work | Additional effort | What it includes |
 | --- | ---: | --- |
