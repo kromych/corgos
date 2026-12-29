@@ -6,5 +6,9 @@ authors = ["kromych"]
 edition = "2021"
 
 [dependencies]
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 corgos_abi.workspace = true
 corgos_usb.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.9", default-features = false }

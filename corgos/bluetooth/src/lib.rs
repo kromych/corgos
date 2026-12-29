@@ -23,6 +23,7 @@ mod gatt;
 mod hci;
 pub mod hid;
 mod replay;
+pub mod smp;
 
 pub use gatt::{Attribute, GattEvent, Subscription, Uuid, MAX_MTU};
 pub use replay::self_test;

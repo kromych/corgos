@@ -272,8 +272,12 @@ dependencies = [
 name = "corgos_bluetooth"
 version = "0.3.0"
 dependencies = [
+ "aes",
  "corgos_abi",
  "corgos_usb",
+ "p256",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
