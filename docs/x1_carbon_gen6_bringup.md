@@ -2,6 +2,10 @@
 
 The tested Lenovo 20KG0022US runs Windows on the internal NVMe drive. Leave the firmware boot order alone. Use F12 to select the UEFI USB device if Windows Boot Manager comes first. On this unit USB HDD already precedes Windows Boot Manager. With the stick connected, a reboot starts CorgOS again. The [Fedora and GRUB procedure](bare_metal_update.md) applies to the other test machines.
 
+## Bluetooth diagnostics
+
+For the [Linux comparison](bluetooth_linux.md), select a separate Linux live USB with F12. The existing CorgOS RAM stick and Windows entry provide no Linux boot target. Keep wired networking and both dongles available. The integrated Intel `8087:0a2b` needs its own cold-start trace. Check the secure download result and boot notification in the Intel driver before relying on HCI monitor output. The GPD's legacy `.bseq` patch does not exercise that path.
+
 ## Live boot and recovery
 
 The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. A fresh image contains one GPT partition with the EFI loader, kernel and compressed Live root. An older release stick refreshed with just the RAM image’s EFI partition retains its original second partition. The RAM boot leaves that filesystem unused. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.

@@ -4,6 +4,12 @@ For current deployments, follow the [dual-boot update and recovery procedure](ba
 
 This document records the bare-metal bringup of CorgOS (`x86-64-v2`) on a GPD MicroPC, including hardware discovery, dual-boot recovery via ACPI `WDAT`, partition isolation, optional storage and network drivers (SATA AHCI, Realtek RTL8168 GbE, Intel Wireless-AC 7265 Wi-Fi), firmware quirks encountered during bringup, and live verification results.
 
+## Bluetooth reference trial
+
+On 29 December 2026 the Fedora console responded on COM2 at 115200 8N1. Run `ip -br -4 addr` there to find the current Wi-Fi lease. Check the model before making changes. Use **x86-64-v2** for CorgOS on this machine.
+
+The [Linux Bluetooth reference](bluetooth_linux.md) records three radios. The Intel `8087:0a2a` on port 1-4 used a legacy `.bseq` firmware patch. The X1's `8087:0a2b` firmware loader covers a different controller. The GPD Intel paired with its own UB500, then with the Dell UB500 as both central and peripheral. A separate GPD beacon exposed the Barrot's extra byte at the Dell USB boundary. These observations used Fedora.
+
 ## 1. Hardware Profile
 
 | Component | Details |

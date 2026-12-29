@@ -1,5 +1,7 @@
 # USB Bluetooth HCI transport
 
+See [Linux reference captures](bluetooth_linux.md) for the Dell and GPD pairing results, eBPF and Wireshark instructions, and the two distinct Barrot failure modes.
+
 The [xHCI server](../corgos/user/servers/src/bin/xhcid.rs) records the active configuration during normal USB enumeration. Bluetooth stays idle until host root requests attachment through the [private endpoint](../corgos/abi/src/bt_usb.rs). A missing or ambiguous match leaves the hardware alone.
 
 ## Selecting a controller
