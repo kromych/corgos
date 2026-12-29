@@ -9,7 +9,7 @@
 //!   over `SLOT_SVC_EP` for `/dev/usb0`, `lsblk`, `iostat`, and `dd`)
 //! - Up to two concurrent USB Ethernet NICs (CDC-ECM, CDC-NCM, Realtek RTL8152/8153)
 //!   bridged to `netd` over `SLOT_NIC0_*` (`usb0`) and `SLOT_NIC1_*` (`usb1`)
-//! - One explicitly attached Bluetooth HCI function over a separate IPC endpoint
+//! - Up to three explicitly attached Bluetooth HCI functions per xHCI controller
 //!
 //! Limitations: manages up to two PCIe xHCI controllers, binds up to eight USB Mass
 //! Storage devices and two USB Ethernet NICs, and caps each block IPC at 512 KiB.
@@ -240,6 +240,7 @@ struct UsbDeviceRecord {
     label: String,
     camera: Option<capture::Camera>,
     bt_ports: Option<corgos_usb::bt_hci::Ports>,
+    bt_id: u64,
 }
 
 struct XhciHost {
@@ -268,7 +269,7 @@ struct XhciHost {
     active_hids: Vec<ActiveHid>,
     devices: Vec<UsbDeviceRecord>,
     capture: Option<capture::Job>,
-    bluetooth: Option<bluetooth::Link>,
+    bluetooth: Vec<bluetooth::Link>,
 }
 
 impl XhciHost {
@@ -949,7 +950,7 @@ impl XhciHost {
         timeout_ms: u64,
     ) -> Result<usize, i32> {
         if self.capture.as_ref().is_some_and(|job| job.owns_ep0(slot_id))
-            || self.bluetooth.as_ref().is_some_and(|link| link.owns_ep0(slot_id))
+            || self.bluetooth.iter().any(|link| link.owns_ep0(slot_id))
         {
             return Err(-EBUSY);
         }
@@ -1441,7 +1442,7 @@ impl XhciHost {
     ) {
         self.online = false;
         self.capture = None;
-        self.bluetooth = None;
+        self.bluetooth.clear();
         self.root_port_done = [false; 32];
         self.pending.clear();
         self.devices.clear();
@@ -2321,6 +2322,7 @@ fn enumerate_device_tree(
         label: label.clone(),
         camera,
         bt_ports: None,
+        bt_id: 0,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",
@@ -3325,7 +3327,7 @@ fn init_host_from_resources(
         active_hids: Vec::new(),
         devices: Vec::new(),
         capture: None,
-        bluetooth: None,
+        bluetooth: Vec::new(),
     };
 
     // Verify two consecutive hardware MSI/IRQ edges before powering on root ports so
@@ -3773,7 +3775,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             });
             let _ = sys::event_wait(&mut wi[..1 + usize::from(has_bt)], 0);
             if has_bt && wi[1].triggered_badge != 0 {
-                // With no hosts the dispatcher rejects requests before mapping a page.
+                // An empty inventory and ENODEV need no scratch mapping.
                 bluetooth::dispatch(&mut [], 0, &mut bt_generation);
             }
             if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
@@ -4045,8 +4047,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             }
         }
         // One Bluetooth request per pass, even if the input endpoint stays busy.
-        if has_bt && wait_items[bt_slot].triggered_badge != 0 {
-            bluetooth::dispatch(&mut hosts, scratch_va, &mut bt_generation);
+        if has_bt && wait_items[bt_slot].triggered_badge != 0
+            && bluetooth::dispatch(&mut hosts, scratch_va, &mut bt_generation) {
             service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
         }
         if wait_items[0].triggered_badge != 0 {

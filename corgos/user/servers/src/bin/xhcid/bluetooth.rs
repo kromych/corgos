@@ -1,5 +1,5 @@
-//! One explicitly leased USB Bluetooth controller. xhcid retains all
-//! transfer rings and a private page with disjoint buffers for the four pipes.
+//! Each explicitly leased USB Bluetooth controller owns three transfer
+//! rings and a private DMA page with disjoint buffers for its four pipes.
 
 use super::{
     bt_io::{Output, Pipes},
@@ -10,7 +10,7 @@ use corgos_abi::{
     bt_usb::{self as wire, ATTACH, DETACH, MAX_ACL, MAX_COMMAND, MAX_FRAGMENT, RECV},
     cap::CAP_SELF_ASPACE,
     ipc::IpcMsg,
-    posix::{EBUSY, EIO, ENODEV, ENOMEM},
+    posix::{EBUSY, EEXIST, EIO, ENODEV, ENOMEM},
     vm::VmPerms,
 };
 use corgos_usb::{
@@ -18,6 +18,9 @@ use corgos_usb::{
     xhci_hcd::{DmaSlice, XhciEvent, DMA_PAGE_SIZE},
 };
 
+// Per xHCI host, including quarantined slots. Keep only the Vec on the
+// stack and allocate all link metadata before submitting any command.
+const MAX_LEASES: usize = 3;
 const ACL_TX: usize = 2 * MAX_FRAGMENT;
 const CMD_TX: usize = ACL_TX + MAX_ACL;
 const _: () = assert!(CMD_TX + MAX_COMMAND <= DMA_PAGE_SIZE);
@@ -44,20 +47,18 @@ impl Link {
 // Unplug invalidates the lease before issuing Disable Slot. Even if the slot
 // cannot be disabled, its outstanding DMA must remain allocated.
 pub(super) fn retire(host: &mut XhciHost, slot: u8) {
-    if let Some(link) = host.bluetooth.as_mut().filter(|l| l.pipes.slot == slot) {
+    for d in host.devices.iter_mut().filter(|d| d.slot_id == slot) {
+        d.bt_ports = None;
+        d.bt_id = 0;
+    }
+    if let Some(link) = host.bluetooth.iter_mut().find(|l| l.pipes.slot == slot) {
         link.pipes.retire();
     }
 }
 
 pub(super) fn disabled(host: &mut XhciHost, slot: u8) {
-    if host
-        .bluetooth
-        .as_ref()
-        .is_some_and(|l| l.pipes.slot == slot)
-    {
-        if let Some(link) = host.bluetooth.take() {
-            link.release(host);
-        }
+    if let Some(i) = host.bluetooth.iter().position(|l| l.pipes.slot == slot) {
+        host.bluetooth.swap_remove(i).release(host);
     }
 }
 
@@ -76,8 +77,8 @@ fn free_rings(host: &mut XhciHost, slot: u8, ports: Ports) {
     }
 }
 
-fn detach(host: &mut XhciHost) -> Result<(), i32> {
-    let link = host.bluetooth.as_mut().ok_or(-ENODEV)?;
+fn detach(host: &mut XhciHost, index: usize) -> Result<(), i32> {
+    let link = &mut host.bluetooth[index];
     let slot = link.pipes.slot;
     let ports = link.pipes.ports;
     link.pipes.retire();
@@ -101,8 +102,8 @@ fn detach(host: &mut XhciHost) -> Result<(), i32> {
     Ok(())
 }
 
-fn arm(host: &mut XhciHost) -> Result<(), i32> {
-    let link = host.bluetooth.as_mut().ok_or(-ENODEV)?;
+fn arm(host: &mut XhciHost, index: usize) -> Result<(), i32> {
+    let link = &mut host.bluetooth[index];
     let slot = link.pipes.slot;
     let dma = link.dma;
     link.pipes.arm(|index, ep| {
@@ -120,6 +121,11 @@ fn arm(host: &mut XhciHost) -> Result<(), i32> {
 
 fn configure(host: &mut XhciHost, slot: u8, ports: Ports, generation: u64) -> Result<(), i32> {
     host.check_slot_port(slot)?;
+    let index = host.bluetooth.len();
+    if index >= MAX_LEASES || host.bluetooth.iter().any(|l| l.pipes.slot == slot) {
+        return Err(-EBUSY);
+    }
+    host.bluetooth.try_reserve_exact(1).map_err(|_| -ENOMEM)?;
     // Never replace a ring or revive an endpoint quarantined during enumeration.
     host.control_pages.get(slot, &mut host.arena)?;
     let eps = ports.endpoints();
@@ -142,63 +148,143 @@ fn configure(host: &mut XhciHost, slot: u8, ports: Ports, generation: u64) -> Re
             return Err(err);
         }
     };
-    host.bluetooth = Some(Link {
+    host.bluetooth.push(Link {
         pipes: Pipes::new(slot, ports, generation, sys::clock_ns()),
         dma: page,
     });
-    if !events::completed(slot, host.wait_cmd(cmd, 100)) || host.check_slot_port(slot).is_err() {
+    let configured = events::completed(slot, host.wait_cmd(cmd, 100));
+    if host.check_slot_port(slot).is_err() {
         retire(host, slot);
+        return Err(-ENODEV);
+    }
+    if !configured {
+        host.bluetooth[index].pipes.retire();
         return Err(-EIO);
     }
-    if let Err(err) = arm(host) {
-        let _ = detach(host);
+    if let Err(err) = arm(host, index) {
+        let _ = detach(host, index);
         return Err(err);
     }
     Ok(())
 }
 
-fn attach(hosts: &mut [XhciHost], vid: u16, pid: u16, serial: &mut u64) -> Result<IpcMsg, i32> {
-    let mut device = None;
-    for (index, h) in hosts.iter().enumerate().filter(|(_, h)| h.online) {
-        if h.bluetooth.is_some() {
-            return Err(-EBUSY);
-        }
-        for d in h.devices.iter().filter(|d| d.vid == vid && d.pid == pid) {
-            if device.replace((index, d.slot_id, d.bt_ports)).is_some() {
-                return Err(-EBUSY);
+fn next_id(serial: &mut u64) -> Result<u64, i32> {
+    *serial = serial.checked_add(1).ok_or(-EIO)?.max(sys::clock_ns());
+    Ok(*serial)
+}
+
+// Only a successful SET_CONFIGURATION and classification populates bt_ports.
+// Listing and selection must use the same inventory, regardless of VID/PID.
+// A fresh record starts with ID zero even when a replacement reuses the slot.
+fn visit(
+    hosts: &mut [XhciHost],
+    serial: &mut u64,
+    mut found: impl FnMut(usize, wire::Controller, Ports) -> Result<(), i32>,
+) -> Result<(), i32> {
+    for (index, host) in hosts.iter_mut().enumerate().filter(|(_, h)| h.online) {
+        for i in 0..host.devices.len() {
+            let d = &host.devices[i];
+            let Some(ports) = d.bt_ports else { continue };
+            if d.vid == 0 || d.pid == 0 || host.check_slot_port(d.slot_id).is_err() {
+                continue;
             }
+            let d = &mut host.devices[i];
+            if d.bt_id == 0 {
+                d.bt_id = next_id(serial)?;
+            }
+            let topo = host.hc.slots[d.slot_id as usize].topo;
+            let row = wire::Controller {
+                id: d.bt_id,
+                vid: d.vid,
+                pid: d.pid,
+                bus: host.bus_num,
+                slot: d.slot_id,
+                port: topo.root_port,
+                route: topo.route_string,
+            };
+            found(index, row, ports)?;
         }
     }
-    let (index, slot, Some(ports)) = device.ok_or(-ENODEV)? else {
-        return Err(-ENODEV);
-    };
-    let host = &mut hosts[index];
-    *serial = serial.checked_add(1).ok_or(-EIO)?.max(sys::clock_ns());
-    configure(host, slot, ports, *serial)?;
+    Ok(())
+}
+
+fn inventory(
+    hosts: &mut [XhciHost],
+    msg: &IpcMsg,
+    va: u64,
+    serial: &mut u64,
+) -> Result<IpcMsg, i32> {
+    let mut rows = [0; wire::RECORD_BYTES * wire::MAX_CONTROLLERS];
+    let mut count = 0;
+    let mut truncated = false;
+    visit(hosts, serial, |_, row, _| {
+        if count == wire::MAX_CONTROLLERS {
+            truncated = true;
+        } else {
+            let start = count * wire::RECORD_BYTES;
+            rows[start..start + wire::RECORD_BYTES].copy_from_slice(&row.encode());
+            count += 1;
+        }
+        Ok(())
+    })?;
+    if count != 0 {
+        sys::vm_map(
+            CAP_SELF_ASPACE,
+            msg.caps[0],
+            va,
+            VmPerms::READ | VmPerms::WRITE,
+            1,
+        )
+        .map_err(|_| -EIO)?;
+        // SAFETY: The fixed initialized array fits in one page. The caller
+        // granted a writable frame mapped at our private scratch address.
+        unsafe { copy_nonoverlapping(rows.as_ptr(), va as *mut u8, count * wire::RECORD_BYTES) };
+        sys::vm_unmap(CAP_SELF_ASPACE, va, 1).map_err(|_| -EIO)?;
+    }
     Ok(IpcMsg {
-        words: [
-            0,
-            *serial,
-            vid.into(),
-            pid.into(),
-            host.bus_num.into(),
-            slot.into(),
-        ],
+        words: [0, count as u64, u64::from(truncated), 0, 0, 0],
         ..IpcMsg::default()
     })
 }
 
-fn exchange(host: &mut XhciHost, msg: &IpcMsg, va: u64, reply: &mut IpcMsg) -> Result<(), i32> {
-    let link = host.bluetooth.as_mut().ok_or(-ENODEV)?;
+fn attach(hosts: &mut [XhciHost], msg: &IpcMsg, serial: &mut u64) -> Result<IpcMsg, i32> {
+    let [_, vid, pid, id, _, _] = msg.words;
+    let mut selected = None;
+    visit(hosts, serial, |index, row, ports| {
+        if row.vid as u64 == vid && row.pid as u64 == pid && (id == 0 || row.id == id) {
+            if selected.is_some() {
+                return Err(-EEXIST);
+            }
+            selected = Some((index, row, ports));
+        }
+        Ok(())
+    })?;
+    let (index, row, ports) = selected.ok_or(-ENODEV)?;
+    let generation = next_id(serial)?;
+    configure(&mut hosts[index], row.slot, ports, generation)?;
+    Ok(IpcMsg {
+        words: [0, generation, vid, pid, row.id, 0],
+        ..IpcMsg::default()
+    })
+}
+
+fn exchange(
+    host: &mut XhciHost,
+    index: usize,
+    msg: &IpcMsg,
+    va: u64,
+    reply: &mut IpcMsg,
+) -> Result<(), i32> {
+    let link = &mut host.bluetooth[index];
     if msg.tag == RECV {
-        let (kind, index, len) = link.pipes.recv()?;
-        let src = link.dma.va + index * MAX_FRAGMENT;
+        let (kind, input, len) = link.pipes.recv()?;
+        let src = link.dma.va + input * MAX_FRAGMENT;
         // SAFETY: recv returns a completed IN of len <= MAX_FRAGMENT at
         // index 0 or 1. The destination is mapped RW for a whole page.
         unsafe { copy_nonoverlapping(src as *const u8, va as *mut u8, len) };
         reply.words[2] = kind;
         reply.words[3] = len as u64;
-        return arm(host);
+        return arm(host, index);
     }
     let len = msg.words[1] as usize;
     let mut local = [0u8; MAX_ACL];
@@ -226,47 +312,58 @@ fn exchange(host: &mut XhciHost, msg: &IpcMsg, va: u64, reply: &mut IpcMsg) -> R
 
 fn request(hosts: &mut [XhciHost], msg: &IpcMsg, va: u64, serial: &mut u64) -> Result<IpcMsg, i32> {
     wire::validate(msg)?;
-    if msg.tag == ATTACH {
-        return attach(hosts, msg.words[1] as u16, msg.words[2] as u16, serial);
+    if msg.tag == wire::CONTROLLERS {
+        return inventory(hosts, msg, va, serial);
     }
-    let host = hosts
-        .iter_mut()
-        .find(|h| h.online && h.bluetooth.as_ref().is_some_and(|l| l.pipes.active()))
-        .ok_or(-ENODEV)?;
+    if msg.tag == ATTACH {
+        return attach(hosts, msg, serial);
+    }
     let generation = msg.words[0];
-    let link = host.bluetooth.as_mut().ok_or(-ENODEV)?;
+    let (host, index) = hosts
+        .iter_mut()
+        .filter(|h| h.online)
+        .find_map(|host| {
+            let index = host
+                .bluetooth
+                .iter()
+                .position(|l| l.pipes.owns(generation))?;
+            Some((host, index))
+        })
+        .ok_or(-ENODEV)?;
+    let link = &mut host.bluetooth[index];
     link.pipes.claim(generation, sys::clock_ns())?;
     let slot = link.pipes.slot;
-    host.check_slot_port(slot)?;
+    if host.check_slot_port(slot).is_err() {
+        retire(host, slot);
+        host.hotplug_follow_up = true;
+        return Err(-ENODEV);
+    }
     let mut reply = IpcMsg::default();
     reply.words[1] = generation;
     if msg.tag == DETACH {
         // A normal close may race the USB Status Stage. Let the caller
         // retry without retiring a still-healthy lease.
-        if host
-            .bluetooth
-            .as_ref()
-            .is_some_and(|link| link.owns_ep0(slot))
-        {
+        if host.bluetooth[index].owns_ep0(slot) {
             return Err(-EBUSY);
         }
-        detach(host)?;
+        detach(host, index)?;
     } else {
         let mut perms = VmPerms::READ;
         if msg.tag == RECV {
             perms |= VmPerms::WRITE;
         }
         sys::vm_map(CAP_SELF_ASPACE, msg.caps[0], va, perms, 1).map_err(|_| -EIO)?;
-        let result = exchange(host, msg, va, &mut reply);
+        let result = exchange(host, index, msg, va, &mut reply);
         sys::vm_unmap(CAP_SELF_ASPACE, va, 1).map_err(|_| -EIO)?;
         result?;
     }
     Ok(reply)
 }
 
-pub(super) fn dispatch(hosts: &mut [XhciHost], va: u64, serial: &mut u64) {
+/// Return whether servicing the request could have consumed a USB interrupt.
+pub(super) fn dispatch(hosts: &mut [XhciHost], va: u64, serial: &mut u64) -> bool {
     let Ok((msg, cap)) = sys::ipc_try_recv(wire::SLOT) else {
-        return;
+        return false;
     };
     let reply = request(hosts, &msg, va, serial).unwrap_or_else(|e| {
         let mut r = IpcMsg::default();
@@ -277,23 +374,37 @@ pub(super) fn dispatch(hosts: &mut [XhciHost], va: u64, serial: &mut u64) {
         let _ = sys::cap_delete(c);
     }
     let _ = sys::ipc_reply(cap, &reply);
+    msg.tag != wire::CONTROLLERS
 }
 
 /// Nonblocking in steady state. xhcid sleeps on the shared IRQ/IPC set
 /// until a transfer completes or the nearest lease/write deadline expires.
 pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
     for host in hosts.iter_mut().filter(|h| h.online) {
-        let Some(link) = host.bluetooth.as_mut().filter(|l| l.pipes.active()) else {
-            continue;
-        };
-        let now = sys::clock_ns();
-        let expired = link.pipes.deadline() <= now;
-        let ok = link.pipes.collect(&mut host.pending).is_ok();
-        let left = link.pipes.deadline().saturating_sub(now);
-        if ok && !expired && arm(host).is_ok() {
-            return Some(left);
+        // detach can swap_remove the current lease. Walk backwards so the
+        // moved entry has already been serviced, even after several drops.
+        for index in (0..host.bluetooth.len()).rev() {
+            let pipes = &host.bluetooth[index].pipes;
+            if !pipes.active() {
+                continue;
+            }
+            let slot = pipes.slot;
+            if host.check_slot_port(slot).is_err() {
+                retire(host, slot);
+                host.hotplug_follow_up = true;
+                continue;
+            }
+            let pipes = &mut host.bluetooth[index].pipes;
+            let expired = pipes.deadline() <= sys::clock_ns();
+            let ok = pipes.collect(&mut host.pending).is_ok();
+            let deadline = pipes.deadline();
+            if ok && !expired && arm(host, index).is_ok() {
+                earliest = Some(earliest.map_or(deadline, |t| t.min(deadline)));
+            } else {
+                let _ = detach(host, index);
+            }
         }
-        let _ = detach(host);
     }
-    None
+    earliest.map(|at| at.saturating_sub(sys::clock_ns()).max(1))
 }

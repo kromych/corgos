@@ -4,14 +4,18 @@ NAME
     btctl - control a Bluetooth Low Energy adapter and test the host
 
 SYNOPSIS
-    btctl selftest | status | attach VID PID | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
+    btctl selftest | status | controllers | attach VID PID [ID] | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
 
 DESCRIPTION
-    Run selftest without a radio. All service requests require host root. Attach one USB adapter by hexadecimal vendor and product IDs. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. Pairing and bonded input are unavailable.
+    Run selftest without a radio. All service requests require host root. List compatible USB controllers before attaching one. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. Pairing and bonded input are unavailable.
 
 OPTIONS
     daemon-selftest
         Run the software controller replay in bluetoothd
+    controllers
+        List compatible USB controllers by ID, VID:PID, bus, slot and port without initializing a radio
+    attach VID PID [ID]
+        Initialize one controller by hexadecimal vendor and product IDs. For duplicate adapters, supply the decimal ID from controllers. List again after unplugging
     scan [SECONDS]
         Scan for 1 to 60 seconds (default 10)
     cancel

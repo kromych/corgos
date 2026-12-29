@@ -10,7 +10,10 @@ Run the first two checks from a CorgOS console and inspect the initial status.
 btctl selftest
 sudo btctl daemon-selftest
 sudo btctl status
+sudo btctl controllers
 ```
+
+The last command lists compatible USB HCI controllers, including built-in USB radios and standard dongles. It reads the active USB configuration already recorded by the driver. It does not send an HCI command, reset a controller or start a scan. An empty list is normal in the software-only guests. See [USB controller selection](bluetooth_usb.md#selecting-a-controller) for the device IDs and attachment rules.
 
 The two tests use a software controller. The second goes through the production control endpoint. On a development host, run the same tests on both QEMU architectures and check USB rings separately.
 

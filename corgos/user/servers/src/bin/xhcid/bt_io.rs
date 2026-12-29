@@ -56,6 +56,9 @@ impl Pipes {
     pub fn active(&self) -> bool {
         self.generation != 0
     }
+    pub fn owns(&self, generation: u64) -> bool {
+        self.active() && self.generation == generation
+    }
     pub fn retire(&mut self) {
         self.generation = 0;
     }
@@ -70,7 +73,7 @@ impl Pipes {
     }
 
     pub fn claim(&mut self, generation: u64, now: u64) -> Result<(), i32> {
-        if !self.active() || self.generation != generation {
+        if !self.owns(generation) {
             return Err(-ENODEV);
         }
         if self.deadline() <= now {

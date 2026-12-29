@@ -2,7 +2,8 @@
 //! copies one raw HCI command, event fragment or ACL fragment via one page.
 //! No H4 prefix and no DMA capability crosses this boundary.
 //!
-//! Reply words are `[status, generation, vid, pid, bus, slot]` on attach,
+//! Reply words are `[status, generation, vid, pid, id, 0]` on attach,
+//! `[status, count, truncated, 0, 0, 0]` on a passive inventory request and
 //! `[status, generation, kind, length, 0, 0]` on receive. Status is zero or
 //! a negative errno. EAGAIN means no input and EBUSY means retry later.
 
@@ -15,6 +16,7 @@ pub const DETACH: u64 = 2;
 pub const RECV: u64 = 3;
 pub const SEND_COMMAND: u64 = 4;
 pub const SEND_ACL: u64 = 5;
+pub const CONTROLLERS: u64 = 6;
 pub const EVENT: u64 = 4;
 pub const ACL: u64 = 2;
 pub const MAX_COMMAND: usize = 3 + 255;
@@ -22,10 +24,79 @@ pub const MAX_ACL: usize = 4 + 1024;
 pub const MAX_FRAGMENT: usize = 1024;
 pub const IDLE_NS: u64 = 30_000_000_000;
 
+/// A single inventory reply fits one page and its text fits btctl's snapshot.
+pub const MAX_CONTROLLERS: usize = 96;
+pub const RECORD_BYTES: usize = 20;
+const _: () = assert!(MAX_CONTROLLERS * RECORD_BYTES <= crate::vm::PAGE_SIZE);
+
+/// One physically enumerated HCI function. The ID survives logical detach,
+/// unlike a lease generation, and is never reused on slot replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Controller {
+    pub id: u64,
+    pub vid: u16,
+    pub pid: u16,
+    pub bus: u8,
+    pub slot: u8,
+    pub port: u8,
+    /// xHCI Route String, lowest nibble first.
+    pub route: u32,
+}
+
+impl Controller {
+    pub fn encode(self) -> [u8; RECORD_BYTES] {
+        let mut row = [0; RECORD_BYTES];
+        row[..8].copy_from_slice(&self.id.to_le_bytes());
+        row[8..10].copy_from_slice(&self.vid.to_le_bytes());
+        row[10..12].copy_from_slice(&self.pid.to_le_bytes());
+        row[12..15].copy_from_slice(&[self.bus, self.slot, self.port]);
+        row[16..].copy_from_slice(&self.route.to_le_bytes());
+        row
+    }
+
+    pub fn decode(row: &[u8]) -> Option<Self> {
+        if row.len() != RECORD_BYTES || row[15] != 0 {
+            return None;
+        }
+        let c = Self {
+            id: u64::from_le_bytes(row[..8].try_into().ok()?),
+            vid: u16::from_le_bytes(row[8..10].try_into().ok()?),
+            pid: u16::from_le_bytes(row[10..12].try_into().ok()?),
+            bus: row[12],
+            slot: row[13],
+            port: row[14],
+            route: u32::from_le_bytes(row[16..].try_into().ok()?),
+        };
+        let mut route = c.route;
+        while route != 0 {
+            if route & 15 == 0 {
+                return None;
+            }
+            route >>= 4;
+        }
+        (c.id != 0
+            && c.vid != 0
+            && c.pid != 0
+            && c.bus != 0
+            && c.slot != 0
+            && c.port != 0
+            && c.route <= 0xfffff)
+            .then_some(c)
+    }
+}
+
+pub fn controllers(frame: CapId) -> IpcMsg {
+    transfer(CONTROLLERS, 0, frame, 0)
+}
+
 pub fn attach(vid: u16, pid: u16) -> IpcMsg {
+    attach_at(vid, pid, 0)
+}
+
+pub fn attach_at(vid: u16, pid: u16, id: u64) -> IpcMsg {
     IpcMsg {
         tag: ATTACH,
-        words: [0, vid.into(), pid.into(), 0, 0, 0],
+        words: [0, vid.into(), pid.into(), id, 0, 0],
         ..IpcMsg::default()
     }
 }
@@ -62,18 +133,18 @@ pub fn send_acl(generation: u64, frame: CapId, len: usize) -> IpcMsg {
 
 pub fn validate(msg: &IpcMsg) -> Result<(), i32> {
     let [generation, a, b, c, d, e] = msg.words;
-    let page = matches!(msg.tag, RECV | SEND_COMMAND | SEND_ACL);
+    let page = matches!(msg.tag, CONTROLLERS | RECV | SEND_COMMAND | SEND_ACL);
     if msg.cap_count != u8::from(page)
         || (page && msg.caps[0] == 0)
-        || [c, d, e] != [0; 3]
-        || (msg.tag == ATTACH) != (generation == 0)
-        || (msg.tag != ATTACH && b != 0)
+        || [d, e] != [0; 2]
+        || matches!(msg.tag, CONTROLLERS | ATTACH) != (generation == 0)
+        || (msg.tag != ATTACH && [b, c] != [0; 2])
     {
         return Err(-EINVAL);
     }
     match msg.tag {
         ATTACH if (1..=65535).contains(&a) && (1..=65535).contains(&b) => Ok(()),
-        DETACH | RECV if a == 0 => Ok(()),
+        CONTROLLERS | DETACH | RECV if a == 0 => Ok(()),
         SEND_COMMAND if (3..=MAX_COMMAND as u64).contains(&a) => Ok(()),
         SEND_ACL if (4..=MAX_ACL as u64).contains(&a) => Ok(()),
         _ => Err(-EINVAL),
@@ -87,6 +158,8 @@ mod tests {
     #[test]
     fn exact_argument_and_frame_counts() {
         for m in [
+            controllers(42),
+            attach_at(0x1234, 0x5555, 1024),
             attach(0x8087, 0xa2b),
             detach(1),
             recv(1, 42),
@@ -106,6 +179,7 @@ mod tests {
             assert_eq!(validate(&excess), Err(-EINVAL));
         }
         for m in [
+            controllers(0),
             attach(0, 1),
             attach(1, 0),
             detach(0),
@@ -117,6 +191,40 @@ mod tests {
             send_acl(1, 2, usize::MAX),
         ] {
             assert_eq!(validate(&m), Err(-EINVAL));
+        }
+    }
+
+    #[test]
+    fn inventory_is_exact_and_never_borrows_a_lease() {
+        let record = Controller {
+            id: 33,
+            vid: 0x1234,
+            pid: 7,
+            bus: 1,
+            slot: 3,
+            port: 8,
+            route: 0x2f1,
+        };
+        let row = record.encode();
+        assert_eq!(Controller::decode(&row), Some(record));
+        assert_eq!(Controller::decode(&row[..19]), None);
+        for invalid in [
+            Controller { id: 0, ..record },
+            Controller {
+                route: 0x10,
+                ..record
+            },
+            Controller {
+                route: 0x111111,
+                ..record
+            },
+        ] {
+            assert_eq!(Controller::decode(&invalid.encode()), None);
+        }
+        for word in 0..6 {
+            let mut request = controllers(42);
+            request.words[word] = 1;
+            assert_eq!(validate(&request), Err(-EINVAL));
         }
     }
 }

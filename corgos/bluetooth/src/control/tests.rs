@@ -13,18 +13,51 @@ struct Radio {
     silent_reset: bool,
     silent_disconnect: bool,
     detach_busy: bool,
+    wrong_id: bool,
     resets: usize,
     sends: usize,
     input: VecDeque<Rx>,
 }
 
 impl Transport for Radio {
-    fn attach(&mut self, vid: u16, pid: u16) -> Result<(), i32> {
-        if self.missing || (vid, pid) != (0x8087, 0x0a2b) {
-            return Err(-ENODEV);
+    fn controllers(&self) -> Result<(Vec<bt_usb::Controller>, bool), i32> {
+        if self.missing {
+            return Ok((Vec::new(), false));
         }
+        Ok((
+            vec![
+                bt_usb::Controller {
+                    id: 17,
+                    vid: 0x8087,
+                    pid: 0x0a2b,
+                    bus: 1,
+                    slot: 3,
+                    port: 7,
+                    route: 0,
+                },
+                bt_usb::Controller {
+                    id: 21,
+                    vid: 0x1234,
+                    pid: 0xabcd,
+                    bus: 2,
+                    slot: 4,
+                    port: 1,
+                    route: 0xf2,
+                },
+            ],
+            false,
+        ))
+    }
+    fn attach(&mut self, vid: u16, pid: u16, id: u64) -> Result<u64, i32> {
+        let (rows, _) = self.controllers()?;
+        let Some(row) = rows
+            .iter()
+            .find(|r| (vid, pid) == (r.vid, r.pid) && (id == 0 || id == r.id))
+        else {
+            return Err(-ENODEV);
+        };
         self.online = true;
-        Ok(())
+        Ok(if self.wrong_id { row.id + 1 } else { row.id })
     }
     fn detach(&mut self) -> Result<(), i32> {
         if self.detach_busy {
@@ -32,7 +65,11 @@ impl Transport for Radio {
         }
         self.online = false;
         self.input.clear();
-        Ok(())
+        if self.missing {
+            Err(-ENODEV)
+        } else {
+            Ok(())
+        }
     }
     fn recv(&mut self) -> Result<Option<Rx>, i32> {
         if !self.online {
@@ -122,6 +159,46 @@ fn attach(c: &mut Control<Radio>) {
         c.pump(n);
     }
     assert_eq!(c.host.state(), State::Ready);
+}
+
+#[test]
+fn listing_is_passive_and_selection_tracks_the_exact_device() {
+    let mut c = Control::new(Radio::default());
+    let rows = call(&mut c, ctl::CONTROLLERS, 0, 0, 0).unwrap();
+    assert_eq!(
+        rows,
+        "ID 17 8087:0a2b bus 1 slot 3 port 7\nID 21 1234:abcd bus 2 slot 4 port 1.2.15\n"
+    );
+    assert_eq!(c.wait_ms(0), 0);
+    let stale = ctl::request(ctl::ATTACH, 0x1234, 0xabcd, 17);
+    assert_eq!(c.handle(&stale, 0).unwrap_err(), -ENODEV);
+    let select = ctl::request(ctl::ATTACH, 0x1234, 0xabcd, 21);
+    c.usb.wrong_id = true;
+    assert_eq!(c.handle(&select, 0).unwrap_err(), -EIO);
+    c.pump(0);
+    assert!(!c.usb.online && c.usb.sends == 0 && c.usb.resets == 0);
+    c.usb.wrong_id = false;
+    c.handle(&select, 1).unwrap();
+    for n in 1..5 {
+        c.pump(n);
+    }
+    let sent = c.usb.sends;
+    assert_eq!(c.usb.resets, 1);
+    let status = call(&mut c, ctl::STATUS, 0, 0, 5).unwrap();
+    assert!(status.starts_with("Ready 1234:abcd") && status.contains("ID 21"));
+    let rows = call(&mut c, ctl::CONTROLLERS, 0, 0, 5).unwrap();
+    assert!(rows.contains("port 1.2.15 [attached]"));
+    assert_eq!(rows.matches("[attached]").count(), 1);
+    assert_eq!(c.handle(&select, 5).unwrap_err(), -EBUSY);
+    assert_eq!(c.usb.sends, sent);
+    c.usb.missing = true;
+    assert_eq!(call(&mut c, ctl::DETACH, 0, 0, 5), Err(-ENODEV));
+    assert_eq!(c.host.state(), State::Detached);
+    assert_eq!(
+        call(&mut c, ctl::CONTROLLERS, 0, 0, 6).unwrap(),
+        "no compatible USB Bluetooth controllers"
+    );
+    assert_eq!(c.usb.resets, 1);
 }
 
 #[test]
