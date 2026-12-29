@@ -244,7 +244,7 @@ struct UsbDeviceRecord {
     bt_ports: Option<corgos_usb::bt_hci::Ports>,
     bt_id: u64,
     bt_static: u64,
-    bt_released: bool,
+    bt_reattach: bluetooth::Reattach,
 }
 
 struct XhciHost {
@@ -2328,7 +2328,7 @@ fn enumerate_device_tree(
         bt_ports: None,
         bt_id: 0,
         bt_static: 0,
-        bt_released: false,
+        bt_reattach: bluetooth::Reattach::Fresh,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",

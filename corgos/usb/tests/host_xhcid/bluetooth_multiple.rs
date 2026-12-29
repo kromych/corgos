@@ -89,7 +89,7 @@ fn three_leases_on_one_bus_keep_in_and_out_transfers_separate() {
         assert_eq!(h.status(wire::detach(g)), 0);
         assert_eq!(h.status(wire::recv(g, 9)), -ENODEV);
     }
-    assert_eq!(h.arena.used_pages(), base);
+    assert_eq!(h.arena.used_pages(), base + 3); // parked Barrot rings
 }
 
 #[test]
@@ -97,10 +97,12 @@ fn failed_toggle_reset_quarantines_only_its_own_lease() {
     for timeout in [false, true] {
         let mut backing = alloc_aligned_dma_backing(64);
         let mut h = x1(&mut backing);
+        // The middle device uses generic reattachment, without Barrot parking.
+        (h.devices[1].vid, h.devices[1].pid) = DONGLE;
         let base = h.arena.used_pages();
         let [left, victim, right] = x1_leases(&mut h);
         assert_eq!(h.status(wire::detach(victim)), 0);
-        let attach = wire::attach(A.0, A.1);
+        let attach = wire::attach(DONGLE.0, DONGLE.1);
         let reply = h.call(attach);
         assert_eq!(reply.words[0], 0);
         let next = reply.words[1];
@@ -258,7 +260,7 @@ fn overlapping_slot_numbers_across_buses_use_global_generation() {
         request(&mut hosts, &mut serial, wire::detach(a)).0.words[0],
         0
     );
-    assert_eq!(hosts[1].arena.used_pages(), base[1] + 4);
+    assert_eq!(hosts[1].arena.used_pages(), base[1] + 4 + 3);
     let old = wire::recv(a, 9);
     assert_eq!(
         request(&mut hosts, &mut serial, old).0.words[0] as i32,
@@ -275,5 +277,8 @@ fn overlapping_slot_numbers_across_buses_use_global_generation() {
             0
         );
     }
-    assert_eq!(hosts.each_ref().map(|h| h.arena.used_pages()), base);
+    assert_eq!(
+        hosts.each_ref().map(|h| h.arena.used_pages()),
+        [base[0], base[1] + 3]
+    );
 }

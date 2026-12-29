@@ -10,10 +10,27 @@ use corgos_abi::{
 use corgos_usb::{
     bt_hci::{valid_acl, Ports},
     descriptors::UsbSetupPacket,
-    xhci_hcd::{XhciEpConfig, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS},
+    xhci_hcd::{ProducerRing, XhciEpConfig, XhciEvent, CC_SHORT_PACKET, CC_SUCCESS, DMA_PAGE_SIZE},
 };
 
 const TX_NS: u64 = 1_000_000_000;
+pub(super) const STOPPED: u8 = 3;
+
+/// A stopped transfer ring still owns queued TDs until Set TR Dequeue
+/// moves the hardware consumer to the empty producer position and cycle.
+pub(super) fn stopped_ring(ring: Option<ProducerRing>, context: [u32; 5], empty: bool) -> bool {
+    let Some(ring) = ring else { return false };
+    let [flags, _, lo, hi, _] = context;
+    let deq = (u64::from(hi) << 32) | u64::from(lo);
+    if flags & 7 != u32::from(STOPPED) {
+        return false;
+    }
+    if empty {
+        deq == ring.pa + (ring.enq * 16) as u64 + u64::from(ring.cycle)
+    } else {
+        (ring.pa..ring.pa + DMA_PAGE_SIZE as u64).contains(&deq)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Output {

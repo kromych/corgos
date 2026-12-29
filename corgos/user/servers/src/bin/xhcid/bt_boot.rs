@@ -135,6 +135,16 @@ impl Boot {
         self.program
     }
 
+    pub fn succeeded(&self) -> bool {
+        matches!(self.waiting, Waiting::Done) && self.error.is_none()
+    }
+
+    // A completed probe just awaits its report and detach. A successful
+    // initialization hands these same pipes to HCI without an input gap.
+    pub fn needs_input(&self) -> bool {
+        !matches!(self.waiting, Waiting::Done) || (self.program && self.succeeded())
+    }
+
     pub fn report(&self, now: u64) -> (u64, String) {
         let mut wait = now.saturating_sub(self.last);
         let code = if self.error.is_some() {

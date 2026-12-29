@@ -1,9 +1,12 @@
 //! Two USB radios on one host, two leases each, one EP0 command and one
 //! interrupt transfer per lease. The first lease can fail at any stage.
 //! The replacement must receive its own event before release. Progress
-//! assumes that a matching Disable Slot can eventually succeed. As in xhcid,
-//! a successful drop/disable fences DMA, but queued completions still need
-//! purging before the same slot and transfer ring address can be reused.
+//! assumes that a matching Disable Slot can eventually succeed. Slot 1
+//! models the dedicated Barrot. Only a healthy close can park its rings.
+//! Slot 2 always drops them. A stopped endpoint can still reference old
+//! buffers when restarted, so parking also needs verified dequeue pointers.
+//! We model command outcomes and context readbacks, not USB packet toggles,
+//! physical timing or controller cache behavior.
 
 use crate::model_checker::{check_progress, FormalModel};
 use corgos_abi::{
@@ -13,7 +16,7 @@ use corgos_abi::{
 use corgos_usb::{
     bt_hci::{classify, Ports},
     descriptors::UsbDeviceDescriptor,
-    xhci_hcd::{XhciEvent, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS},
+    xhci_hcd::{ProducerRing, XhciEvent, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS},
 };
 use std::collections::VecDeque;
 
@@ -25,6 +28,8 @@ mod bt_io;
 mod events;
 use bt_io::Pipes;
 
+const MAX_STATES: usize = 8192;
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 enum Phase {
     #[default]
@@ -32,6 +37,12 @@ enum Phase {
     Command,
     CloseBusy,
     Open,
+    Stopping {
+        park: bool,
+    },
+    Repositioning,
+    Parked,
+    InvalidPark,
     Dropping,
     Quarantined,
 }
@@ -58,6 +69,9 @@ struct State {
     // generated a queued completion. Hardware reports slot, DCI and TRB.
     dma: [u8; 2],
     queued: [u8; 2],
+    // DCI masks. Stop fences execution, Set TR Dequeue fences reuse.
+    running: [u32; 2],
+    stale: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +81,8 @@ enum Policy {
     FreeOnTimeout,
     SkipPurge,
     NeverDisable,
+    DropRunning,
+    IgnoreCycle,
 }
 
 struct Usb {
@@ -167,6 +183,87 @@ impl Usb {
         assert!(pending.is_empty());
         pipes
     }
+
+    // One checked command per endpoint, in the driver's endpoint order.
+    // A Halted endpoint requires Reset and forces the ordinary Drop path.
+    fn stop_or_park(&self, s: &State, i: usize, out: &mut Vec<(&'static str, State)>) {
+        use Phase::*;
+        let slot = i as u8 + 1;
+        let phase = s.radio[i].phase;
+        let park = phase == Repositioning;
+        let mask = if park { s.stale[i] } else { s.running[i] };
+        let ep = self
+            .ports
+            .endpoints()
+            .into_iter()
+            .find(|ep| mask & (1 << ep.dci) != 0)
+            .unwrap();
+        let bit = 1 << ep.dci;
+        let ring = ProducerRing {
+            va: 0,
+            pa: 0x1_0000_0000 + u64::from(ep.dci) * 4096,
+            enq: 1,
+            cycle: s.radio[i].round == 1,
+        };
+        let cursor = ring.pa + 16 + u64::from(ring.cycle);
+        let context = |state, deq: u64| [state, 0, deq as u32, (deq >> 32) as u32, 0];
+        let stopped = context(3, if park { cursor } else { ring.pa });
+        let wrong_cycle = context(3, cursor ^ 1);
+        let success = Ok((slot, CC_SUCCESS));
+        for (result, ctx, valid) in [
+            (success, stopped, true),
+            (success, wrong_cycle, !park),
+            (success, context(3, cursor ^ 16), !park),
+            (success, context(1, cursor), false),
+            (success, context(3, ring.pa + 4096), false),
+            (Ok((3 - slot, CC_SUCCESS)), stopped, true),
+            (Err(-ETIMEDOUT), stopped, true),
+        ] {
+            let mut n = *s;
+            let checked = bt_io::stopped_ring(Some(ring), ctx, park);
+            assert_eq!(checked, valid);
+            let skip_cycle =
+                self.policy == Policy::IgnoreCycle && park && ctx == wrong_cycle && mask == bit;
+            if !events::completed(slot, result) || !(checked || skip_cycle) {
+                n.radio[i].phase = Quarantined;
+                // Once the controller's state is uncertain, conservatively
+                // treat every ring as live until confirmed Disable Slot.
+                n.running[i] = self.ports.mask();
+                n.stale[i] = self.ports.mask();
+                out.push(("stop or dequeue failed, retain DMA until disable", n));
+            } else if park {
+                if ctx == stopped {
+                    n.stale[i] &= !bit;
+                }
+                if mask == bit {
+                    n.radio[i].phase = Parked;
+                    n.dma[i] = 0;
+                    if self.policy != Policy::SkipPurge {
+                        n.queued[i] = 0;
+                    }
+                }
+                out.push(("verify stopped producer pointer and cycle", n));
+            } else {
+                n.running[i] &= !bit;
+                if n.running[i] == 0 {
+                    n.radio[i].phase = if matches!(phase, Stopping { park: true }) {
+                        Repositioning
+                    } else {
+                        Dropping
+                    };
+                }
+                out.push(("verify endpoint stopped in owned ring", n));
+                if matches!(phase, Stopping { park: true }) {
+                    n.radio[i].phase = if n.running[i] == 0 {
+                        Dropping
+                    } else {
+                        Stopping { park: false }
+                    };
+                    out.push(("halted endpoint reset precludes parking", n));
+                }
+            }
+        }
+    }
 }
 
 impl FormalModel for Usb {
@@ -185,6 +282,8 @@ impl FormalModel for Usb {
             s.radio[0].phase = Phase::Quarantined;
             s.dma[0] = 1;
             s.queued[0] = 1;
+            s.running[0] = self.ports.mask();
+            s.stale[0] = self.ports.mask();
         }
         vec![s]
     }
@@ -197,10 +296,18 @@ impl FormalModel for Usb {
                 continue;
             }
             let slot = i as u8 + 1;
-            if radio.phase == Free {
+            if matches!(radio.phase, Free | Parked) {
                 if radio.round < 2 {
                     let mut n = *s;
+                    if radio.phase == Parked {
+                        // Failed revalidation retires the device. There is
+                        // no live link, but Disable Slot still owns the rings.
+                        n.radio[i].phase = InvalidPark;
+                        out.push(("parked context changed before reuse", n));
+                    }
                     n.dma[i] = radio.round + 1;
+                    n.running[i] = self.ports.mask();
+                    n.stale[i] = self.ports.mask();
                     n.radio[i] = Radio {
                         round: n.dma[i],
                         phase: Command,
@@ -208,14 +315,23 @@ impl FormalModel for Usb {
                     };
                     out.push(("lease slot and post transfers", n));
                 }
-                continue;
+                if radio.phase == Free {
+                    continue;
+                }
             }
-            if radio.input == Input::Posted && s.queued[i] == 0 {
+            if radio.input == Input::Posted
+                && s.queued[i] == 0
+                && s.running[i] & (1 << self.ports.event.dci) != 0
+            {
                 let mut n = *s;
                 n.queued[i] = radio.round;
                 out.push(("interrupt before DMA fence", n));
             }
-            if matches!(radio.phase, Dropping | Quarantined) {
+            if matches!(radio.phase, Stopping { .. } | Repositioning) {
+                self.stop_or_park(s, i, &mut out);
+                continue;
+            }
+            if matches!(radio.phase, Dropping | Quarantined | Parked | InvalidPark) {
                 for result in [
                     Ok((slot, CC_SUCCESS)),
                     Ok((3 - slot, CC_SUCCESS)),
@@ -233,16 +349,22 @@ impl FormalModel for Usb {
                         assert_eq!(result, Ok((slot, CC_SUCCESS)));
                         n.radio[i].phase = Free;
                         n.dma[i] = 0;
+                        n.running[i] = 0;
+                        n.stale[i] = 0;
                         if self.policy != Policy::SkipPurge {
                             n.queued[i] = 0;
                         }
                     } else {
-                        n.radio[i].phase = Quarantined;
+                        n.radio[i].phase = if matches!(radio.phase, Parked | InvalidPark) {
+                            InvalidPark
+                        } else {
+                            Quarantined
+                        };
                         if self.policy == Policy::FreeOnTimeout && result.is_err() {
                             n.dma[i] = 0;
                         }
                     }
-                    out.push(("drop endpoints or disable quarantined slot", n));
+                    out.push(("drop endpoints or disable slot", n));
                 }
                 continue;
             }
@@ -272,7 +394,11 @@ impl FormalModel for Usb {
                     n.radio[i].phase = CloseBusy;
                     out.push(("client retries close after EP0", n));
                 } else {
-                    n.radio[i].phase = Dropping;
+                    n.radio[i].phase = if self.policy == Policy::DropRunning {
+                        Dropping
+                    } else {
+                        Stopping { park: i == 0 }
+                    };
                     out.push(("detach", n));
                 }
                 pipes.retire();
@@ -284,7 +410,7 @@ impl FormalModel for Usb {
                     n.radio[i].phase = if pipes.commanding() {
                         Quarantined
                     } else {
-                        Dropping
+                        Stopping { park: false }
                     };
                     out.push(("expire lease", n));
                     n.radio[i].phase = Quarantined;
@@ -300,10 +426,16 @@ impl FormalModel for Usb {
             return Err("sibling lost its DMA or completion".into());
         }
         for (i, radio) in s.radio.iter().enumerate() {
-            if (radio.phase != Phase::Free) != (s.dma[i] != 0)
-                || (s.dma[i] != 0 && s.dma[i] != radio.round)
-            {
-                return Err("DMA released before matching drop or disable".into());
+            use Phase::*;
+            let released = matches!(radio.phase, Free | Parked | InvalidPark);
+            if released != (s.dma[i] == 0) || (s.dma[i] != 0 && s.dma[i] != radio.round) {
+                return Err("DMA released before matching park, drop or disable".into());
+            }
+            if (released || matches!(radio.phase, Dropping | Repositioning)) && s.running[i] != 0 {
+                return Err("running endpoint at drop or park".into());
+            }
+            if released && s.stale[i] != 0 {
+                return Err("old TRB reachable after transfer buffer release".into());
             }
             if s.queued[i] != 0 && (s.queued[i] != s.dma[i] || radio.input != Input::Posted) {
                 return Err("stale completion survived ring release".into());
@@ -322,7 +454,7 @@ impl FormalModel for Usb {
 #[test]
 fn both_radios_can_recover_and_drain() {
     for policy in [Policy::Normal, Policy::StalledSibling] {
-        let stats = check_progress(&Usb::new(policy), 4096).unwrap();
+        let stats = check_progress(&Usb::new(policy), MAX_STATES).unwrap();
         println!("{policy:?}: {stats:?}");
     }
 }
@@ -333,8 +465,10 @@ fn omitted_release_rules_have_counterexamples() {
         (Policy::FreeOnTimeout, "DMA released"),
         (Policy::SkipPurge, "stale completion"),
         (Policy::NeverDisable, "No path to a valid terminal"),
+        (Policy::DropRunning, "running endpoint"),
+        (Policy::IgnoreCycle, "old TRB reachable"),
     ] {
-        let error = check_progress(&Usb::new(policy), 4096).unwrap_err();
+        let error = check_progress(&Usb::new(policy), MAX_STATES).unwrap_err();
         assert!(error.contains(message), "{error}");
     }
 }

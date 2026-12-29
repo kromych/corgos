@@ -3,7 +3,7 @@
 
 use super::{
     bt_boot::Boot,
-    bt_io::{Output, Pipes},
+    bt_io::{self, Output, Pipes, STOPPED},
     events, sys, XhciHost,
 };
 use alloc::boxed::Box;
@@ -28,6 +28,13 @@ const ACL_TX: usize = 2 * MAX_FRAGMENT;
 pub(super) const CMD_TX: usize = ACL_TX + MAX_ACL;
 const _: () = assert!(CMD_TX + MAX_COMMAND <= DMA_PAGE_SIZE);
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Reattach {
+    Fresh,
+    ClearToggles,
+    Parked,
+}
+
 pub(super) struct Link {
     pipes: Pipes,
     dma: DmaSlice,
@@ -42,8 +49,8 @@ impl Link {
     }
 
     fn release(self, host: &mut XhciHost) {
-        // SAFETY: The controller has acknowledged Drop Endpoint or Disable Slot.
-        // No EP0 transfer remains on this page. The page is still mapped RW.
+        // SAFETY: The controller has acknowledged Drop, Disable Slot or
+        // Stop + Set TR Dequeue past all TDs. EP0 no longer owns the page.
         unsafe { write_bytes(self.dma.va as *mut u8, 0, DMA_PAGE_SIZE) };
         core::hint::black_box(self.dma.va);
         host.arena.free_pages(self.dma);
@@ -83,7 +90,90 @@ fn free_rings(host: &mut XhciHost, slot: u8, ports: Ports) {
     }
 }
 
-fn detach(host: &mut XhciHost, index: usize) -> Result<(), i32> {
+fn stopped_ring(host: &XhciHost, slot: u8, dci: u8, empty: bool) -> bool {
+    bt_io::stopped_ring(
+        host.hc.slots[slot as usize].rings[dci as usize],
+        host.hc.endpoint_ctx_dwords(slot, dci),
+        empty,
+    )
+}
+
+// xHCI 1.2 §4.6.6 requires each dropped endpoint to be Stopped or idle.
+// An IN transfer waiting for data is still active. Stop even empty Running
+// rings (§4.6.9) and share the old Drop timeout across the entire teardown.
+fn stop(host: &mut XhciHost, slot: u8, ports: Ports, mut park: bool) -> Result<Reattach, i32> {
+    const RUNNING: u8 = 1;
+    const HALTED: u8 = 2;
+    const CC_CONTEXT_STATE_ERROR: u8 = 19;
+    let deadline = sys::clock_ns().saturating_add(100_000_000);
+    let remaining = || {
+        let ns = deadline.saturating_sub(sys::clock_ns());
+        (ns != 0).then_some(ns.div_ceil(1_000_000)).ok_or(-EIO)
+    };
+    for ep in ports.endpoints() {
+        let dci = ep.dci;
+        let mut state = host.hc.endpoint_state(slot, dci);
+        if state == RUNNING {
+            let ms = remaining()?;
+            let cmd = host.hc.submit_stop_endpoint(slot, dci);
+            let result = host.wait_cmd(cmd, ms);
+            state = host.hc.endpoint_state(slot, dci);
+            // The device can stall between sampling Running and Stop.
+            let raced = result == Ok((slot, CC_CONTEXT_STATE_ERROR)) && state == HALTED;
+            if !raced && (!events::completed(slot, result) || state != STOPPED) {
+                return Err(-EIO);
+            }
+        }
+        if state == HALTED {
+            park = false;
+            // Reset Endpoint transitions Halted to Stopped. Reattach clears
+            // the device halt and toggle before it can post any HCI traffic.
+            let ms = remaining()?;
+            let cmd = host.hc.submit_reset_endpoint(slot, dci);
+            if !events::completed(slot, host.wait_cmd(cmd, ms)) {
+                return Err(-EIO);
+            }
+        }
+        if !stopped_ring(host, slot, dci, false) {
+            return Err(-EIO);
+        }
+    }
+    if park {
+        // xHCI §4.6.10 discards cached transfer state while preserving
+        // the USB toggle. Retain just the three rings until Disable Slot.
+        for ep in ports.endpoints() {
+            let ms = remaining()?;
+            let cmd = host.hc.submit_set_tr_deq(slot, ep.dci)?;
+            if !events::completed(slot, host.wait_cmd(cmd, ms))
+                || !stopped_ring(host, slot, ep.dci, true)
+            {
+                return Err(-EIO);
+            }
+        }
+        return Ok(Reattach::Parked);
+    }
+    let ms = remaining()?;
+    let cmd = host.hc.submit_drop_endpoints(slot, ports.mask())?;
+    if !events::completed(slot, host.wait_cmd(cmd, ms))
+        || ports
+            .endpoints()
+            .iter()
+            .any(|ep| host.hc.endpoint_state(slot, ep.dci) != 0)
+    {
+        return Err(-EIO);
+    }
+    Ok(Reattach::ClearToggles)
+}
+
+fn purge_transfers(host: &mut XhciHost, slot: u8, mask: u32) {
+    // Include forced Stopped events queued by wait_cmd, even on idle rings.
+    host.pending.retain(|ev| {
+        !matches!(*ev, XhciEvent::Transfer {slot_id, dci, ..}
+        if slot_id == slot && dci < 32 && mask & (1 << dci) != 0)
+    });
+}
+
+fn detach(host: &mut XhciHost, index: usize, normal_close: bool) -> Result<(), i32> {
     let link = &mut host.bluetooth[index];
     let slot = link.pipes.slot;
     let ports = link.pipes.ports;
@@ -93,20 +183,25 @@ fn detach(host: &mut XhciHost, index: usize) -> Result<(), i32> {
     if link.pipes.commanding() {
         return Err(-EBUSY);
     }
-    let mask = ports.mask();
-    let cmd = host.hc.submit_drop_endpoints(slot, mask)?;
+    // The dedicated Barrot loses every other probe after CLEAR_FEATURE.
+    // Keep its synchronized toggles only across healthy, explicit closes.
+    let park = normal_close
+        && ports.whole_device()
+        && !link.pipes.transmitting()
+        && link.boot.as_ref().is_none_or(|b| b.succeeded())
+        && host
+            .devices
+            .iter()
+            .any(|d| d.slot_id == slot && (d.vid, d.pid) == (0x33fa, 0x0010));
     host.hotplug_follow_up = true;
-    if !events::completed(slot, host.wait_cmd(cmd, 100)) {
-        return Err(-EIO);
+    let mode = stop(host, slot, ports, park)?;
+    purge_transfers(host, slot, ports.mask());
+    if mode != Reattach::Parked {
+        free_rings(host, slot, ports);
     }
-    host.pending.retain(|ev| {
-        !matches!(*ev, XhciEvent::Transfer {slot_id, dci, ..}
-        if slot_id == slot && dci < 32 && mask & (1 << dci) != 0)
-    });
-    free_rings(host, slot, ports);
-    disabled(host, slot);
+    host.bluetooth.swap_remove(index).release(host);
     if let Some(device) = host.devices.iter_mut().find(|d| d.slot_id == slot) {
-        device.bt_released = true;
+        device.bt_reattach = mode;
     }
     Ok(())
 }
@@ -114,6 +209,9 @@ fn detach(host: &mut XhciHost, index: usize) -> Result<(), i32> {
 fn arm(host: &mut XhciHost, index: usize) -> Result<(), i32> {
     let link = &mut host.bluetooth[index];
     let slot = link.pipes.slot;
+    if link.boot.as_ref().is_some_and(|boot| !boot.needs_input()) {
+        return Ok(());
+    }
     // Drop + Configure starts fresh host contexts at DATA0. The device is
     // still configured and remembers its old toggles. USB 2.0 §9.4.5 resets
     // each toggle with ClearFeature(ENDPOINT_HALT), even without a stall.
@@ -166,23 +264,39 @@ fn configure(
     // Never replace a ring or revive an endpoint quarantined during enumeration.
     host.control_pages.get(slot, &mut host.arena)?;
     let eps = ports.endpoints();
-    if eps
+    let mode = host
+        .devices
+        .iter()
+        .find(|d| d.slot_id == slot)
+        .ok_or(-ENODEV)?
+        .bt_reattach;
+    if mode == Reattach::Parked {
+        if !eps.iter().all(|ep| stopped_ring(host, slot, ep.dci, true)) {
+            retire(host, slot);
+            return Err(-EIO);
+        }
+        purge_transfers(host, slot, ports.mask());
+    } else if eps
         .iter()
         .any(|ep| host.hc.slots[slot as usize].rings[ep.dci as usize].is_some())
     {
         return Err(-EBUSY);
     }
     let page = host.arena.alloc_pages(1).ok_or(-ENOMEM)?;
-    let cmd = match host
-        .hc
-        .submit_configure_endpoints(slot, &eps, &mut host.arena)
-    {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            // No command reached the controller on this path.
-            free_rings(host, slot, ports);
-            host.arena.free_pages(page);
-            return Err(err);
+    let configured = if mode == Reattach::Parked {
+        true
+    } else {
+        match host
+            .hc
+            .submit_configure_endpoints(slot, &eps, &mut host.arena)
+        {
+            Ok(cmd) => events::completed(slot, host.wait_cmd(cmd, 100)),
+            Err(err) => {
+                // No command reached the controller on this path.
+                free_rings(host, slot, ports);
+                host.arena.free_pages(page);
+                return Err(err);
+            }
         }
     };
     host.bluetooth.push(Link {
@@ -190,13 +304,8 @@ fn configure(
         dma: page,
         boot,
         // The initial SET_CONFIGURATION already established DATA0.
-        clear_next: host
-            .devices
-            .iter()
-            .any(|d| d.slot_id == slot && d.bt_released)
-            .then_some(0),
+        clear_next: (mode == Reattach::ClearToggles).then_some(0),
     });
-    let configured = events::completed(slot, host.wait_cmd(cmd, 100));
     if host.check_slot_port(slot).is_err() {
         retire(host, slot);
         return Err(-ENODEV);
@@ -206,7 +315,7 @@ fn configure(
         return Err(-EIO);
     }
     if let Err(err) = arm(host, index) {
-        let _ = detach(host, index);
+        let _ = detach(host, index, false);
         return Err(err);
     }
     Ok(())
@@ -451,7 +560,7 @@ fn request(hosts: &mut [XhciHost], msg: &IpcMsg, va: u64, serial: &mut u64) -> R
         {
             return Err(-EBUSY);
         }
-        detach(host, index)?;
+        detach(host, index, true)?;
     } else {
         let mut perms = VmPerms::READ;
         if matches!(msg.tag, RECV | wire::BOOT_STATUS) {
@@ -538,7 +647,7 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
                 let deadline = link.pipes.deadline().min(boot_due);
                 earliest = Some(earliest.map_or(deadline, |t| t.min(deadline)));
             } else {
-                let _ = detach(host, index);
+                let _ = detach(host, index, false);
             }
         }
     }

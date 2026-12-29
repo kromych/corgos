@@ -1,6 +1,6 @@
 # Bluetooth bring-up with a Linux reference
 
-On 29 December 2026 the Dell XPS 9370 and GPD MicroPC paired over Bluetooth LE in both directions under Fedora 45 with BlueZ 5.88. **Three of four cross-laptop attempts completed.** These results establish a Linux comparison for the [CorgOS hardware trial](bluetooth_usb.md#first-six-radio-trial). CorgOS still needs a physical retest.
+On 29 December 2026 the Dell XPS 9370 and GPD MicroPC paired over Bluetooth LE in both directions under Fedora 45 with BlueZ 5.88. **Three of four cross-laptop attempts completed.** These results establish a Linux comparison for the [CorgOS hardware trial](bluetooth_usb.md#first-six-radio-trial). The [USB passthrough trial](#corgos-on-the-dell) covers one pair of physical dongles.
 
 | Attempt | Central | Peripheral | Outcome |
 | --- | --- | --- | --- |
@@ -103,6 +103,35 @@ Linux also logged `Unexpected continuation: 1 bytes`. In a separate measurement 
 ### Extended scan timeout after disconnect
 
 Twice the Dell Barrot stopped responding to `0x2041` with PHY mask `0x05` (LE 1M and LE Coded). The second time followed successful pairing. Linux submitted the command at 600.216 s, logged timeout at 602.250 s, saw a USB disconnect at 603.232 s and enumerated the same port at 603.841 s. In a separate four-second test, `0x2041` with only LE 1M selected returned successfully and produced five extended report events. The [upstream Barrot workaround](https://github.com/torvalds/linux/commit/e11fc52c7a728fabf130adcb8f87d002b5273477) excludes LE Coded on this device. CorgOS currently issues legacy `0x200b` and `0x200c`, so this Linux timeout cannot by itself explain the earlier CorgOS stall.
+
+## Repeated version reads
+
+On 29 December the Dell rebooted into Fedora with all three radios unblocked. The integrated adapter retained its existing pairing. Only the two idle external adapters were used for these tests.
+
+In a CorgOS guest at `a17783f` the first Barrot probe received a 14-byte Read Local Version Information reply. The second probe timed out after four seconds. USB transfer headers showed the original reads had been cancelled more than a second before the new command. All three endpoint clears and the three-byte control transfer completed. The new interrupt read remained pending until cancellation.
+
+To separate guest behavior from the physical adapter, claim interface 0 on an idle lab dongle in Linux with libusb. Use a single claim for all trials. Send opcode `0x1001` with no parameters, read endpoint `0x81` with a 950 ms timeout and match the completion, status and controller version. Repeat six times per condition, allowing 20 ms after setup. Release the interface and check that BlueZ regained ownership and its original settings.
+
+| Before each command | Barrot 33fa:0010 | UB500 2357:0604 |
+| --- | ---: | ---: |
+| Leave the endpoint alone | 6/6 | 6/6 |
+| Clear interrupt IN halt | 3/6 | 6/6 |
+| Set halt, then clear it | 3/6 | Untested |
+| Select interface 0 alternate 0, then clear halt | 3/6 | Untested |
+
+The Barrot missed alternate replies after a clear. This isolates a trigger for the repeated-probe timeout. A mismatch between host and device data toggles would explain the pattern. The trace contained no wire packet identifiers, so the exact mechanism remains unconfirmed. The [USB driver](bluetooth_usb.md) preserves the stopped rings on a clean release of this dedicated device.
+
+## CorgOS on the Dell
+
+Fedora hosted a temporary x86-64-v3 CorgOS guest under KVM with an emulated xHCI controller and the two real USB dongles. The UB500 already had firmware `dfc6d922`. The test used `attach` on warm controllers. Cold firmware loading and native xHCI behavior need separate tests.
+
+At `a17783f` the Barrot discovered a controlled GPD beacon in one scan and missed it in a later window. With the two Dell dongles, discovery also varied. Using the known guest addresses and types directly, the Barrot as central and UB500 as peripheral completed Numeric Comparison and authenticated on both ends. Each side read handle 3 three times, then repeated the reads after disconnect, reconnect and encryption with the retained bond. All 12 reads returned `CorgOS`. The longest command acknowledgment took 15 ms. In a separate boot with roles reversed the UB500 returned to Ready with `ConnectCancelled`. Both controllers responded to further commands. The guest discarded its test bonds and Fedora reclaimed both devices.
+
+### Retest with stopped rings
+
+The same setup with the [endpoint fix](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) passed six consecutive Barrot probes. In a second boot, 260 consecutive probes crossed the guest transfer-ring wrap. Each run then attached, stopped a timed scan, cancelled another, finished a third, detached, probed and repeated the attach and scan sequence. Both runs passed, including the two extra probes. Maximum probe wait was 6 ms and maximum command acknowledgment was 16 ms. Both daemons retained their original restart counts and memory accounting balanced. Fedora regained both adapters with their original flags.
+
+With the Barrot initiating, the two dongles repeated the 12 authenticated reads including reconnect. With the UB500 initiating, a direct connection timed out both on a fresh boot and after the successful round. In both cases `btctl result` showed `Timeout` and the last event was `ConnectCancelled` after ten seconds. The Barrot still reported Advertising. The UB500 saw seven devices in a separate six-second scan and missed the Barrot. With the UB500 returned to BlueZ, a name-filtered LE scan also missed the guest Barrot. These observations leave reverse-role discovery and connection open. Verify advertising independently before changing command deadlines.
 
 ## Follow the kernel path
 

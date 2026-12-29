@@ -12,6 +12,8 @@ mod bt_boot;
 mod bt_io;
 #[path = "bluetooth_multiple.rs"]
 mod multiple;
+#[path = "bluetooth_stop.rs"]
+mod stop;
 use super::events;
 
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb};
@@ -171,7 +173,7 @@ struct Device {
     bt_ports: Option<Ports>,
     bt_id: u64,
     bt_static: u64,
-    bt_released: bool,
+    bt_reattach: bluetooth::Reattach,
 }
 
 struct XhciHost {
@@ -185,7 +187,8 @@ struct XhciHost {
     pending: VecDeque<XhciEvent>,
     bluetooth: Vec<bluetooth::Link>,
     control_pages: events::ControlPages,
-    fail_cmd: bool,
+    commands: Vec<(stop::Command, u64)>,
+    fault: Option<(stop::Command, stop::Fault)>,
     serial: u64,
     page: [u8; 4096],
 }
@@ -211,7 +214,8 @@ impl XhciHost {
             pending: VecDeque::new(),
             bluetooth: Vec::new(),
             control_pages: events::ControlPages::default(),
-            fail_cmd: false,
+            commands: Vec::new(),
+            fault: None,
             serial: 0,
             page: [0; 4096],
         };
@@ -240,7 +244,7 @@ impl XhciHost {
             bt_ports,
             bt_id: 0,
             bt_static: 0,
-            bt_released: false,
+            bt_reattach: bluetooth::Reattach::Fresh,
         });
     }
     fn check_slot_port(&self, slot: u8) -> Result<(), i32> {
@@ -248,18 +252,6 @@ impl XhciHost {
             Ok(())
         } else {
             Err(-ENODEV)
-        }
-    }
-    fn wait_cmd(&self, pa: u64, ms: u64) -> Result<(u8, u8), i32> {
-        assert!(ms <= 100);
-        if self.fail_cmd {
-            Err(-ETIMEDOUT)
-        } else {
-            let base = self.hc.cmd_ring.pa;
-            assert!((base..=base + 4096 - 16).contains(&pa) && pa.is_multiple_of(16));
-            // SAFETY: The checked TRB lies in the mock's identity-mapped command ring.
-            let command = unsafe { std::ptr::read_volatile(pa as *const Trb) };
-            Ok(((command.control >> 24) as u8, CC_SUCCESS))
         }
     }
     fn call(&mut self, request: IpcMsg) -> IpcMsg {
@@ -799,7 +791,7 @@ fn command_timeout_and_inconclusive_setup_keep_dma_until_disable() {
             h.advance();
             assert_eq!(h.status(wire::recv(generation, 9)), -ENODEV);
         } else {
-            h.fail_cmd = true;
+            h.fault = Some((stop::Command::Configure, stop::Fault::Timeout));
             assert_eq!(h.status(attach), -EIO);
         }
         assert_eq!(h.status(attach), -EBUSY);
@@ -833,7 +825,7 @@ fn no_fallback_on_ambiguous_adapters_timeout_or_failed_drop() {
     h.attach();
     h.clear_toggles();
     h.completion(5, CC_STALL, 0);
-    h.fail_cmd = true;
+    h.fault = Some((stop::Command::Drop, stop::Fault::Timeout));
     h.advance();
     assert_eq!(h.arena.used_pages(), base + 4);
     assert_eq!(h.status(attach), -EBUSY);

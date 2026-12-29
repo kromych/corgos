@@ -199,6 +199,7 @@ fn boot_rejects_a_preloaded_reply_to_the_next_request() {
     h.advance();
     assert!(h.report(g, wire::FAILED).contains("trailing"));
     assert_eq!(h.trb(1, 0).0, before);
+    assert_eq!(h.hc.slots[1].rings[3].unwrap().enq, 1);
 }
 
 #[test]
@@ -264,33 +265,44 @@ fn ub500_download_wraps_the_control_ring_and_requires_readback() {
 }
 
 #[test]
-fn repeated_barrot_probes_keep_the_first_interrupt_after_an_odd_packet_count() {
+fn repeated_barrot_probes_reuse_toggles_and_wrap_parked_rings() {
     let mut backing = alloc_aligned_dma_backing(64);
     let mut h = XhciHost::new(&mut backing, (0x33fa, 0x0010));
     let baseline = h.arena.used_pages();
-    // A single interrupt packet per probe leaves the radio at DATA1.
-    // A new host context expects DATA0 and ACKs but discards a duplicate PID.
-    let mut data1 = false;
-    for turn in 0..6 {
+    // A single interrupt packet per probe flips the radio's DATA PID.
+    // Both sides must keep that toggle, even across all three ring wraps.
+    for turn in 0..PAGE_TRBS + 4 {
         let g = h.boot(false);
-        if h.trb(1, 1).1.param == 0x81_0000_0102 {
-            assert_ne!(turn, 0);
-            h.report(g, wire::PENDING);
-            assert_eq!(h.clear_toggles(), 1);
-            data1 = false;
-            h.advance();
+        if turn != 0 {
+            // Model the two IN doorbells restarting their stopped contexts.
+            for dci in [3, 5] {
+                h.set_ep(1, dci, 1, dci);
+            }
         }
+        assert_eq!(h.arena.used_pages(), baseline + 4);
         assert_eq!(h.trb(1, 2).1.param, (3 << 48) | 0x20);
         h.completion(1, CC_SUCCESS, 0);
-        if !data1 {
-            h.input(3, &[14, 12, 1, 1, 16, 0, 9, 1, 2, 9, 3, 4, 5, 6]);
-        }
-        data1 = !data1;
+        h.input(3, &[14, 12, 1, 1, 16, 0, 9, 1, 2, 9, 3, 4, 5, 6]);
         h.advance();
         assert!(h.report(g, wire::COMPLETE).contains("manufacturer 0403"));
+        h.advance();
+        assert_eq!(
+            h.hc.slots[1].rings[3].unwrap().enq,
+            (turn + 1) % (PAGE_TRBS - 1)
+        );
         assert_eq!(h.status(wire::detach(g)), 0);
-        assert_eq!(h.arena.used_pages(), baseline);
+        assert_eq!(h.arena.used_pages(), baseline + 3);
+        assert!(h.pending.is_empty());
     }
+    use stop::Command::*;
+    assert_eq!(h.commands[0].0, Configure);
+    assert!(h.commands[1..]
+        .iter()
+        .all(|(c, _)| matches!(c, Stop(_) | Park(_))));
+    assert_eq!(
+        h.commands.iter().filter(|(c, _)| *c == Park(3)).count(),
+        PAGE_TRBS + 4
+    );
 }
 
 #[test]
@@ -310,7 +322,21 @@ fn standard_probe_never_emits_vendor_commands_or_a_reset() {
         h.completion(1, CC_SUCCESS, 0);
         h.input(3, &[14, 12, 1, 1, 16, 0, 9, 1, 2, 9, 3, 4, 5, 6]);
         h.advance();
+        // Successful initialization keeps listening even before BOOT_STATUS.
+        assert_eq!(
+            h.hc.slots[1].rings[3].unwrap().enq,
+            1 + usize::from(program)
+        );
+        let event = [0x0e, 4, 1, 3, 12, 0];
+        if program {
+            h.input(3, &event);
+            h.advance();
+        }
         assert!(h.report(g, wire::COMPLETE).contains("manufacturer 0403"));
+        if program {
+            assert_eq!(h.call(wire::recv(g, 9)).words[..4], [0, g, wire::EVENT, 6]);
+            assert_eq!(&h.page[..event.len()], &event);
+        }
         assert_eq!(
             h.status(wire::recv(g, 9)),
             if program { -EAGAIN } else { -EBUSY }
