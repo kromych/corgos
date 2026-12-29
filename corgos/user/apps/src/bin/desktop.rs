@@ -50,7 +50,7 @@ use corgos_gfx::desktop::{
 use corgos_gfx::intel_gen9::lookup_intel_gpu;
 use corgos_gfx::png::encode_argb_png;
 use corgos_gfx::wayland::{
-    WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES,
+    WlDisplayInfo, CLIP_MIME_FILE_COPY, CLIP_MIME_TEXT, MAX_CLIPBOARD_BYTES, MAX_SEAT_EVENTS,
     WL_CAPTURE_COMPOSITOR, WL_CAPTURE_VRAM_LOGICAL, WL_DISP_SET_SCALE, WL_DISP_TOGGLE,
     WL_HW_FLAG_EXTERNAL_ACTIVE,
     WL_HW_FLAG_EXT_DP, WL_HW_FLAG_EXT_HDMI, WL_HW_FLAG_INTEL_GEN9, WL_OP_CAPTURE_SCREENSHOT,
@@ -1076,7 +1076,9 @@ fn draw_and_commit(
     let pixels = unsafe { core::slice::from_raw_parts_mut(surf.va as *mut u32, len) };
     let mut canvas = Canvas::new(pixels, surf.w as usize, surf.h as usize);
     render_desktop_dirty(shell, &mut canvas, wp_cache, dirty);
-    wl.commit_surface(surf, dirty)
+    let result = wl.commit_surface(surf, dirty);
+    shell.mail_frame(result.is_ok());
+    result
 }
 
 struct BarkAudioPlayer {
@@ -2071,7 +2073,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         } else {
             250_000_000
         };
-        let _ = sys::event_wait(&mut wi, wait_ns);
+        let draining_mail = shell.mail_draining();
+        if !draining_mail {
+            let _ = sys::event_wait(&mut wi, wait_ns);
+        }
 
         // Allow Ctrl+C / Ctrl+Q or a console hangup to exit desktop.
         {
@@ -2100,9 +2105,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let now_ms = now_ns / 1_000_000;
 
         bark.pump(now_ns, &mut shell);
-        if shell.mail.as_mut().is_some_and(|mail| mail_loader.poll(mail)) {
-            shell.mark_window_dirty(WindowKind::Mail);
-        }
         if browser_loader.poll(&mut shell.browser) {
             shell.mark_window_dirty(WindowKind::Browser);
         }
@@ -2116,9 +2118,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             shell.mark_top_bar_dirty();
         }
 
-        // Drain all queued `wl_seat` hardware events.
+        // One full seat queue covers anything buffered before the last commit.
+        // While Mail is open, keep painting and polling even under steady input.
         let mut exit_requested = false;
-        while let Some(ev) = wl.poll_event() {
+        let limit = if shell.mail.is_some() { MAX_SEAT_EVENTS } else { usize::MAX };
+        for ev in core::iter::from_fn(|| wl.poll_event()).take(limit) {
             if ev.kind == INPUT_AUDIO_CHANGED {
                 shell.metrics.audio_vol_pct = (ev.code as u32).min(100);
                 shell.metrics.audio_muted = ev.flags != 0;
@@ -2205,6 +2209,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
         if exit_requested || wl.surface_id.get() == 0 {
             break;
+        }
+        if draining_mail {
+            shell.mail_events_drained();
+        }
+        // Let a queued click on Cancel reach the toolbar that was on screen
+        // before a worker completion can replace it with another action.
+        if shell.mail.as_mut().is_some_and(|mail| mail_loader.poll(mail)) {
+            shell.mail_completed();
         }
 
         // 1 Hz live telemetry update (time, CPU, Disk I/O, Network, Audio, Battery, Hotplugged Devices).

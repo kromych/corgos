@@ -1312,7 +1312,7 @@ struct TtyMux {
     active_vt: usize,
     vt_generation: u64,
     tx_q: VecDeque<u8>,
-    esc_meta_pending: bool,
+    esc_meta_deadline: Option<u64>,
     lock: corgos_elf_posix::console_lock::ConsoleLock<NUM_VTS>,
     attempt_deadline: Option<u64>,
     mic: Option<microphone::Prompt>,
@@ -1339,7 +1339,7 @@ impl TtyMux {
             vt_since: sys::clock_ns(),
             vt_generation: 0,
             tx_q: VecDeque::new(),
-            esc_meta_pending: false,
+            esc_meta_deadline: None,
             is_fb,
             mirror_fb,
             is_secondary,
@@ -1352,6 +1352,7 @@ impl TtyMux {
         }
         let changed = new_vt != self.active_vt;
         if changed {
+            self.esc_meta_deadline = None;
             self.end_mic();
         }
         self.active_vt = new_vt;
@@ -1380,6 +1381,25 @@ impl TtyMux {
         let _ = sys::notify_signal(SLOT_WAKE_NOTIF, 1u64 << (WAKE_VT_BASE_BIT + new_vt as u32));
     }
 
+    /// A lone Escape is input too. Wait briefly for a serial Alt+digit
+    /// sequence, then wake the reader even if the next key never arrives.
+    fn input_deadline(&mut self, hw: &mut SerialHw, scratch_va: u64) -> u64 {
+        let lock = self.lock_deadline(hw);
+        let Some(due) = self.esc_meta_deadline else { return lock };
+        let left = due.saturating_sub(sys::clock_ns());
+        if left != 0 {
+            return if lock == 0 { left } else { lock.min(left) };
+        }
+        self.esc_meta_deadline = None;
+        if self.is_secondary || (self.lock.synced() && !self.lock.locked(self.active_vt)) {
+            let mirror = self.mirror_fb.then_some(self.active_vt);
+            self.vts[self.active_vt].feed_rx_byte(0x1b, &mut self.tx_q, mirror);
+            self.satisfy_and_signal(scratch_va);
+            hw.pump_tx(self.active_vt, &mut self.tx_q);
+        }
+        lock
+    }
+
     /// Process raw bytes from UART/VirtIO-Console/PS2/USB-HID, intercepting serial `ESC 1..9`
     /// (`Alt+1..9`) VT switches on non-PS2 backends and routing all remaining input to `vts[active_vt]`.
     fn process_raw_rx(&mut self, raw: &mut VecDeque<u8>) {
@@ -1398,8 +1418,7 @@ impl TtyMux {
         while let Some(b) = raw.pop_front() {
             let mirror = self.mirror_fb.then_some(self.active_vt);
             if !self.is_fb {
-                if self.esc_meta_pending {
-                    self.esc_meta_pending = false;
+                if self.esc_meta_deadline.take().is_some() {
                     if (b'1'..=b'9').contains(&b) {
                         self.switch_vt((b - b'1') as usize);
                         if self.lock.locked(self.active_vt) {
@@ -1416,7 +1435,7 @@ impl TtyMux {
                     continue;
                 }
                 if b == 0x1B {
-                    self.esc_meta_pending = true;
+                    self.esc_meta_deadline = Some(sys::clock_ns().saturating_add(60_000_000));
                     continue;
                 }
             }
@@ -1561,11 +1580,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         for item in wait_items.iter_mut().take(wait_len) {
             item.triggered_badge = 0;
         }
-        let timeout = mux.lock_deadline(&mut hw);
+        let timeout = mux.input_deadline(&mut hw, scratch_va);
         if sys::event_wait(&mut wait_items[..wait_len], timeout).is_err() {
             continue;
         }
-        mux.lock_deadline(&mut hw);
+        mux.input_deadline(&mut hw, scratch_va);
 
         // USB reboot requests bypass the ring in both text and graphics modes.
         if wait_items[2].triggered_badge & CON_INPUT_REBOOT != 0 {
@@ -1719,6 +1738,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 } else if op == PosixOp::SerialSetMode as u64 {
                     let vt = (msg.words[2] as usize).min(NUM_VTS - 1);
                     let new_canon = msg.words[0] != 0;
+                    if vt == mux.active_vt && mux.vts[vt].canonical != new_canon {
+                        mux.esc_meta_deadline = None;
+                    }
                     mux.vts[vt].canonical = new_canon;
                     mux.vts[vt].echo = msg.words[1] != 0;
                     if !new_canon {

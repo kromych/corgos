@@ -86,7 +86,7 @@ impl TtyMux {
                 active: false,
                 interrupted: false,
             });
-            self.esc_meta_pending = false;
+            self.esc_meta_deadline = None;
             let text = alloc::format!(
                 "\r\n[MIC OFF] Allow microphone for PID {pid}, UID {uid} for up to 60 seconds?\r\nType {} then Enter to allow, any other key to deny: ",
                 core::str::from_utf8(&digits).unwrap_or("")

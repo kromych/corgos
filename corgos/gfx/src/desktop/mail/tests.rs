@@ -36,6 +36,12 @@ fn shell(width: i32, height: i32) -> DesktopShell {
     s
 }
 
+fn present_and_drain(s: &mut DesktopShell) {
+    s.mail_frame(true);
+    assert!(s.mail_draining());
+    s.mail_events_drained();
+}
+
 fn pixels(s: &DesktopShell) -> Vec<u32> {
     let (w, h) = (s.width as usize, s.height as usize);
     let mut data = vec![0; w * h];
@@ -98,6 +104,7 @@ fn keyboard_sign_in_masks_secret_and_cancel_ignores_stale_results() {
     key(&mut s, KEY_ENTER);
     let (id, op) = s.mail.as_ref().unwrap().pending().unwrap();
     assert_eq!(op, Request::List);
+    present_and_drain(&mut s);
     button(&mut s, "Cancel");
     let m = s.mail.as_mut().unwrap();
     m.complete(id, Ok(Reply::List(42, vec![])));
@@ -119,6 +126,7 @@ fn read_split_view_save_as_and_reply_keep_correct_addresses_and_files() {
     let (list, pane) = s.mail_layout().panes(Page::Inbox);
     assert!(!pane.is_empty());
     click(&mut s, Rect::new(list.x, list.y, list.w, ROW));
+    present_and_drain(&mut s);
     let m = s.mail.as_mut().unwrap();
     let (id, op) = m.pending().unwrap();
     assert_eq!(op, Request::Open);
@@ -152,6 +160,7 @@ fn read_split_view_save_as_and_reply_keep_correct_addresses_and_files() {
     s.mail_directory("/home".into(), Some(vec![]));
     assert_eq!(s.mail.as_ref().unwrap().path, "/home/notice.txt");
     button(&mut s, "Save as");
+    present_and_drain(&mut s);
     let m = s.mail.as_mut().unwrap();
     let (id, op) = m.pending().unwrap();
     assert_eq!(op, Request::Save);
@@ -196,6 +205,7 @@ fn compose_picker_and_uncertain_submission_require_deliberate_discard() {
     click(&mut s, Rect::new(files.x, files.y, files.w, FILE));
     assert_eq!(s.mail.as_ref().unwrap().path, "/home/user/note.bin");
     button(&mut s, "Attach");
+    present_and_drain(&mut s);
     let m = s.mail.as_mut().unwrap();
     let (id, op) = m.pending().unwrap();
     assert_eq!(op, Request::Attach);
@@ -214,20 +224,107 @@ fn compose_picker_and_uncertain_submission_require_deliberate_discard() {
     key(&mut s, KEY_F5);
     assert_eq!(s.mail.as_ref().unwrap().page, Page::Confirm);
     assert!(!s.mail.as_ref().unwrap().busy());
+    present_and_drain(&mut s);
     button(&mut s, "Send");
+    button(&mut s, "Cancel");
     assert_eq!(s.mail.as_ref().unwrap().pending().unwrap().1, Request::Send);
+    present_and_drain(&mut s);
     s.close_window(WindowKind::Mail);
     let m = s.mail.as_ref().unwrap();
     assert_eq!(m.page, Page::Compose);
     assert!(m.status.contains("unknown"));
+    present_and_drain(&mut s);
     assert!(!s.allow_mail_exit());
     assert_eq!(s.mail.as_ref().unwrap().page, Page::Discard);
+    present_and_drain(&mut s);
     button(&mut s, "Keep editing");
     assert_eq!(s.mail.as_ref().unwrap().draft.body, "λhello\n自");
     s.close_window(WindowKind::Mail);
+    present_and_drain(&mut s);
     button(&mut s, "Discard");
     assert!(s.mail.is_none());
     assert_ne!(s.focused_window(), Some(WindowKind::Mail));
+}
+
+fn draft() -> DesktopShell {
+    let mut s = shell(800, 600);
+    let m = s.mail.as_mut().unwrap();
+    m.page = Page::Compose;
+    m.draft.to = "user@example.org".into();
+    s
+}
+
+#[test]
+fn review_waits_for_commit_and_drain_without_losing_mouse_release() {
+    let mut s = draft();
+    button(&mut s, "Review");
+    assert_eq!(s.prev_buttons, 0);
+    key(&mut s, b'y' as u16);
+    s.take_dirty();
+    s.mail_frame(false);
+    assert!(s.needs_redraw);
+    assert!(!s.mail_draining());
+    s.mail_events_drained();
+    button(&mut s, "Send");
+    assert!(!s.mail.as_ref().unwrap().busy());
+    s.mail_frame(true);
+    assert!(s.mail_draining());
+    key(&mut s, b'y' as u16);
+    button(&mut s, "Send");
+    assert!(!s.mail.as_ref().unwrap().busy());
+    s.mail_events_drained();
+    button(&mut s, "Send");
+    assert_eq!(s.mail.as_ref().unwrap().pending().unwrap().1, Request::Send);
+}
+
+#[test]
+fn changing_review_to_discard_needs_a_separate_confirmation() {
+    for console in [false, true] {
+        let mut s = draft();
+        key(&mut s, KEY_F5);
+        present_and_drain(&mut s);
+        if console {
+            assert!(!s.allow_mail_exit());
+        } else {
+            let r = s.windows.last().unwrap().rect;
+            click(&mut s, Rect::new(r.x2() - 28, r.y + 4, 22, 20));
+        }
+        key(&mut s, b'y' as u16);
+        assert_eq!(s.mail.as_ref().unwrap().page, Page::Discard);
+        s.mail_frame(true);
+        key(&mut s, b'y' as u16);
+        assert_eq!(s.mail.as_ref().unwrap().draft.to, "user@example.org");
+        s.mail_events_drained();
+        key(&mut s, b'y' as u16);
+        assert!(s.mail.is_none());
+    }
+}
+
+#[test]
+fn stale_cancel_click_cannot_start_another_action_or_block_other_windows() {
+    let mut s = shell(800, 600);
+    let m = s.mail.as_mut().unwrap();
+    m.page = Page::Inbox;
+    m.act(Action::Refresh);
+    let id = m.pending().unwrap().0;
+    let bar = s.mail_layout().bar;
+    let cancel = Rect::new(bar.x + 5, bar.y, 12, bar.h);
+    s.mail
+        .as_mut()
+        .unwrap()
+        .complete(id, Ok(Reply::List(42, vec![])));
+    s.mail_completed();
+    s.mail_frame(true);
+    click(&mut s, cancel);
+    assert_eq!(s.mail.as_ref().unwrap().page, Page::Inbox);
+    s.focus_or_open(WindowKind::TextPad);
+    s.textpad.text.clear();
+    key(&mut s, b'x' as u16);
+    assert_eq!(s.textpad.text, "x");
+    s.focus_or_open(WindowKind::Mail);
+    s.mail_events_drained();
+    click(&mut s, cancel);
+    assert_eq!(s.mail.as_ref().unwrap().page, Page::Compose);
 }
 
 #[test]

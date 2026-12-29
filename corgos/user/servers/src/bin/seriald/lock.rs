@@ -26,7 +26,7 @@ impl TtyMux {
 
     pub(super) fn show_lock(&mut self) {
         self.end_mic();
-        self.esc_meta_pending = false;
+        self.esc_meta_deadline = None;
         self.tx_q.clear();
         let ch = &mut self.vts[self.active_vt];
         ch.ready_rx.clear();

@@ -22,8 +22,19 @@ const ROW: i32 = 45;
 const FILE: i32 = 23;
 const CELL: i32 = 8;
 
+/// Only suspend Mail activations. The shell must still see button releases,
+/// drags, focus changes and input for all other windows.
+#[derive(Default, PartialEq, Eq)]
+enum Input {
+    #[default]
+    Ready,
+    AwaitFrame,
+    Drain,
+}
+
 #[derive(Default)]
 pub(super) struct Ui {
+    input: Input,
     closing: bool,
     directory: String,
     entries: Vec<FileEntry>,
@@ -233,13 +244,45 @@ impl DesktopShell {
         }
     }
 
+    /// A completed operation has replaced Cancel with a different action.
+    pub fn mail_completed(&mut self) {
+        self.mail_ui.input = Input::AwaitFrame;
+        self.mark_window_dirty(WindowKind::Mail);
+    }
+
+    /// The compositor can queue input while a new toolbar is being painted.
+    /// Resume only after a successful commit and a fresh pass over that queue.
+    pub fn mail_frame(&mut self, committed: bool) {
+        if self.mail_ui.input == Input::AwaitFrame {
+            if committed {
+                self.mail_ui.input = Input::Drain;
+            } else {
+                self.mark_window_dirty(WindowKind::Mail);
+            }
+        }
+    }
+
+    pub fn mail_draining(&self) -> bool {
+        self.mail_ui.input == Input::Drain
+    }
+
+    pub fn mail_events_drained(&mut self) {
+        if self.mail_draining() {
+            self.mail_ui.input = Input::Ready;
+        }
+    }
+
     pub(super) fn close_mail(&mut self) -> bool {
+        if self.mail_ui.input != Input::Ready {
+            return false;
+        }
         if let Some(mail) = &mut self.mail {
             if !mail.closed {
                 mail.close();
             }
             if !mail.closed {
                 self.mail_ui.closing = mail.page == Page::Discard;
+                self.mail_ui.input = Input::AwaitFrame;
                 return false;
             }
         }
@@ -292,7 +335,7 @@ impl DesktopShell {
         self.mark_window_dirty(WindowKind::Mail);
     }
 
-    fn after_mail_input(&mut self, previous: Page, actions: &mut Vec<DesktopAction>) {
+    fn after_mail_input(&mut self, previous: Page, busy: bool, actions: &mut Vec<DesktopAction>) {
         let Some(mail) = &mut self.mail else { return };
         if self.mail_ui.closing && previous == Page::Discard && mail.page == Page::Inbox {
             mail.close();
@@ -307,10 +350,20 @@ impl DesktopShell {
                 actions.push(DesktopAction::MailDirectory(mail.home.clone()));
             }
         }
+        if (previous != mail.page && matches!(mail.page, Page::Confirm | Page::Discard))
+            || busy != mail.busy()
+        {
+            self.mail_ui.input = Input::AwaitFrame;
+        }
         self.mark_window_dirty(WindowKind::Mail);
     }
 
     pub(super) fn mail_key(&mut self, ev: InputEvent, actions: &mut Vec<DesktopAction>) {
+        // Escape can cancel immediately. A second click on the button that
+        // started the operation must wait for the new toolbar.
+        if self.mail_ui.input != Input::Ready && !self.mail.as_ref().is_some_and(Mail::busy) {
+            return;
+        }
         let layout = self.mail_layout();
         let Some(mail) = &mut self.mail else {
             if ev.code == KEY_ESC {
@@ -367,15 +420,16 @@ impl DesktopShell {
             self.mail_wheel(if key == KEY_PGUP { 1 } else { -1 });
             return;
         }
+        let busy = mail.busy();
         mail.key(key, layout.lines(page));
         render::clamp_scroll(mail, &layout);
-        self.after_mail_input(page, actions);
+        self.after_mail_input(page, busy, actions);
     }
 
     pub(super) fn mail_wheel(&mut self, dy: i16) {
         let layout = self.mail_layout();
         let Some(mail) = &mut self.mail else { return };
-        if dy == 0 || mail.busy() {
+        if dy == 0 || mail.busy() || self.mail_ui.input != Input::Ready {
             return;
         }
         if matches!(mail.page, Page::Attach | Page::Save) {
@@ -404,8 +458,12 @@ impl DesktopShell {
         y: i32,
         actions: &mut Vec<DesktopAction>,
     ) {
+        if self.mail_ui.input != Input::Ready {
+            return;
+        }
         let Some(mail) = &mut self.mail else { return };
         let page = mail.page;
+        let busy = mail.busy();
         let layout = Layout::new(rect);
         if let Some((_, _, click)) = layout.buttons(mail).find(|(r, _, _)| r.contains(x, y)) {
             match click {
@@ -479,6 +537,6 @@ impl DesktopShell {
                 }
             }
         }
-        self.after_mail_input(page, actions);
+        self.after_mail_input(page, busy, actions);
     }
 }
