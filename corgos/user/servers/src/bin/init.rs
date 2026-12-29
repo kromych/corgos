@@ -30,6 +30,7 @@ use corgos_abi::syscall::{CpuHardwareIds, CPU_OFFLINE};
 use corgos_abi::tar::TarIter;
 use corgos_abi::vm::{align_down, VmPerms, PAGE_SIZE};
 use corgos_servers::input_ring::InputShmRing;
+use corgos_servers::desktop_hid as hid;
 use corgos_servers::nic_ring::{NicShmRing, NIC_RING_PAGES};
 use corgos_servers::supervisor::{DaemonRuntime, SupervisorRuntime};
 #[cfg(target_arch = "x86_64")]
@@ -2147,11 +2148,19 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // 3b. Register `Gfx` (`gfxd`) — Intel Gen9/Gen9LP/Gen9.5 2D hardware driver + UEFI GOP
     //     Wayland compositor (`deps_mask = 0` so it initializes concurrently at boot).
     let gfx_cpu = cpus.gfx;
+    // Dedicated endpoint: bluetoothd can neither see the keyboard password
+    // queue nor talk to Wayland. Only posixd can authorize a local login.
+    let hid_ep = sys::cap_create(CapKind::Endpoint, 0, 0, 0).expect("desktop HID endpoint");
+    let hid_control = sys::cap_derive(hid_ep, CapRights::SEND | CapRights::GRANT, hid::CONSOLE)
+        .expect("desktop HID consent");
+    let hid_input = sys::cap_derive(hid_ep, CapRights::SEND | CapRights::GRANT, hid::RADIO)
+        .expect("desktop HID input");
     let mut gfx_hw_present = 8u32 | 32u32; // InputShmRing + Audio hotkeys
     let audio_gfx =
         sys::cap_derive(audio_ep, CapRights::SEND | CapRights::GRANT, 0).expect("audio gfx send");
     let mut gfx_caps = vec![
         (gfx_ep, SLOT_SVC_EP),
+        (hid_ep, hid::SLOT),
         (perf_gfx_cap, CAP_PERF_READER),
         (input_shm, SLOT_INPUT_SHM),
         (input_wait, SLOT_INPUT_NOTIF),
@@ -2305,7 +2314,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
     // init needs GRANT to install the client endpoint in posixd.
     let bt_send = sys::cap_derive(bt_ep, CapRights::SEND | CapRights::GRANT, 0)
         .expect("Bluetooth send");
-    let mut bt_caps = vec![(bt_ep, SLOT_SVC_EP)];
+    let mut bt_caps = vec![(bt_ep, SLOT_SVC_EP), (hid_input, hid::SLOT)];
     let mut bt_cfg = ServerBootConfig {
         magic: SERVER_CFG_MAGIC,
         target_cpu: cpus.xhci,
@@ -2545,6 +2554,7 @@ pub extern "C" fn _start(initrd_va: u64) -> ! {
                 (gfx_send, SLOT_GFX_EP),
                 (audio_send, SLOT_AUDIO_EP),
                 (bt_send, corgos_servers::SLOT_BLUETOOTH_EP),
+                (hid_control, hid::SLOT),
                 (perf_srv_cap, CAP_PERF_READER),
                 (wake_wait, SLOT_WAKE_NOTIF),
                 (jail_ctrl, SLOT_JAIL_CTRL),

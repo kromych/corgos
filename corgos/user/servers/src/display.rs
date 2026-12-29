@@ -82,6 +82,9 @@ impl PosixState {
         let badge = display_client_badge(pid, self.is_host_root(pid));
         let mut req = IpcMsg { tag: WL_OP_CLIENT_ENTER, ..IpcMsg::default() };
         req.words[0] = badge;
+        // Only this server can enter the Wayland seat. A pending HID grant
+        // from the console must never follow a different login to the desktop.
+        req.words[1] = u64::from(self.procs[&pid].console_session);
         if !ipc_call_resilient(SLOT_GFX_EP, &req).is_ok_and(|r| r.words[0] == 0) {
             return Err(-EIO);
         }

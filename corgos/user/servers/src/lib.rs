@@ -21,6 +21,7 @@ pub mod console_lock {
     pub const RESULT: u64 = 3;
 }
 pub mod coredump_mgr;
+pub mod desktop_hid;
 pub mod ext2;
 pub mod input_ring;
 pub mod jail_mgr;
