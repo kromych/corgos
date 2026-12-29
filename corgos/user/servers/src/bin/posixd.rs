@@ -73,6 +73,14 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
         x if x == PosixOp::SetGid as u64 => {
             reply.words[0] = (st.set_proc_gid(pid, msg.words[0] as u32) as i64) as u64;
         }
+        x if x == PosixOp::DisableCore as u64 => {
+            reply.words[0] = if let Some(proc) = st.procs.get_mut(&pid) {
+                proc.core_disabled = true;
+                0
+            } else {
+                (-ESRCH as i64) as u64
+            };
+        }
         x if x == PosixOp::Umask as u64 => {
             let prev = st.procs.get(&pid).map_or(0o022, |p| p.umask);
             if let Some(p) = st.procs.get_mut(&pid) {
@@ -187,6 +195,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
                 child.envp.clone_from(&parent.envp);
             }
             child.umask = parent.umask;
+            child.core_disabled = parent.core_disabled;
             child.jail_id = jail_id;
             child.jail_root.clone_from(&parent.jail_root);
             child.fds.clone_from(&parent.fds);
@@ -493,7 +502,14 @@ fn handle_fd_io_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, rep
             let norm = st.normalize_path(pid, s);
             // A jailed shell sees its own controlling tty at the same virtual path.
             let root = st.procs.get(&pid).and_then(|p| p.jail_root.as_deref()).unwrap_or("");
-            if norm.strip_prefix(root.trim_end_matches('/')) == Some("/dev/tty") {
+            let relative = norm.strip_prefix(root.trim_end_matches('/'));
+            if flags & O_REGULAR_NOLINKS != 0 && relative.is_none_or(|path| {
+                path.starts_with("/dev/") || path.starts_with("/proc/") || path.starts_with("/sys/")
+            }) {
+                reply.words[0] = (-EACCES as i64) as u64;
+                return Some((reply, false, false));
+            }
+            if relative == Some("/dev/tty") {
                 reply.words[0] = st.open_controlling_tty(pid, flags).unwrap_or_else(|e| e) as u64;
                 return Some((reply, false, false));
             }
@@ -916,7 +932,8 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
         x if x == PosixOp::Symlink as u64
             || x == PosixOp::Link as u64
             || x == PosixOp::Rename as u64
-            || x == PosixOp::RenameAtomic as u64 =>
+            || x == PosixOp::RenameAtomic as u64
+            || x == PosixOp::RenameNew as u64 =>
         {
             // Two NUL-separated strings packed in `shm0`: `path1\0path2`
             let raw = st.read_client_bytes(shm0, msg.words[0] as usize);
@@ -936,7 +953,9 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 let pr = st.check_hardlink_perm(pid, &p1, &p2);
                 (PosixOp::Link, pr, 0)
             } else {
-                let op = if x == PosixOp::RenameAtomic as u64 {
+                let op = if x == PosixOp::RenameNew as u64 {
+                    PosixOp::RenameNew
+                } else if x == PosixOp::RenameAtomic as u64 {
                     PosixOp::RenameAtomic
                 } else {
                     PosixOp::Rename
@@ -947,7 +966,7 @@ fn handle_vfs_path_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId) 
                 reply.words[0] = (e as i64) as u64;
                 return Some(reply);
             }
-            let result = if matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) {
+            let result = if matches!(op, PosixOp::Rename | PosixOp::RenameAtomic | PosixOp::RenameNew) {
                 st.native_descriptor_path(pid, &p1, false).and_then(|src| {
                     let dst = st.native_descriptor_path(pid, &p2, false)?;
                     st.vfs_call_two_paths(op, &src, &dst)

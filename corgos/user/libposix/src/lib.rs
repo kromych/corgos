@@ -228,6 +228,16 @@ pub fn setgid(gid: u32) -> i32 {
     sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_or(-EIO, |r| r.words[0] as i64 as i32)
 }
 
+/// Call before collecting credentials. Inherited across native fork.
+pub fn disable_core() -> Result<(), i32> {
+    let req = posix_msg(PosixOp::DisableCore);
+    let r = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    match r.words[0] as i32 {
+        0 => Ok(()),
+        error => Err(error),
+    }
+}
+
 pub fn umask(mask: u32) -> u32 {
     let mut req = posix_msg(PosixOp::Umask);
     req.words[0] = (mask & 0o777) as u64;
@@ -916,6 +926,11 @@ pub fn rename(oldpath: &str, newpath: &str) -> i32 {
 /// fail before removing the old name. Use fsync separately for durability.
 pub fn rename_atomic(oldpath: &str, newpath: &str) -> i32 {
     two_path_op(PosixOp::RenameAtomic, oldpath, newpath)
+}
+
+/// Publish a complete file without replacing any existing name.
+pub fn rename_new(oldpath: &str, newpath: &str) -> i32 {
+    two_path_op(PosixOp::RenameNew, oldpath, newpath)
 }
 
 pub fn readlink(path: &str) -> Result<String, i32> {

@@ -439,6 +439,7 @@ fn render_start_menu(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut Canv
             | StartItemKind::OpenTerminal
             | StartItemKind::OpenSysMon
             | StartItemKind::OpenBark
+            | StartItemKind::OpenMail
             | StartItemKind::OpenBrowser
             | StartItemKind::OpenSnout
             | StartItemKind::OpenCalendar
@@ -526,6 +527,7 @@ fn render_window(
             WindowKind::SystemMonitor => render_sysmon(shell, pal, r, canvas),
             WindowKind::BarkPlayer => render_bark(shell, pal, r, canvas),
             WindowKind::Devices => render_devices(shell, pal, r, canvas),
+            WindowKind::Mail => super::mail::draw(shell, pal, r, canvas),
             WindowKind::Browser => super::browser::draw(&shell.browser, pal, r, canvas),
             WindowKind::Snout => super::snout::draw(&shell.snout, pal, r, canvas),
             WindowKind::Picture => render_picture(shell, pal, r, canvas),

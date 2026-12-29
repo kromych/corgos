@@ -354,7 +354,11 @@ IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavail
 
 Use `calls` or [`snout --matrix-calls`](docs/snout.md#inspect-a-room-without-joining) to list participants and check LiveKit availability in an unencrypted room without joining its call.
 
-`mail` prompts for the password on a terminal. It uses IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465, both over implicit TLS. Use printable ASCII credentials. Append `:PORT` to override either port. Use `list` to find the IMAP UID, then `read` to display the plain text without marking the message as seen. The complete raw message, including MIME encoding and headers, must fit in 256 KiB. `send` submits a UTF-8 text file up to 256 KiB to one recipient. HTML, attachments, STARTTLS and OAuth are unsupported.
+Choose **Mail** from Start, run `desktop --mail`, or use `mail tui` on the console or over SSH. Both interactive clients open the newest 50 messages without marking them as read. They display plain text and let you save or send binary attachments. A valid system clock and trusted TLS certificate are required.
+
+Press F2 at sign-in for mailbox.org, Gmail or iCloud, or enter the IMAP and SMTP servers yourself. Use an app password authorized for both hosts. The password stays in the current session. See the [mail guide](docs/mail.md) for server settings, attachment limits and supported authentication.
+
+The original one-shot commands prompt on a terminal. They use IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465 over implicit TLS. Append `:PORT` to override either port. Use `list` to find the UID. The CLI reads raw messages up to 256 KiB and sends a single UTF-8 text file up to 256 KiB.
 
 ```sh
 mail list imap.example.org alice
@@ -362,7 +366,7 @@ mail read imap.example.org alice 42
 mail send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
 ```
 
-See the [cloud storage and desktop mail estimates](docs/cloud_and_desktop_mail.md) for provider requirements and proposed features.
+The [mail plan](docs/mail_031.md) covers the design and further work.
 
 ![CorgOS console showing a detached session, leap day, feeds and Matrix messages from offline test files](docs/screenshots/terminal.png)
 

@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod archive_sink;
 pub mod blocking_io;
+pub mod mail;
 pub mod net_client;
 pub mod pager;
 pub mod sniff;
