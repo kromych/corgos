@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
 """Offline checks for the complete, unmodified network firmware distribution."""
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
+import zlib
 
 import build_live_media as media
 import wifi_firmware as wifi
 
+STATION = b"iwl8265_station = true\n"
+PROBE = b"iwl8265_probe = true\n"
+
 
 class FirmwareTest(unittest.TestCase):
-    def test_station_is_explicit_and_never_implied_by_the_probe(self):
-        self.assertEqual(media.trial_wifi_ini(False, False), b"")
-        self.assertEqual(media.trial_wifi_ini(True, False), b"iwl8265_probe = true\n")
-        self.assertEqual(media.trial_wifi_ini(False, True), b"iwl8265_station = true\n")
-        for kwargs in ({}, {"recovery_slot": Path("."), "include_wifi": False},
-                       {"recovery_slot": Path("."), "iwl8265_probe": True}):
-            with self.assertRaises(ValueError):
-                media.build_media("x86_64", Path("."), iwl8265_station=True, **kwargs)
+    def test_station_defaults_to_x86_with_firmware_and_needs_no_recovery(self):
+        for target in ("x86_64", "x86_64-v2"):
+            for explicit in (False, True):
+                settings = media.iwl8265_ini(target, True, None, False, explicit)
+                self.assertEqual(settings, (STATION, STATION))
+            self.assertEqual(media.iwl8265_ini(target, False, None, False, False), (b"", b""))
+        self.assertEqual(media.iwl8265_ini("aarch64", True, None, False, False), (b"", b""))
+        with self.assertRaisesRegex(ValueError, "firmware"):
+            media.build_media("x86_64", Path("."), iwl8265_station=True, include_wifi=False)
         with self.assertRaisesRegex(ValueError, "x86-64"):
             media.build_media("aarch64", Path("."), iwl8265_station=True, recovery_slot=Path("."))
+        with self.assertRaisesRegex(ValueError, "Choose either"):
+            media.build_media("x86_64", Path("."), recovery_slot=Path("."),
+                              iwl8265_station=True, iwl8265_probe=True)
 
     def test_probe_requires_8265_and_recovery(self):
         for kwargs in ({}, {"recovery_slot": Path("."), "include_wifi": False}):
@@ -27,6 +38,38 @@ class FirmwareTest(unittest.TestCase):
                 media.build_media("x86_64", Path("."), iwl8265_probe=True, **kwargs)
         with self.assertRaisesRegex(ValueError, "x86-64"):
             media.build_media("aarch64", Path("."), iwl8265_probe=True, recovery_slot=Path("."))
+
+    def test_ram_slot_ini_and_crc_cover_the_selected_mode(self):
+        # Capture the files before FAT serialization. Use distinct payloads so
+        # accidentally checksumming the trial bytes for A cannot pass.
+        loader = "LIVE.USB".encode("utf-16le")
+        recovery = ("aaaa", b"\x7fELF-A", b"\x1f\x8b\x08-A")
+        trial = ("bbbb", b"\x7fELF-B", b"\x1f\x8b\x08-B")
+        for target, firmware, probe, expected in [
+            ("x86_64", True, False, (STATION, STATION)),
+            ("x86_64-v2", True, True, (STATION, PROBE)),
+            ("x86_64", False, False, (b"", b"")),
+            ("aarch64", True, False, (b"", b"")),
+        ]:
+            with (
+                self.subTest(target=target, firmware=firmware, probe=probe),
+                tempfile.TemporaryDirectory() as out,
+                patch.object(media, "read_slot", return_value=recovery),
+                patch.object(media, "build_fat32_esp", return_value=b"") as build_esp,
+                patch.object(media, "build_usb_flash_img"),
+                patch.object(media, "write_sha256", return_value="unused"),
+                redirect_stdout(StringIO()),
+            ):
+                media.build_ram_usb(Path(out), target, "EFI/BOOT/loader.efi", loader,
+                                    *trial, 48, Path("recovery"),
+                                    include_wifi=firmware, iwl8265_probe=probe)
+                files = build_esp.call_args.args[0]
+                for label, (rev, kernel, archive), mode in zip("AB", (recovery, trial), expected):
+                    ini = (f'log_device = fb\nwatchdog_sec = 30\nlog_level = info\nrevision = "{rev}"\n'
+                           .encode("ascii") + mode)
+                    checksum = zlib.crc32(ini + kernel + archive)
+                    self.assertEqual(files[f"EFI/CORGOS/{label}/live.ini"],
+                                     f"crc32 = {checksum:08x}\n".encode("ascii") + ini)
 
     def test_bluetooth_bundle(self):
         files = wifi.load()

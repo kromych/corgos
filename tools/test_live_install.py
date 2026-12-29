@@ -807,15 +807,14 @@ def main() -> int:
                 "echo RAM_TRIAL_B_DONE\npoweroff\n"
             ),
             recovery_slot=recovery.parent,
-            iwl8265_probe=True,
         )
         image = ab / "ram" / "corgos-ab-x86_64.img"
         ini_path = "EFI/CORGOS/B/live.ini"
         _, ini = read_esp_files(image, [ini_path])[ini_path]
         _, base_ini = read_esp_files(image, ["EFI/CORGOS/A/live.ini"])["EFI/CORGOS/A/live.ini"]
-        probe = b"iwl8265_probe = true\n"
-        if probe in base_ini or probe not in ini:
-            raise SystemExit("[e2e-install] FAIL: unexpected Wi-Fi probe selection")
+        for slot in (base_ini, ini):
+            if slot.count(b"iwl8265_station = true\n") != 1 or b"iwl8265_probe" in slot:
+                raise SystemExit("[e2e-install] FAIL: expected Intel 8265 station in both RAM slots")
         match = re.match(rb"crc32 = ([0-9a-fA-F]{8})\n", ini)
         if not match:
             raise SystemExit("[e2e-install] FAIL: missing trial CRC in B/live.ini")
