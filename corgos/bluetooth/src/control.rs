@@ -338,6 +338,30 @@ impl<T: Transport> Control<T> {
         }
     }
 
+    // On 33fa:0010 a legacy advertising report or Read Local Extended
+    // Features reply ending on a 16-byte USB packet boundary can have a
+    // one-byte zero trailer. Only inspect the start of a whole transfer
+    // while the event stream is aligned. Never search for a header.
+    fn usb_event<'a>(&self, transfer: &'a [u8]) -> &'a [u8] {
+        let ([0x3e, len, 0x02, .., 0] | [0x0e, len @ 14, _, 0x04, 0x10, 0, .., 0]) = transfer
+        else {
+            return transfer;
+        };
+        let size = 2 + usize::from(*len);
+        if size.is_multiple_of(16)
+            && transfer.len() == size + 1
+            && self.host.event_rx.data.is_empty()
+            && self
+                .adapter
+                .as_ref()
+                .is_some_and(|a| (a.vid, a.pid) == (0x33fa, 0x0010))
+        {
+            &transfer[..size]
+        } else {
+            transfer
+        }
+    }
+
     fn step(&mut self, id: u64, now: u64, clock: &impl Fn() -> u64) -> Result<bool, i32> {
         self.host.tick(now);
         self.drain(now);
@@ -387,7 +411,10 @@ impl<T: Transport> Control<T> {
         let now = clock();
         let result = match rx {
             None => return Ok(sent),
-            Some(Rx::Event(frame)) => self.host.feed_event(id, now, &frame),
+            Some(Rx::Event(frame)) => {
+                let event = self.usb_event(&frame);
+                self.host.feed_event(id, now, event)
+            }
             Some(Rx::Acl(frame)) => self.host.feed_acl(id, now, &frame),
         };
         self.drain(now);

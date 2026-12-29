@@ -362,6 +362,66 @@ fn scanning() -> Control<Radio> {
     c
 }
 
+const PADDED_FEATURES: [u8; 17] = [0x0e, 14, 1, 4, 0x10, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+
+#[test]
+fn barrot_zero_trailers_do_not_poison_scan_or_stop() {
+    let mut c = scanning();
+    let adapter = c.adapter.as_mut().unwrap();
+    (adapter.vid, adapter.pid) = (0x33fa, 0x0010);
+    let mut report = vec![0x3e, 30, 2, 1, 0, 0, 1, 2, 3, 4, 5, 7, 18, 17, 9];
+    report.extend_from_slice(b"CorgOS test peer");
+    report.extend_from_slice(&[200, 0]);
+    assert_eq!(report.len(), 33);
+    for input in [PADDED_FEATURES.to_vec(), report] {
+        c.usb.input.push_back(Rx::Event(input));
+        c.pump(10);
+        assert!(c.host.event_rx.data.is_empty());
+    }
+    assert!(call(&mut c, ctl::DEVICES, 0, 0, 11)
+        .unwrap()
+        .contains("CorgOS test peer"));
+    c.pump(10 + crate::COMMAND_MS);
+    assert_eq!(c.host.state(), State::Scanning);
+    c.pump(10_005);
+    assert_eq!(c.host.state(), State::Ready);
+    assert_eq!(c.usb.resets, 1);
+}
+
+#[test]
+fn barrot_padding_requires_an_isolated_aligned_event() {
+    let mut c = scanning();
+    let event = PADDED_FEATURES;
+    assert_eq!(c.usb_event(&event), event);
+    let adapter = c.adapter.as_mut().unwrap();
+    (adapter.vid, adapter.pid) = (0x33fa, 0x0010);
+    for (offset, value) in [(1, 13), (1, 15), (1, 16), (3, 5), (16, 0x3e)] {
+        let mut other = event;
+        other[offset] = value;
+        assert_eq!(c.usb_event(&other), other);
+    }
+    let mut full = [0; 257];
+    full[..3].copy_from_slice(&[0x3e, 255, 2]);
+    assert_eq!(c.usb_event(&full), full);
+    let joined = [&event[..16], &event[..]].concat();
+    assert_eq!(c.usb_event(&joined), joined);
+    let mut unaligned = [0; 18];
+    unaligned[..3].copy_from_slice(&[0x3e, 15, 2]);
+    assert_eq!(c.usb_event(&unaligned), unaligned);
+    unaligned[1] = 14;
+    assert_eq!(c.usb_event(&unaligned), unaligned);
+
+    // A split header leaves the next transfer inside the previous event,
+    // even when that transfer happens to resemble a padded event.
+    let event = [0x3e, 14, 2, 1, 0, 0, 1, 2, 3, 4, 5, 6, 2, 1, 9, 200, 0];
+    c.usb.input.push_back(Rx::Event(vec![0xff]));
+    c.usb.input.push_back(Rx::Event(event.to_vec()));
+    c.usb.input.push_back(Rx::Acl(event.to_vec()));
+    c.pump(10);
+    assert_eq!(&c.host.event_rx.data[1..], &event);
+    assert_eq!(c.host.acl_rx.data, event);
+}
+
 fn malformed_report(c: &mut Control<Radio>) {
     c.usb.input.push_back(Rx::Event(vec![62, 4, 2, 1, 0, 0]));
     c.pump(10);
