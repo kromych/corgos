@@ -138,6 +138,10 @@ name = "lsusb"
 path = "src/bin/lsusb.rs"
 
 [[bin]]
+name = "lsbth"
+path = "src/bin/lsbth.rs"
+
+[[bin]]
 name = "lsblk"
 path = "src/bin/lsblk.rs"
 

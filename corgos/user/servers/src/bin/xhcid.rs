@@ -22,6 +22,8 @@ extern crate alloc;
 
 #[path = "xhcid/bluetooth.rs"]
 mod bluetooth;
+#[path = "xhcid/bt_boot.rs"]
+mod bt_boot;
 #[path = "xhcid/bt_io.rs"]
 mod bt_io;
 #[path = "xhcid/cameras.rs"]

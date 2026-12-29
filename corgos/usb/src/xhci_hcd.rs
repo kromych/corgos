@@ -1498,8 +1498,8 @@ impl<M: MmioSpace> XhciController<M> {
 
         if len > 0 {
             // Only the Data Stage reports a short read's missing byte count.
-            // Require it for configuration descriptors and UVC VS_PROBE_CONTROL
-            // GET_CUR. The Status Stage can still succeed after a short reply.
+            // Configuration, UVC and Rome firmware reads require exact
+            // lengths. The Status Stage can succeed after a short reply.
             let mut control = (TRB_TYPE_DATA_STAGE << 10) | if dir_in { 1 << 16 } else { 0 };
             let config = setup.bm_request_type == 0x80
                 && setup.b_request == USB_REQ_GET_DESCRIPTOR
@@ -1507,7 +1507,11 @@ impl<M: MmioSpace> XhciController<M> {
             let probe = setup.bm_request_type == 0xa1
                 && setup.b_request == 0x81
                 && setup.w_value == 0x0100;
-            if config || probe {
+            let rome = setup.bm_request_type == 0xc0
+                && setup.w_value == 0
+                && setup.w_index == 0
+                && matches!((setup.b_request, len), (9, 20) | (5, 1));
+            if config || probe || rome {
                 control |= TRB_FLAG_ISP;
             }
             ring.push(Trb {

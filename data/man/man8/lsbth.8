@@ -1,0 +1,17 @@
+LSBTH(8)                   CorgOS Manual                   LSBTH(8)
+
+NAME
+    lsbth - list local Bluetooth controllers
+
+SYNOPSIS
+    lsbth [-v]
+
+DESCRIPTION
+    Displays USB Bluetooth devices, bus numbers, USB IDs, link speeds and ports without scanning, resetting or claiming a controller.
+
+OPTIONS
+    -v
+        Show compatible controller IDs, slot status, known firmware parameters and active timing counters. Requires host root. Use btctl probe on a detached controller to read its revision
+
+SEE ALSO
+    btctl(1), lsusb(8)

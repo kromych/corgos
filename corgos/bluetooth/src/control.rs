@@ -23,6 +23,12 @@ pub trait Transport {
     fn controllers(&self) -> Result<(Vec<bt_usb::Controller>, bool), i32>;
     /// Return the physical enumeration ID actually leased, never a fallback.
     fn attach(&mut self, vid: u16, pid: u16, id: u64) -> Result<u64, i32>;
+    fn boot(&mut self, _vid: u16, _pid: u16, _id: u64, _program: bool) -> Result<u64, i32> {
+        Err(-EOPNOTSUPP)
+    }
+    fn boot_status(&mut self) -> Result<(u64, String), i32> {
+        Err(-EOPNOTSUPP)
+    }
     fn detach(&mut self) -> Result<(), i32>;
     /// EBUSY and EAGAIN are safe only for packets never submitted.
     fn send(&mut self, packet: &Tx) -> Result<(), i32>;
@@ -34,6 +40,11 @@ struct Adapter {
     id: u64,
     vid: u16,
     pid: u16,
+}
+
+struct Preparing {
+    program: bool,
+    deadline: u64,
 }
 
 struct Cleanup {
@@ -53,6 +64,8 @@ pub struct Control<T> {
     usb: T,
     adapter: Option<Adapter>,
     cleanup: Option<Cleanup>,
+    preparing: Option<Preparing>,
+    firmware: String,
     host: Host,
     pending: Option<Tx>,
     last: String,
@@ -116,6 +129,8 @@ impl<T: Transport> Control<T> {
             usb,
             adapter: None,
             cleanup: None,
+            preparing: None,
+            firmware: String::new(),
             host: Host::new(),
             pending: None,
             last: String::new(),
@@ -132,6 +147,9 @@ impl<T: Transport> Control<T> {
         if let Some(cleanup) = self.cleanup.as_ref() {
             return cleanup.deadline.saturating_sub(now).clamp(1, 5);
         }
+        if self.preparing.is_some() {
+            return 50;
+        }
         let interval = match self.host.state() {
             State::Detached => return 0,
             State::Ready => 1_000,
@@ -143,20 +161,33 @@ impl<T: Transport> Control<T> {
             .map_or(interval, |d| d.saturating_sub(now).clamp(1, interval))
     }
 
-    fn attach(&mut self, now: u64, vid: u16, pid: u16, id: u64) -> Result<(), i32> {
+    fn attach(&mut self, now: u64, vid: u16, pid: u16, id: u64, op: u64) -> Result<(), i32> {
         if self.adapter.is_some() {
             return Err(-EBUSY);
         }
-        let selected = self.usb.attach(vid, pid, id)?;
+        let selected = if op == ctl::ATTACH {
+            self.usb.attach(vid, pid, id)?
+        } else {
+            self.usb.boot(vid, pid, id, op == ctl::INITIALIZE)?
+        };
         if selected == 0 || (id != 0 && selected != id) {
             let _ = self.usb.detach();
             return Err(-EIO);
         }
-        let generation = match self.host.attach(now) {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = self.usb.detach();
-                return Err(errno(e));
+        self.firmware.clear();
+        let generation = if op != ctl::ATTACH {
+            self.preparing = Some(Preparing {
+                program: op == ctl::INITIALIZE,
+                deadline: now.saturating_add(95_000),
+            });
+            0
+        } else {
+            match self.host.attach(now) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = self.usb.detach();
+                    return Err(errno(e));
+                }
             }
         };
         self.stats = radios::Stats::default();
@@ -171,9 +202,55 @@ impl<T: Transport> Control<T> {
         Ok(())
     }
 
+    fn check_firmware(&mut self, now: u64, clock: &impl Fn() -> u64) {
+        let Some(prep) = self.preparing.take() else {
+            return;
+        };
+        let result = if now >= prep.deadline {
+            Err(-ETIMEDOUT)
+        } else {
+            self.usb.boot_status()
+        };
+        let now = clock();
+        let probe_ok = !prep.program && matches!(result, Ok((bt_usb::COMPLETE, _)));
+        let reason = match result {
+            Ok((state, info)) => {
+                self.firmware = info;
+                match state {
+                    bt_usb::PENDING => {
+                        self.preparing = Some(prep);
+                        return;
+                    }
+                    bt_usb::COMPLETE if prep.program => match self.host.attach(now) {
+                        Ok(generation) => {
+                            if let Some(a) = &mut self.adapter {
+                                a.generation = generation;
+                            }
+                            return;
+                        }
+                        Err(e) => format!("Host start failed {e:?}"),
+                    },
+                    bt_usb::COMPLETE => "Probe complete".into(),
+                    _ => "Firmware failed".into(),
+                }
+            }
+            Err(code) => format!("Firmware USB error {code}"),
+        };
+        if !probe_ok {
+            self.stats.errors += 1;
+        }
+        self.cleanup = Some(Cleanup {
+            deadline: now.saturating_add(crate::COMMAND_MS),
+            reason,
+            reset: Reset::NotNeeded,
+        });
+    }
+
     fn forget_transport(&mut self) {
         if let Some(adapter) = self.adapter.take() {
-            let _ = self.host.detach(adapter.generation);
+            if adapter.generation != 0 {
+                let _ = self.host.detach(adapter.generation);
+            }
         }
         self.pending = None;
         self.result.clear();
@@ -340,6 +417,10 @@ impl<T: Transport> Control<T> {
         let Some(id) = self.adapter.as_ref().map(|a| a.generation) else {
             return;
         };
+        if self.preparing.is_some() {
+            self.check_firmware(start, clock);
+            return;
+        }
         if self.cleanup.is_some() {
             self.cleanup(id, start, clock);
             return;
@@ -371,7 +452,11 @@ impl<T: Transport> Control<T> {
         if let Some(close) = self.cleanup.as_ref() {
             return format!("Releasing adapter after {}", close.reason);
         }
-        let mut out = format!("{:?}", self.host.state());
+        let mut out = match &self.preparing {
+            Some(p) if p.program => "Loading".into(),
+            Some(_) => "Probing".into(),
+            None => format!("{:?}", self.host.state()),
+        };
         if let Some(a) = &self.adapter {
             let _ = write!(out, " {:04x}:{:04x}", a.vid, a.pid);
             let c = self.host.controller();
@@ -415,6 +500,9 @@ impl<T: Transport> Control<T> {
                 out.push_str("\nVolatile bond ");
                 address(&mut out, peer);
             }
+        }
+        if !self.firmware.is_empty() {
+            let _ = write!(out, "\nfirmware {}", self.firmware);
         }
         if !self.last.is_empty() {
             let _ = write!(out, "\nlast event {}", self.last);
@@ -491,8 +579,10 @@ impl<T: Transport> Control<T> {
             ctl::STATUS => return Ok(self.status()),
             ctl::STATS => return Ok(self.stats.report(now)),
             ctl::CONTROLLERS => return self.controllers(),
-            _ if self.cleanup.is_some() => return Err(-EBUSY),
-            ctl::ATTACH => self.attach(now, a as u16, b as u16, c)?,
+            _ if self.cleanup.is_some() || self.preparing.is_some() => return Err(-EBUSY),
+            ctl::ATTACH | ctl::PROBE | ctl::INITIALIZE => {
+                self.attach(now, a as u16, b as u16, c, op)?
+            }
             ctl::DETACH => self.detach()?,
             _ if self.adapter.is_none() => return Err(-ENODEV),
             ctl::DEVICES => return Ok(self.devices()),

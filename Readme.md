@@ -301,7 +301,7 @@ On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
-Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Run `sudo btctl controllers` to [list compatible built-in controllers and USB dongles](docs/bluetooth_usb.md#selecting-a-controller) without starting a scan. Host root can control up to three radios with `btctl -a 1`, `-a 2` and `-a 3`. The [two-host test](docs/bluetooth_pairing.md) covers Numeric Comparison and reconnecting with a temporary bond. See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
+Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Use `lsbth` for a passive list and `sudo lsbth -v` for known HCI and firmware parameters and timing. Run `sudo btctl controllers` to [list compatible built-in controllers and USB dongles](docs/bluetooth_usb.md#selecting-a-controller) without starting a scan. The [firmware guide](docs/bluetooth_usb.md#probing-and-initializing-firmware) covers `probe` and `initialize` for supported controllers. Host root can control up to three radios with `btctl -a 1`, `-a 2` and `-a 3`. The [two-host test](docs/bluetooth_pairing.md) covers Numeric Comparison and reconnecting with a temporary bond. See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
 
 The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 
@@ -381,7 +381,7 @@ To measure one TCP stream between two machines, run `iperf -s -1` on the receive
 | Shell and documentation | `sh`, `nano`, `tmux`, `tmuxd`, `clear`, `sleep`, `echo`, `man`, `uname`, `fetch`, `cowsay` |
 | Files and text | `ls`, `cat`, `more`, `less`, `mkdir`, `rm`, `stat`, `find`, `grep`, `xxd`, `du`, `tree` |
 | Storage and installation | `lsblk`, `mount`, `umount`, `mkfs`, `e2fsck`, `dd`, `iso`, `iostat`, `install` |
-| Hardware and firmware | `lspci`, `lsusb`, `btctl`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
+| Hardware and firmware | `lspci`, `lsusb`, `lsbth`, `btctl`, `snout`, `acpi`, `efivar`, `dmesg`, `display` |
 | Processes and telemetry | `ps`, `kill`, `free`, `uptime`, `perf`, `btop`, `sysctl` |
 | Users and security | `id`, `whoami`, `chmod`, `chown`, `useradd`, `passwd`, `su`, `sudo`, `ulimit`, `jail` |
 | Networking and SSH | `ip`, `ping`, `nslookup`, `iperf`, `netstat`, `tcpdump`, `hostname`, `ddns`, `ssh`, `sshd`, `scp`, `sftp_server` |

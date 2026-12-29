@@ -2,7 +2,19 @@
 
 The LE test uses one central and one peripheral. It supports Secure Connections Numeric Comparison with a public or static random address. Both operators need host root. Advertising and scanning are off by default. One bond stays in memory per attached controller. A detach, controller fault or reboot erases it.
 
-Use `sudo btctl controllers` on both machines. Choose a compatible controller on each, then run `sudo btctl attach VID PID ID` with its two hexadecimal IDs and decimal enumeration ID. Wait for `sudo btctl status` to show Ready. Listing controllers is passive. Attaching one can reset the radio.
+Use `sudo btctl controllers` on both machines. Choose a compatible controller on each, then run `sudo btctl attach VID PID ID` with its two hexadecimal IDs and decimal enumeration ID. Wait for `sudo btctl status` to show Ready. Listing controllers is passive. Attaching one can reset the radio. To load supported firmware, follow the [USB instructions](bluetooth_usb.md#probing-and-initializing-firmware) and use `initialize` in place of `attach`.
+
+## Concurrent lab checks
+
+The [matrix runner](../tools/test_bluetooth_matrix.py) schedules each of the 15 pairs once across five rounds. Each round uses three simultaneous links. Two executable wrappers each accept one command string and execute it as host root on the intended laptop via authenticated SSH. Check the USB IDs and physical routes in the runner against the local inventory. Use isolated machines and idle radio slots.
+
+```sh
+python3 tools/test_bt_matrix_offline.py
+python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --probe-only
+python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --authorize-test-pairing --reads 5
+```
+
+Use `--dell-only ./dell` or `--x1-only ./x1` instead of `--hosts` for the three pairs on one machine. An independent shell checks each machine's uptime and daemons throughout. Investigate heartbeat delays above two seconds, service or scheduling delays above 250 ms, and command waits over one second. These are lab thresholds. Remote timings include SSH and network overhead. A slow radio, a restarted daemon or incomplete cleanup can fail a run even when the data checks pass.
 
 ## Connect and compare
 

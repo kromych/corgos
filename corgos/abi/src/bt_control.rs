@@ -24,6 +24,8 @@ pub const RESULT: u64 = 14;
 pub const MORE: u64 = 15;
 pub const SELFTEST: u64 = 16;
 pub const CONTROLLERS: u64 = 17;
+pub const PROBE: u64 = 18;
+pub const INITIALIZE: u64 = 19;
 pub const ADVERTISE: u64 = 20;
 pub const PAIR: u64 = 21;
 pub const CONFIRM: u64 = 22;
@@ -53,7 +55,9 @@ pub fn validate(message: &IpcMsg) -> Result<(), i32> {
         STATUS | STATS | DETACH | CANCEL | DEVICES | DISCONNECT | RESULT | SELFTEST
         | CONTROLLERS => [a, b, c] == [0; 3],
         // c is the exact enumeration ID, or zero for an unambiguous VID/PID.
-        ATTACH => (1..=65535).contains(&a) && (1..=65535).contains(&b),
+        ATTACH | PROBE | INITIALIZE => {
+            (op == ATTACH || c != 0) && (1..=65535).contains(&a) && (1..=65535).contains(&b)
+        }
         PAIR | REJECT | FORGET | ENCRYPT => [a, b, c] == [0; 3],
         CONFIRM => a <= 999_999 && b == 0 && c == 0,
         SCAN | ADVERTISE => (1..=60).contains(&a) && b == 0 && c == 0,
@@ -108,6 +112,8 @@ mod tests {
             request(CONFIRM, 999_999, 0, 0),
             request(ADVERTISE, 60, 0, 0),
             request(ATTACH, 0x1234, 0xabcd, 123),
+            request(PROBE, 1, 2, 3),
+            request(INITIALIZE, 1, 2, 3),
             request(ATTACH, 0x8087, 0x0a2b, 0),
             request(SCAN, 60, 0, 0),
             request(CONNECT, 0x0123456789ab, 1, 0),
@@ -130,6 +136,8 @@ mod tests {
             request(CONFIRM, 1_000_000, 0, 0),
             request(ADVERTISE, 61, 0, 0),
             request(ATTACH, 0, 1, 0),
+            request(PROBE, 1, 2, 0),
+            request(INITIALIZE, 1, 2, 0),
             request(SCAN, 61, 0, 0),
             request(READ, 65536, 0, 0),
             request(SERVICES, 2, 1, 0),

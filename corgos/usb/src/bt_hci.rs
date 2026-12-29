@@ -18,6 +18,11 @@ pub struct Ports {
 }
 
 impl Ports {
+    /// Device-recipient vendor requests are only safe for a dedicated radio.
+    pub fn whole_device(self) -> bool {
+        self.interface.is_none()
+    }
+
     pub fn endpoints(self) -> [XhciEpConfig; 3] {
         [self.event, self.acl_in, self.acl_out]
     }

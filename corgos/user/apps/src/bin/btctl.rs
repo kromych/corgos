@@ -3,9 +3,10 @@
 #![no_main]
 extern crate alloc;
 
-use alloc::{string::String, vec::Vec};
-use corgos_abi::{bt_control as ctl, cap::CAP_POSIX_ENDPOINT, ipc::IpcMsg, posix::*};
-use libcorgo::sys;
+#[path = "btctl/client.rs"]
+mod client;
+use alloc::string::String;
+use corgos_abi::{bt_control as ctl, ipc::IpcMsg, posix::*};
 use libposix::{self as posix, pprintln};
 
 fn selftest() -> i32 {
@@ -29,6 +30,7 @@ fn usage() {
     pprintln!("Use btctl [-a 1|2|3] COMMAND to select a radio slot. The default is 1.");
     pprintln!("Use stats to inspect transfer counts and scheduling delays.");
     pprintln!("Usage: btctl selftest | status | daemon-selftest | controllers");
+    pprintln!("       btctl probe VID PID ID | initialize VID PID ID");
     pprintln!("       btctl attach VID PID [ID] | detach");
     pprintln!("       btctl scan [1..60 seconds] | devices | cancel");
     pprintln!("       btctl connect AA:BB:CC:DD:EE:FF [public|random] | disconnect");
@@ -80,9 +82,16 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
         ("daemon-selftest", []) => (ctl::SELFTEST, 0, 0, 0),
         ("controllers", []) => (ctl::CONTROLLERS, 0, 0, 0),
         ("attach", [vid, pid]) => (ctl::ATTACH, hex(vid)?, hex(pid)?, 0),
-        ("attach", [vid, pid, id]) if id.bytes().all(|b| b.is_ascii_digit()) => {
+        ("attach" | "probe" | "initialize", [vid, pid, id])
+            if id.bytes().all(|b| b.is_ascii_digit()) =>
+        {
             let id = id.parse::<u64>().ok().filter(|n| *n != 0)?;
-            (ctl::ATTACH, hex(vid)?, hex(pid)?, id)
+            let op = match name.as_str() {
+                "probe" => ctl::PROBE,
+                "initialize" => ctl::INITIALIZE,
+                _ => ctl::ATTACH,
+            };
+            (op, hex(vid)?, hex(pid)?, id)
         }
         ("detach", []) => (ctl::DETACH, 0, 0, 0),
         ("advertise", []) => (ctl::ADVERTISE, 30, 0, 0),
@@ -134,43 +143,6 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
     Some(msg)
 }
 
-fn call(mut request: IpcMsg) -> Result<String, i32> {
-    let slot = request.words[4];
-    let mut bytes = Vec::new();
-    let mut expected = None;
-    loop {
-        let reply = sys::ipc_call_timeout(CAP_POSIX_ENDPOINT, &request, 2_500_000_000)
-            .map_err(|_| -ETIMEDOUT)?;
-        if reply.cap_count != 0 {
-            for &cap in reply.caps.iter().take(reply.cap_count as usize) {
-                let _ = sys::cap_delete(cap);
-            }
-            return Err(-EIO);
-        }
-        let [status, serial, count, _, _, _] = reply.words;
-        if status != 0 {
-            return Err(i32::try_from(status as i64).unwrap_or(-EIO));
-        }
-        let len = count as usize;
-        if serial == 0
-            || !(1..=ctl::MAX_RESPONSE).contains(&len)
-            || expected.is_some_and(|prev| prev != (serial, count))
-        {
-            return Err(-EIO);
-        }
-        expected = Some((serial, count));
-        for word in &reply.words[3..] {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        if bytes.len() >= len {
-            bytes.truncate(len);
-            return String::from_utf8(bytes).map_err(|_| -EIO);
-        }
-        request = ctl::request(ctl::MORE, serial, bytes.len() as u64, 0);
-        request.words[4] = slot;
-    }
-}
-
 fn run(args: &[String]) -> i32 {
     let (slot, args) = match args {
         [option, slot, tail @ ..] if option == "-a" => {
@@ -199,7 +171,7 @@ fn run(args: &[String]) -> i32 {
         return 2;
     };
     msg.words[4] = slot as u64;
-    match call(msg) {
+    match client::call(msg) {
         Ok(text) => {
             pprintln!("{}", text.trim_end());
             0

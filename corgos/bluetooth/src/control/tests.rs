@@ -14,6 +14,7 @@ struct Radio {
     silent_disconnect: bool,
     detach_busy: bool,
     wrong_id: bool,
+    firmware_state: u64,
     resets: usize,
     sends: usize,
     input: VecDeque<Rx>,
@@ -58,6 +59,12 @@ impl Transport for Radio {
         };
         self.online = true;
         Ok(if self.wrong_id { row.id + 1 } else { row.id })
+    }
+    fn boot(&mut self, vid: u16, pid: u16, id: u64, _program: bool) -> Result<u64, i32> {
+        self.attach(vid, pid, id)
+    }
+    fn boot_status(&mut self) -> Result<(u64, String), i32> {
+        Ok((self.firmware_state, "example steps=3".into()))
     }
     fn detach(&mut self) -> Result<(), i32> {
         if self.detach_busy {
@@ -159,6 +166,45 @@ fn attach(c: &mut Control<Radio>) {
         c.pump(n);
     }
     assert_eq!(c.host.state(), State::Ready);
+}
+
+#[test]
+fn explicit_probe_never_resets_and_only_verified_initialize_starts_hci() {
+    for op in [ctl::PROBE, ctl::INITIALIZE] {
+        for state in [bt_usb::COMPLETE, bt_usb::FAILED, bt_usb::PENDING] {
+            let mut c = Control::new(Radio {
+                firmware_state: bt_usb::PENDING,
+                ..Default::default()
+            });
+            let request = ctl::request(op, 0x8087, 0xa2b, 17);
+            c.handle(&request, 0).unwrap();
+            c.pump(1);
+            assert_eq!(c.wait_ms(1), 50);
+            assert_eq!(c.usb.sends, 0);
+            assert!(c.status().contains("steps=3"));
+            assert_eq!(c.handle(&request, 2).unwrap_err(), -EBUSY);
+            assert_eq!(call(&mut c, ctl::SCAN, 5, 0, 2), Err(-EBUSY));
+            c.usb.firmware_state = state;
+            let start = if state == bt_usb::PENDING { 95_000 } else { 50 };
+            for n in start..start + 6 {
+                c.pump(n);
+            }
+            if state == bt_usb::COMPLETE && op == ctl::INITIALIZE {
+                assert_eq!(c.host.state(), State::Ready);
+                assert_eq!(c.usb.resets, 1);
+                assert!(c.usb.online);
+            } else {
+                assert_eq!(c.usb.sends, 0);
+                assert!(!c.usb.online);
+                assert_eq!(c.wait_ms(start + 6), 0);
+                assert_eq!(
+                    c.status().contains("Probe complete"),
+                    state == bt_usb::COMPLETE
+                );
+            }
+            assert_eq!(c.stats.errors, u64::from(state != bt_usb::COMPLETE));
+        }
+    }
 }
 
 #[test]

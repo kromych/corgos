@@ -11,6 +11,10 @@ from test_snout import Guest, ROOT, run
 
 def check_daemon(guest: Guest):
     for command, expected in (
+        ("lsbth --bad", b"Usage: lsbth"),
+        ("lsbth", b"no USB Bluetooth devices"),
+        ("lsbth -v", b"host root required"),
+        ("sudo lsbth -v", b"no compatible USB Bluetooth controllers"),
         ("btctl controllers", b"host root required"),
         ("btctl status", b"host root required"),
         ("btctl -a 3 pair", b"host root required"),
@@ -22,6 +26,11 @@ def check_daemon(guest: Guest):
         ("btctl daemon-selftest", b"host root required"),
         ("sudo btctl status", b"Detached"),
         ("sudo btctl controllers", b"no compatible USB Bluetooth controllers"),
+        ("btctl probe 1234 abcd 0", b"Usage: btctl"),
+        ("btctl initialize 1234 abcd", b"Usage: btctl"),
+        ("btctl probe 1234 abcd 42", b"host root required"),
+        ("sudo btctl -a 2 probe 1234 abcd 42", b"no matching adapter or Bluetooth service (-19)"),
+        ("sudo btctl -a 3 initialize 1234 abcd 42", b"no matching adapter or Bluetooth service (-19)"),
         ("btctl attach 1234 abcd 0", b"Usage: btctl"),
         ("btctl attach 1234 abcd 123", b"host root required"),
         ("sudo btctl attach 1234 abcd 123", b"no matching adapter or Bluetooth service (-19)"),

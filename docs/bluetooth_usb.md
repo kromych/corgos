@@ -4,6 +4,8 @@ The [xHCI server](../corgos/user/servers/src/bin/xhcid.rs) records the active co
 
 ## Selecting a controller
 
+Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port. Use `sudo lsbth -v` for the IDs of compatible controllers, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio.
+
 Run `sudo btctl controllers` to list compatible built-in radios and external USB dongles. The command reads a snapshot of up to 96 compatible interfaces and reports truncation. Each line includes a decimal ID, hexadecimal VID:PID, bus, slot and dotted port path. An attached controller is marked. The separate `btctl devices` command shows nearby LE devices after a scan.
 
 For a unique match, use `sudo btctl attach VID PID`. If two controllers have the same VID and PID, use `sudo btctl attach VID PID ID` with the current decimal ID from the listing. An ID selects only that enumerated device and must match both hexadecimal values. A replacement in the same slot gets a new ID. Run the listing again after unplugging, rebooting or restarting the USB service.
@@ -14,7 +16,27 @@ Matching uses interface descriptors and endpoints, independent of vendor. The li
 
 ## Compatible interfaces
 
-The [interface matcher](../corgos/usb/src/bt_hci.rs) supports the [legacy USB HCI transport](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host-controller-interface/usbtransport-layer-hci-usb--specification.html) at full or high speed. It requires alternate setting zero, class `e0/01/01`, a valid control endpoint, interrupt IN for events and a bulk pair for ACL. Commands target the device on a single-function controller and the Bluetooth interface on a composite. The driver leaves other alternate settings alone. It excludes devices already serving as hubs, disks, network adapters or cameras. It does not enable SCO audio, bulk serialization or vendor firmware commands.
+The [interface matcher](../corgos/usb/src/bt_hci.rs) supports the [legacy USB HCI transport](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host-controller-interface/usbtransport-layer-hci-usb--specification.html) at full or high speed. It requires alternate setting zero, class `e0/01/01`, a valid control endpoint, interrupt IN for events and a bulk pair for ACL. Commands target the device on a single-function controller and the Bluetooth interface on a composite. The driver leaves other alternate settings alone. It excludes devices already serving as hubs, disks, network adapters or cameras. SCO audio and bulk serialization remain disabled. Regular HCI traffic cannot submit vendor opcodes.
+
+## Probing and initializing firmware
+
+Choose one current ID from the passive inventory. For example, if the Intel controller is ID 42 in that listing, use these commands.
+
+```sh
+sudo btctl -a 1 probe 8087 0a2b 42
+sudo btctl -a 1 status
+```
+
+A probe sends vendor identification reads or the standard Read Local Version command. It releases the USB lease without resetting or programming the radio. Wait for `Detached` with `Probe complete`. For a supported revision run `sudo btctl -a 1 initialize 8087 0a2b 42`, then check status until `Ready`. Initialization repeats the identification checks under one continuous USB lease. It can load volatile firmware before bringing up HCI. The ordinary `attach` path skips the firmware driver.
+
+| Controller | Identification and programming |
+| --- | --- |
+| Intel `8087:0a2b` | Legacy 11/5 or 12/16 hardware. Check boot parameters before secure download, boot completion and DDC. Verify the running state and address. |
+| Qualcomm `0489:e0a2` | Rome ROM 0200, 0300 or 0302. Require standard NVM and verify the version and status after each component. |
+| TP-Link `2357:0604` | Confirm the Realtek RTL8761BU project, ROM and key before patching. Verify the running version. |
+| Other compatible radios | Use standard HCI only. A device requiring a different firmware protocol may fail to start. |
+
+The [boot driver](../corgos/user/servers/src/bin/xhcid/bt_boot.rs) takes its images from the x86-64 build. No IPC request can supply vendor commands or firmware bytes. Device-level firmware requests are restricted to dedicated Bluetooth devices. The service reports transfer steps, current wait and maximum wait in milliseconds. Each write has a one-second deadline. A missing event ends the operation after four seconds. The entire sequence is limited to 90 seconds and 3,000 steps. After failure, inspect the report and list controllers again. A timed-out transfer can require unplugging or power cycling the radio.
 
 ## Ownership and recovery
 

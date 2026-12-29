@@ -2,9 +2,11 @@
 //! rings and a private DMA page with disjoint buffers for its four pipes.
 
 use super::{
+    bt_boot::Boot,
     bt_io::{Output, Pipes},
     events, sys, XhciHost,
 };
+use alloc::boxed::Box;
 use core::ptr::{copy_nonoverlapping, write_bytes};
 use corgos_abi::{
     bt_usb::{self as wire, ATTACH, DETACH, MAX_ACL, MAX_COMMAND, MAX_FRAGMENT, RECV},
@@ -22,12 +24,13 @@ use corgos_usb::{
 // stack and allocate all link metadata before submitting any command.
 const MAX_LEASES: usize = 3;
 const ACL_TX: usize = 2 * MAX_FRAGMENT;
-const CMD_TX: usize = ACL_TX + MAX_ACL;
+pub(super) const CMD_TX: usize = ACL_TX + MAX_ACL;
 const _: () = assert!(CMD_TX + MAX_COMMAND <= DMA_PAGE_SIZE);
 
 pub(super) struct Link {
     pipes: Pipes,
     dma: DmaSlice,
+    boot: Option<Box<Boot>>,
 }
 
 impl Link {
@@ -119,7 +122,13 @@ fn arm(host: &mut XhciHost, index: usize) -> Result<(), i32> {
     })
 }
 
-fn configure(host: &mut XhciHost, slot: u8, ports: Ports, generation: u64) -> Result<(), i32> {
+fn configure(
+    host: &mut XhciHost,
+    slot: u8,
+    ports: Ports,
+    generation: u64,
+    boot: Option<Box<Boot>>,
+) -> Result<(), i32> {
     host.check_slot_port(slot)?;
     let index = host.bluetooth.len();
     if index >= MAX_LEASES || host.bluetooth.iter().any(|l| l.pipes.slot == slot) {
@@ -151,6 +160,7 @@ fn configure(host: &mut XhciHost, slot: u8, ports: Ports, generation: u64) -> Re
     host.bluetooth.push(Link {
         pipes: Pipes::new(slot, ports, generation, sys::clock_ns()),
         dma: page,
+        boot,
     });
     let configured = events::completed(slot, host.wait_cmd(cmd, 100));
     if host.check_slot_port(slot).is_err() {
@@ -261,11 +271,48 @@ fn attach(hosts: &mut [XhciHost], msg: &IpcMsg, serial: &mut u64) -> Result<IpcM
     })?;
     let (index, row, ports) = selected.ok_or(-ENODEV)?;
     let generation = next_id(serial)?;
-    configure(&mut hosts[index], row.slot, ports, generation)?;
+    let boot = if msg.tag == ATTACH {
+        None
+    } else {
+        Some(Box::new(Boot::new(
+            row,
+            ports,
+            msg.tag == wire::INITIALIZE,
+            sys::clock_ns(),
+        )?))
+    };
+    configure(&mut hosts[index], row.slot, ports, generation, boot)?;
     Ok(IpcMsg {
         words: [0, generation, vid, pid, row.id, 0],
         ..IpcMsg::default()
     })
+}
+
+// All output data has been validated or generated internally. Validate the
+// DMA boundaries again here, immediately before granting controller access.
+fn submit(
+    host_hc: &mut corgos_usb::xhci_hcd::XhciController<impl corgos_usb::xhci::MmioSpace>,
+    slot: u8,
+    dma: DmaSlice,
+    out: Output,
+    data: &[u8],
+) -> Result<u64, i32> {
+    let len = data.len();
+    let off = match out {
+        Output::Command(setup) if len <= MAX_COMMAND && len == usize::from(setup.w_length) => {
+            CMD_TX
+        }
+        Output::Acl(_) if len <= MAX_ACL => ACL_TX,
+        _ => return Err(-EIO),
+    };
+    // SAFETY: Pipes::submit grants exclusive access to the idle output
+    // region. Control IN starts with a zero-filled private buffer.
+    unsafe { copy_nonoverlapping(data.as_ptr(), (dma.va + off) as *mut u8, len) };
+    let pa = dma.pa + off as u64;
+    match out {
+        Output::Command(setup) => host_hc.submit_control(slot, setup, pa),
+        Output::Acl(dci) => host_hc.submit_bulk(slot, dci, pa, len, false),
+    }
 }
 
 fn exchange(
@@ -276,6 +323,24 @@ fn exchange(
     reply: &mut IpcMsg,
 ) -> Result<(), i32> {
     let link = &mut host.bluetooth[index];
+    if msg.tag == wire::BOOT_STATUS {
+        let boot = link.boot.as_ref().ok_or(-ENODEV)?;
+        let (code, report) = boot.report(sys::clock_ns());
+        if report.is_empty() || report.len() > wire::MAX_REPORT {
+            return Err(-EIO);
+        }
+        // SAFETY: The bounded report fits the caller's mapped RW page.
+        unsafe { copy_nonoverlapping(report.as_ptr(), va as *mut u8, report.len()) };
+        reply.words[2] = code;
+        reply.words[3] = report.len() as u64;
+        if code == wire::COMPLETE && boot.programming() {
+            link.boot = None;
+        }
+        return Ok(());
+    }
+    if link.boot.is_some() {
+        return Err(-EBUSY);
+    }
     if msg.tag == RECV {
         let (kind, input, len) = link.pipes.recv()?;
         let src = link.dma.va + input * MAX_FRAGMENT;
@@ -295,18 +360,7 @@ fn exchange(
     let dma = link.dma;
     link.pipes
         .send(msg.tag, &local[..len], sys::clock_ns(), |out| {
-            let off = match out {
-                Output::Command(_) => CMD_TX,
-                Output::Acl(_) => ACL_TX,
-            };
-            // SAFETY: send matched the packet's own declared length and checked
-            // that this output pipe is idle. Both regions fit in the page.
-            unsafe { copy_nonoverlapping(local.as_ptr(), (dma.va + off) as *mut u8, len) };
-            let pa = dma.pa + off as u64;
-            match out {
-                Output::Command(setup) => host.hc.submit_control(slot, setup, pa),
-                Output::Acl(dci) => host.hc.submit_bulk(slot, dci, pa, len, false),
-            }
+            submit(&mut host.hc, slot, dma, out, &local[..len])
         })
 }
 
@@ -315,7 +369,7 @@ fn request(hosts: &mut [XhciHost], msg: &IpcMsg, va: u64, serial: &mut u64) -> R
     if msg.tag == wire::CONTROLLERS {
         return inventory(hosts, msg, va, serial);
     }
-    if msg.tag == ATTACH {
+    if matches!(msg.tag, ATTACH | wire::PROBE | wire::INITIALIZE) {
         return attach(hosts, msg, serial);
     }
     let generation = msg.words[0];
@@ -343,13 +397,15 @@ fn request(hosts: &mut [XhciHost], msg: &IpcMsg, va: u64, serial: &mut u64) -> R
     if msg.tag == DETACH {
         // A normal close may race the USB Status Stage. Let the caller
         // retry without retiring a still-healthy lease.
-        if host.bluetooth[index].owns_ep0(slot) {
+        if host.bluetooth[index].owns_ep0(slot)
+            || (host.bluetooth[index].boot.is_some() && host.bluetooth[index].pipes.transmitting())
+        {
             return Err(-EBUSY);
         }
         detach(host, index)?;
     } else {
         let mut perms = VmPerms::READ;
-        if msg.tag == RECV {
+        if matches!(msg.tag, RECV | wire::BOOT_STATUS) {
             perms |= VmPerms::WRITE;
         }
         sys::vm_map(CAP_SELF_ASPACE, msg.caps[0], va, perms, 1).map_err(|_| -EIO)?;
@@ -395,10 +451,34 @@ pub(super) fn advance(hosts: &mut [XhciHost]) -> Option<u64> {
                 host.hotplug_follow_up = true;
                 continue;
             }
-            let pipes = &mut host.bluetooth[index].pipes;
-            let expired = pipes.deadline() <= sys::clock_ns();
+            let link = &mut host.bluetooth[index];
+            let pipes = &mut link.pipes;
+            let now = sys::clock_ns();
+            let expired = pipes.deadline() <= now;
             let ok = pipes.collect(&mut host.pending).is_ok();
-            let deadline = pipes.deadline();
+            let mut boot_due = u64::MAX;
+            if ok && !expired {
+                if let Some(boot) = link.boot.as_mut() {
+                    let dma = link.dma;
+                    boot_due = boot.advance(
+                        sys::clock_ns(),
+                        pipes,
+                        |off, len| {
+                            assert!(
+                                matches!(off, 0 | MAX_FRAGMENT | CMD_TX)
+                                    && len <= MAX_FRAGMENT
+                                    && off + len <= DMA_PAGE_SIZE
+                            );
+                            // SAFETY: Boot reads only a completed IN staging buffer
+                            // or an EP0 read after the successful Status Stage.
+                            unsafe { core::slice::from_raw_parts((dma.va + off) as *const u8, len) }
+                                .to_vec()
+                        },
+                        |out, data| submit(&mut host.hc, slot, dma, out, data),
+                    );
+                }
+            }
+            let deadline = pipes.deadline().min(boot_due);
             if ok && !expired && arm(host, index).is_ok() {
                 earliest = Some(earliest.map_or(deadline, |t| t.min(deadline)));
             } else {

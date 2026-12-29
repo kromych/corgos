@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use alloc::{vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use corgos_abi::{
     bt_usb as usb,
     cap::{CapId, CAP_SELF_ASPACE},
@@ -72,7 +72,9 @@ fn call(msg: IpcMsg) -> Result<IpcMsg, i32> {
         });
     }
     if msg.tag != usb::CONTROLLERS
-        && (reply.words[1] == 0 || (msg.tag != usb::ATTACH && reply.words[1] != msg.words[0]))
+        && (reply.words[1] == 0
+            || (!matches!(msg.tag, usb::ATTACH | usb::PROBE | usb::INITIALIZE)
+                && reply.words[1] != msg.words[0]))
     {
         return Err(-EIO);
     }
@@ -82,6 +84,29 @@ fn call(msg: IpcMsg) -> Result<IpcMsg, i32> {
 struct Usb {
     present: bool,
     lease: Option<(u64, Page)>,
+}
+
+impl Usb {
+    fn open(&mut self, request: IpcMsg) -> Result<u64, i32> {
+        if !self.present {
+            return Err(-ENODEV);
+        }
+        let [_, vid, pid, id, _, _] = request.words;
+        let page = Page::new()?;
+        let reply = call(request)?;
+        let selected = reply.words[4];
+        if reply.words[2] != vid
+            || reply.words[3] != pid
+            || selected == 0
+            || (id != 0 && selected != id)
+            || reply.words[5] != 0
+        {
+            let _ = call(usb::detach(reply.words[1]));
+            return Err(-EIO);
+        }
+        self.lease = Some((reply.words[1], page));
+        Ok(selected)
+    }
 }
 
 impl Transport for Usb {
@@ -121,23 +146,30 @@ impl Transport for Usb {
     }
 
     fn attach(&mut self, vid: u16, pid: u16, id: u64) -> Result<u64, i32> {
-        if !self.present {
-            return Err(-ENODEV);
-        }
-        let page = Page::new()?;
-        let reply = call(usb::attach_at(vid, pid, id))?;
-        let selected = reply.words[4];
-        if reply.words[2] != vid as u64
-            || reply.words[3] != pid as u64
-            || selected == 0
-            || (id != 0 && selected != id)
-            || reply.words[5] != 0
+        self.open(usb::attach_at(vid, pid, id))
+    }
+
+    fn boot(&mut self, vid: u16, pid: u16, id: u64, program: bool) -> Result<u64, i32> {
+        self.open(usb::boot(vid, pid, id, program))
+    }
+
+    fn boot_status(&mut self) -> Result<(u64, String), i32> {
+        let (id, page) = self.lease.as_ref().ok_or(-ENODEV)?;
+        let [_, _, state, len, a, b] = call(usb::boot_status(*id, page.cap))?.words;
+        if !matches!(state, usb::PENDING | usb::COMPLETE | usb::FAILED)
+            || !(1..=usb::MAX_REPORT as u64).contains(&len)
+            || [a, b] != [0, 0]
         {
-            let _ = call(usb::detach(reply.words[1]));
             return Err(-EIO);
         }
-        self.lease = Some((reply.words[1], page));
-        Ok(selected)
+        // SAFETY: Synchronous IPC has returned and the report length was
+        // checked against MAX_REPORT, which fits the writable lease page.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(page.va as *const u8, len as usize) }.to_vec();
+        if !bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            return Err(-EIO);
+        }
+        Ok((state, String::from_utf8(bytes).map_err(|_| -EIO)?))
     }
 
     fn detach(&mut self) -> Result<(), i32> {

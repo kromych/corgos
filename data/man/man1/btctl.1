@@ -4,7 +4,7 @@ NAME
     btctl - control a Bluetooth Low Energy adapter and test the host
 
 SYNOPSIS
-    btctl [-a SLOT] selftest | status | stats | controllers | attach VID PID [ID] | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
+    btctl [-a SLOT] selftest | status | stats | controllers | probe VID PID ID | initialize VID PID ID | attach VID PID [ID] | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
 
 DESCRIPTION
     Run selftest without a radio. All service requests require host root. List compatible USB controllers before attaching one. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. For two CorgOS devices, advertise on one and connect from the other. Run pair on the advertiser first and then the central. Compare both status displays before confirming on each device. Detaching clears the in-memory bond. Input is disabled by default.
@@ -18,6 +18,10 @@ OPTIONS
         Inspect per-radio packets, retries, errors, command latency and service delay
     controllers
         List compatible USB controllers by ID, VID:PID, bus, slot and port without initializing a radio
+    probe VID PID ID
+        Read the selected controller revision without loading firmware. Wait for Probe complete in status
+    initialize VID PID ID
+        Check the controller revision, load supported volatile firmware if needed and start HCI. Wait for Ready in status
     attach VID PID [ID]
         Initialize one controller by hexadecimal vendor and product IDs. For duplicate adapters, supply the decimal ID from controllers. List again after unplugging
     scan [SECONDS]

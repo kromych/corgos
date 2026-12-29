@@ -4,6 +4,10 @@
 
 #[path = "../../../user/servers/src/bin/xhcid/bluetooth.rs"]
 mod bluetooth;
+#[path = "bluetooth_boot.rs"]
+mod boot;
+#[path = "../../../user/servers/src/bin/xhcid/bt_boot.rs"]
+mod bt_boot;
 #[path = "../../../user/servers/src/bin/xhcid/bt_io.rs"]
 mod bt_io;
 #[path = "bluetooth_multiple.rs"]

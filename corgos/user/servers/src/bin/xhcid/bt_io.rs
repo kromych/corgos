@@ -105,23 +105,37 @@ impl Pipes {
         now: u64,
         submit: impl FnOnce(Output) -> Result<u64, i32>,
     ) -> Result<(), i32> {
-        let deadline = now.saturating_add(TX_NS);
-        match op {
-            SEND_COMMAND => {
-                if self.command.is_some() {
-                    return Err(-EBUSY);
-                }
-                let setup = self.ports.command(data).ok_or(-EINVAL)?;
-                let pa = submit(Output::Command(setup))?;
-                self.command = Some((ControlCompletion::new(pa, true), deadline));
-            }
-            SEND_ACL if valid_acl(data) => {
-                if self.acl.is_some() {
-                    return Err(-EBUSY);
-                }
-                self.acl = Some((submit(Output::Acl(self.ports.acl_out.dci))?, deadline));
-            }
+        let out = match op {
+            SEND_COMMAND => Output::Command(self.ports.command(data).ok_or(-EINVAL)?),
+            SEND_ACL if valid_acl(data) => Output::Acl(self.ports.acl_out.dci),
             _ => return Err(-EINVAL),
+        };
+        self.submit(out, now, submit)
+    }
+
+    pub fn transmitting(&self) -> bool {
+        self.command.is_some() || self.acl.is_some()
+    }
+
+    pub fn readable(&self) -> bool {
+        self.input.iter().any(|i| matches!(i, Input::Ready(_)))
+    }
+
+    pub fn submit(
+        &mut self,
+        out: Output,
+        now: u64,
+        submit: impl FnOnce(Output) -> Result<u64, i32>,
+    ) -> Result<(), i32> {
+        let deadline = now.saturating_add(TX_NS);
+        match out {
+            Output::Command(_) if self.command.is_none() => {
+                self.command = Some((ControlCompletion::new(submit(out)?, true), deadline));
+            }
+            Output::Acl(_) if self.acl.is_none() => {
+                self.acl = Some((submit(out)?, deadline));
+            }
+            _ => return Err(-EBUSY),
         }
         Ok(())
     }

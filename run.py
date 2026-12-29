@@ -108,6 +108,7 @@ APPS = [
     "netstat",
     "lspci",
     "lsusb",
+    "lsbth",
     "lsblk",
     "iso",
     "dd",

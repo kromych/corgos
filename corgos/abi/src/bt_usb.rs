@@ -17,6 +17,15 @@ pub const RECV: u64 = 3;
 pub const SEND_COMMAND: u64 = 4;
 pub const SEND_ACL: u64 = 5;
 pub const CONTROLLERS: u64 = 6;
+/// Alternate open modes, both require the exact inventory ID. BOOT_STATUS
+/// returns [0, generation, PENDING/COMPLETE/FAILED, text_length, 0, 0].
+pub const PROBE: u64 = 7;
+pub const INITIALIZE: u64 = 8;
+pub const BOOT_STATUS: u64 = 9;
+pub const PENDING: u64 = 1;
+pub const COMPLETE: u64 = 2;
+pub const FAILED: u64 = 3;
+pub const MAX_REPORT: usize = 512;
 pub const EVENT: u64 = 4;
 pub const ACL: u64 = 2;
 pub const MAX_COMMAND: usize = 3 + 255;
@@ -101,6 +110,16 @@ pub fn attach_at(vid: u16, pid: u16, id: u64) -> IpcMsg {
     }
 }
 
+pub fn boot(vid: u16, pid: u16, id: u64, program: bool) -> IpcMsg {
+    IpcMsg {
+        tag: if program { INITIALIZE } else { PROBE },
+        ..attach_at(vid, pid, id)
+    }
+}
+pub fn boot_status(generation: u64, frame: CapId) -> IpcMsg {
+    transfer(BOOT_STATUS, generation, frame, 0)
+}
+
 pub fn detach(generation: u64) -> IpcMsg {
     IpcMsg {
         tag: DETACH,
@@ -133,18 +152,28 @@ pub fn send_acl(generation: u64, frame: CapId, len: usize) -> IpcMsg {
 
 pub fn validate(msg: &IpcMsg) -> Result<(), i32> {
     let [generation, a, b, c, d, e] = msg.words;
-    let page = matches!(msg.tag, CONTROLLERS | RECV | SEND_COMMAND | SEND_ACL);
+    let open = matches!(msg.tag, ATTACH | PROBE | INITIALIZE);
+    let page = matches!(
+        msg.tag,
+        CONTROLLERS | RECV | SEND_COMMAND | SEND_ACL | BOOT_STATUS
+    );
     if msg.cap_count != u8::from(page)
         || (page && msg.caps[0] == 0)
         || [d, e] != [0; 2]
-        || matches!(msg.tag, CONTROLLERS | ATTACH) != (generation == 0)
-        || (msg.tag != ATTACH && [b, c] != [0; 2])
+        || (msg.tag == CONTROLLERS || open) != (generation == 0)
+        || (!open && [b, c] != [0; 2])
     {
         return Err(-EINVAL);
     }
     match msg.tag {
-        ATTACH if (1..=65535).contains(&a) && (1..=65535).contains(&b) => Ok(()),
-        CONTROLLERS | DETACH | RECV if a == 0 => Ok(()),
+        ATTACH | PROBE | INITIALIZE
+            if (msg.tag == ATTACH || c != 0)
+                && (1..=65535).contains(&a)
+                && (1..=65535).contains(&b) =>
+        {
+            Ok(())
+        }
+        CONTROLLERS | DETACH | RECV | BOOT_STATUS if a == 0 => Ok(()),
         SEND_COMMAND if (3..=MAX_COMMAND as u64).contains(&a) => Ok(()),
         SEND_ACL if (4..=MAX_ACL as u64).contains(&a) => Ok(()),
         _ => Err(-EINVAL),
@@ -158,7 +187,18 @@ mod tests {
     #[test]
     fn exact_argument_and_frame_counts() {
         for m in [
+            boot(1, 2, 0, true),
+            boot(1, 2, 0, false),
+            boot_status(0, 42),
+            boot_status(1, 0),
+        ] {
+            assert_eq!(validate(&m), Err(-EINVAL));
+        }
+        for m in [
             controllers(42),
+            boot(1, 2, 3, true),
+            boot(1, 2, 3, false),
+            boot_status(1, 42),
             attach_at(0x1234, 0x5555, 1024),
             attach(0x8087, 0xa2b),
             detach(1),
