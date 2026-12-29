@@ -268,7 +268,7 @@ The default mode requires a verified device and end-to-end encrypted media. **F6
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, Intel 7265D Wi-Fi, and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) and [Dell XPS 13 9370](docs/xps_9370_bringup.md).
+Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, and Intel 7265D and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include Wi-Fi firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md), [Dell XPS 13 9370](docs/xps_9370_bringup.md) and [Lenovo ThinkPad X1 Carbon 6th Gen](docs/x1_carbon_gen6_bringup.md). The ThinkPad’s [Intel 8265 station driver](docs/x1_carbon_gen6_bringup.md#station-trial) is experimental and disabled by default.
 
 On a persistent root filesystem, run `sudo nano /etc/wifi.conf` and enter your network name and WPA2 passphrase in the editor. This keeps the passphrase out of shell history.
 
