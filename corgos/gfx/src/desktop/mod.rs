@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod browser;
+mod mail;
 pub mod snout;
 pub mod render;
 pub mod theme;
@@ -87,6 +88,7 @@ pub enum StartItemKind {
     OpenCalendar,
     OpenBrowser,
     OpenSnout,
+    OpenMail,
     CycleTheme,
     SwitchDisplay,
     LaunchScreensaver,
@@ -150,6 +152,11 @@ pub const START_MENU_ITEMS: &[StartMenuItem] = &[
         badge: "CAM",
     },
     StartMenuItem {
+        kind: StartItemKind::OpenMail,
+        label: "Mail",
+        badge: "MSG",
+    },
+    StartMenuItem {
         kind: StartItemKind::CycleTheme,
         label: "Next Color Theme",
         badge: "THM",
@@ -196,6 +203,7 @@ pub enum WindowKind {
     Devices,
     Calendar,
     Browser,
+    Mail,
     Snout,
     Picture,
 }
@@ -212,6 +220,7 @@ impl WindowKind {
             Self::Devices => (300, 200),
             Self::Calendar => (300, 278),
             Self::Browser => (320, 200),
+            Self::Mail => (400, 300),
             Self::Snout => (456, 260),
             Self::Picture => (200, 160),
         }
@@ -431,6 +440,8 @@ pub enum DesktopAction {
     ListDir(String),
     OpenFile(String),
     OpenPicture(String),
+    OpenMail,
+    MailDirectory(String),
     SaveSnout,
     SnoutLan { answer: bool, peer: String },
     SnoutMatrix { server: String, room: String, protected: bool, action: MatrixAction },
@@ -634,6 +645,8 @@ pub struct DesktopShell {
     pub picture: Option<crate::picture::Picture>,
     pub picture_name: String,
     pub browser: crate::browser::Browser,
+    pub mail: Option<crate::mail::Mail>,
+    mail_ui: mail::Ui,
     pub snout: snout::Snout,
     calendar_offset: i32,
     pub terminal: TerminalState,
@@ -722,6 +735,12 @@ impl DesktopShell {
         let bark_h = 360.min(avail_h);
 
         let windows = vec![
+            WindowFrame {
+                kind: WindowKind::Mail,
+                title: String::from("Mail"),
+                rect: picture_rect(w, avail_h, pad),
+                open: false,
+            },
             WindowFrame {
                 kind: WindowKind::Snout,
                 title: String::from("Snout Camera"),
@@ -840,6 +859,8 @@ impl DesktopShell {
             textpad: TextPadState::new(),
             picture: None,
             browser: crate::browser::Browser::home(),
+            mail: None,
+            mail_ui: mail::Ui::default(),
             snout: snout::Snout::default(),
             picture_name: String::new(),
             calendar_offset: 0,
@@ -860,6 +881,11 @@ impl DesktopShell {
 
     /// Reflect the session in the UI. The servers enforce device and power access.
     pub fn set_session(&mut self, home: String, username: String, is_root: bool) {
+        if self.username != username || self.explorer.home != home {
+            self.mail = None;
+            self.mail_ui = mail::Ui::default();
+            self.close_window(WindowKind::Mail);
+        }
         self.explorer.home = home;
         self.username = username;
         self.can_manage_system = is_root;
@@ -1019,7 +1045,7 @@ impl DesktopShell {
         for win in &mut self.windows {
             win.rect = match win.kind {
                 WindowKind::Calendar => calendar_rect(w, avail_h, pad),
-                WindowKind::Picture | WindowKind::Browser => picture_rect(w, avail_h, pad),
+                WindowKind::Picture | WindowKind::Browser | WindowKind::Mail => picture_rect(w, avail_h, pad),
                 WindowKind::Snout => snout::window_rect(w, avail_h, pad),
                 WindowKind::Devices => Rect::new(
                     (w - dev_w - pad).max(pad),
@@ -1061,6 +1087,7 @@ impl DesktopShell {
         self.textpad_sb_drag = false;
         self.textpad_clamp_scroll();
         self.size_browser();
+        self.resize_mail();
         self.mark_full_dirty();
     }
 
@@ -1165,6 +1192,10 @@ impl DesktopShell {
     }
 
     pub fn close_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Mail && !self.close_mail() {
+            self.mark_window_dirty(kind);
+            return;
+        }
         if kind == WindowKind::Snout {
             self.snout = snout::Snout::default();
         }
@@ -1191,7 +1222,7 @@ impl DesktopShell {
     // Fit the full menu, including its shadow, on 360p logical displays.
     fn start_item_height(&self) -> i32 {
         ((self.height - TOP_BAR_H - 4 - 12 - 5) / START_MENU_ITEMS.len() as i32)
-            .clamp(18, START_ITEM_H)
+            .clamp(17, START_ITEM_H)
     }
 
     pub fn start_menu_rect(&self) -> Rect {
@@ -1266,6 +1297,7 @@ impl DesktopShell {
                         if !dirty_union.is_empty() {
                             match rd.kind {
                                 WindowKind::Browser => self.size_browser(),
+                                WindowKind::Mail => self.resize_mail(),
                                 WindowKind::TextPad => self.textpad_clamp_scroll(),
                                 WindowKind::FileExplorer => {
                                     let vis = self.explorer_visible_rows();
@@ -1335,6 +1367,7 @@ impl DesktopShell {
                     .map(|w| w.kind)
                     .or_else(|| self.focused_window());
                 match target_kind {
+                    Some(WindowKind::Mail) => self.mail_wheel(ev.dy),
                     Some(WindowKind::Browser) => {
                         self.browser.scroll(-3 * ev.dy.signum() as isize);
                         self.mark_window_dirty(WindowKind::Browser);
@@ -1509,6 +1542,7 @@ impl DesktopShell {
             WindowKind::FileExplorer => self.click_explorer(rect, x, y, now_ms, actions),
             WindowKind::TextPad => self.click_textpad(rect, x, y, actions),
             WindowKind::Terminal => self.click_terminal(rect, x, y, actions),
+            WindowKind::Mail => self.mail_click(rect, x, y, actions),
             WindowKind::Browser => self.browser_click(rect, x, y),
             WindowKind::Snout => self.snout_click(rect, x, y, now_ms, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
@@ -1794,11 +1828,12 @@ impl DesktopShell {
             self.mark_start_menu_dirty();
             return;
         }
-        if ev.code == KEY_F2 || (ev.alt() && ev.ascii() == b'\t') {
+        let mail_focused = !self.start_menu_open && self.focused_window() == Some(WindowKind::Mail);
+        if (!mail_focused && ev.code == KEY_F2) || (ev.alt() && ev.ascii() == b'\t') {
             self.cycle_window();
             return;
         }
-        if ev.code == KEY_F3 {
+        if !mail_focused && ev.code == KEY_F3 {
             let next = self.next_theme();
             self.explorer.status_msg = format!("Theme: {}", next.label());
             actions.push(DesktopAction::ThemeChanged(next));
@@ -1833,6 +1868,7 @@ impl DesktopShell {
         }
 
         match self.focused_window() {
+            Some(WindowKind::Mail) => self.mail_key(ev, actions),
             Some(WindowKind::Browser) => self.browser_key(ev),
             Some(WindowKind::Snout) => self.snout_key(ev, now_ms, actions),
             Some(WindowKind::Calendar) => match ev.code {
@@ -2256,6 +2292,12 @@ impl DesktopShell {
             StartItemKind::OpenSysMon => self.focus_or_open(WindowKind::SystemMonitor),
             StartItemKind::OpenBark => self.focus_or_open(WindowKind::BarkPlayer),
             StartItemKind::OpenDevices => self.focus_or_open(WindowKind::Devices),
+            StartItemKind::OpenMail => {
+                self.focus_or_open(WindowKind::Mail);
+                if self.mail.is_none() {
+                    actions.push(DesktopAction::OpenMail);
+                }
+            }
             StartItemKind::OpenBrowser => self.focus_or_open(WindowKind::Browser),
             StartItemKind::OpenSnout => self.focus_or_open(WindowKind::Snout),
             StartItemKind::OpenCalendar => self.focus_or_open(WindowKind::Calendar),

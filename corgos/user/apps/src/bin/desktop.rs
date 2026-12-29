@@ -1332,7 +1332,17 @@ fn execute_action(
     bark: &mut BarkAudioPlayer,
     pending_call: &mut Option<i32>,
 ) -> bool {
+    if matches!(act, DesktopAction::ExitToConsole | DesktopAction::Poweroff | DesktopAction::Reboot)
+        && !shell.allow_mail_exit()
+    {
+        return false;
+    }
     match act {
+        DesktopAction::OpenMail => open_mail(shell),
+        DesktopAction::MailDirectory(path) => {
+            let entries = try_read_dir_entries(&path).ok();
+            shell.mail_directory(path, entries);
+        }
         DesktopAction::ListDir(path) => {
             match try_read_dir_entries(&path) {
                 Ok(entries) => {
@@ -1589,7 +1599,16 @@ struct SmokeOpts {
     view: Option<String>,
     calendar: bool,
     browser: bool,
+    mail: bool,
     snout: bool,
+}
+
+fn open_mail(shell: &mut DesktopShell) {
+    // Never accept input until this process is excluded from crash dumps.
+    if shell.mail.is_none() && posix::disable_core().is_ok() {
+        shell.mail = Some(corgos_gfx::mail::Mail::new(&shell.explorer.home));
+    }
+    shell.focus_or_open(WindowKind::Mail);
 }
 
 fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
@@ -1604,6 +1623,9 @@ fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
     }
     if opts.snout {
         shell.focus_or_open(WindowKind::Snout);
+    }
+    if opts.mail {
+        open_mail(shell);
     }
 }
 
@@ -1745,11 +1767,18 @@ fn run_smoke_test(
     }
     open_requested_windows(shell, opts);
     if opts.snout {
-        if shell.focused_window() != Some(WindowKind::Snout) || shell.snout.active() {
+        if (!opts.mail && shell.focused_window() != Some(WindowKind::Snout)) || shell.snout.active() {
             pprintln!("[desktop-smoke] FAIL: Snout launch");
             return 1;
         }
         pprintln!("[desktop-smoke] Snout camera off");
+    }
+    if opts.mail {
+        if shell.focused_window() != Some(WindowKind::Mail) || shell.mail.is_none() {
+            pprintln!("[desktop-smoke] FAIL Mail launch or core dump protection");
+            return 1;
+        }
+        pprintln!("[desktop-smoke] Mail sign-in ready");
     }
     if opts.view.is_some() && shell.picture.is_none() {
         pprintln!("[desktop-smoke] FAIL viewer: {}", shell.explorer.status_msg);
@@ -1763,7 +1792,7 @@ fn run_smoke_test(
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser && !opts.snout {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser && !opts.snout && !opts.mail {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
@@ -1853,6 +1882,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         view: None,
         calendar: false,
         browser: false,
+        mail: false,
         snout: false,
     };
     let mut options = args.iter().skip(1);
@@ -1863,7 +1893,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         });
         match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--mail] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Screen capture and --scale require root. Captures create new files only.");
                 pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
@@ -1887,6 +1917,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 smoke_opts.view = Some(value().clone());
             }
             "--browser" => smoke_opts.browser = true,
+            "--mail" => smoke_opts.mail = true,
             "--snout" => smoke_opts.snout = true,
             "--calendar" => smoke_opts.calendar = true,
             "--smoke" => {
@@ -2022,6 +2053,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     wl.register_wake();
 
     let mut browser_loader = corgos_apps::sniff::Loader::default();
+    let mut mail_loader = corgos_apps::mail::Loader::default();
     let mut camera: Option<snout::Camera> = None;
     let mut pending_call = None;
     let mut last_tick_ns = sys::clock_ns();
@@ -2032,7 +2064,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             user_data: 1,
             triggered_badge: 0,
         }];
-        let wait_ns = if camera.is_some() || shell.bark.playing || shell.browser.pending().is_some() {
+        let wait_ns = if camera.is_some() || shell.bark.playing || shell.browser.pending().is_some()
+            || shell.mail.as_ref().is_some_and(|mail| mail.busy())
+        {
             35_000_000
         } else {
             250_000_000
@@ -2053,7 +2087,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 if (pfd[0].revents & corgos_abi::posix::POLLIN) != 0 {
                     let mut kb = [0u8; 16];
                     let n = posix::read(0, &mut kb);
-                    if n <= 0 || kb[..n as usize].iter().any(|&b| b == 0x03 || b == 0x11) {
+                    if n <= 0 || (kb[..n as usize].iter().any(|&b| b == 0x03 || b == 0x11)
+                        && shell.allow_mail_exit())
+                    {
                         break;
                     }
                 }
@@ -2064,6 +2100,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let now_ms = now_ns / 1_000_000;
 
         bark.pump(now_ns, &mut shell);
+        if shell.mail.as_mut().is_some_and(|mail| mail_loader.poll(mail)) {
+            shell.mark_window_dirty(WindowKind::Mail);
+        }
         if browser_loader.poll(&mut shell.browser) {
             shell.mark_window_dirty(WindowKind::Browser);
         }
@@ -2117,7 +2156,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
                 continue;
             }
-            if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4 {
+            if ev.kind == INPUT_KEY && ev.is_pressed() && ev.code == KEY_F4
+                && shell.focused_window() != Some(WindowKind::Mail)
+            {
                 if shell.snout.active() {
                     snout::stop(&mut camera, &mut shell, "Press F4 again after preview closes");
                     continue;
@@ -2152,6 +2193,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     exit_requested = true;
                     break;
                 }
+            }
+            // Close and reopen can be in the same batch. Stop the previous
+            // job before a different account can reuse its request number.
+            if !shell.mail.as_ref().is_some_and(|mail| mail.busy()) {
+                mail_loader = corgos_apps::mail::Loader::default();
             }
             if exit_requested {
                 break;
@@ -2196,6 +2242,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     snout::stop(&mut camera, &mut shell, "");
     snout::reap_call(&mut pending_call);
+    drop(mail_loader);
+    drop(shell.mail.take());
     drop(browser_loader);
     if let Some(s) = surf.take() {
         wl.destroy_surface(s);
