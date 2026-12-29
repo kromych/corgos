@@ -1,5 +1,6 @@
 //! Bluetooth Core Vol 4, Part E. Serialize commands even when the controller
 //! offers several credits. Never retry an ambiguous command in the same epoch.
+use super::peripheral::{ADV_DATA, ADV_ENABLE, ADV_PARAMS};
 use super::*;
 use alloc::vec;
 
@@ -48,7 +49,7 @@ impl Host {
             return Err(Error::Invalid);
         }
         self.devices.clear();
-        self.scan_ms = duration_ms;
+        self.window_ms = duration_ms;
         self.state = State::StartingScan;
         // Active scan for 30 ms every 60 ms, public address, no filter list.
         self.issue(now_ms, SCAN_PARAMS, &[1, 96, 0, 48, 0, 0, 0]);
@@ -71,6 +72,9 @@ impl Host {
 
     pub fn cancel(&mut self, now_ms: u64) -> Result<(), Error> {
         let connecting = match self.state {
+            State::StartingAdvertising | State::Advertising => {
+                return self.stop_advertising(now_ms)
+            }
             State::StartingScan | State::Scanning => false,
             State::Connecting => true,
             _ => return Err(Error::Busy),
@@ -107,7 +111,7 @@ impl Host {
         Ok(())
     }
 
-    fn drop_link(&mut self, now: u64) {
+    pub(super) fn drop_link(&mut self, now: u64) {
         self.state = State::Disconnecting;
         self.procedure_due = None;
         self.link = acl::Link::default();
@@ -142,6 +146,7 @@ impl Host {
                     return Err(Error::Controller(data[0]));
                 }
                 self.handle = None;
+                self.peripheral = false;
                 self.security = hid::LinkSecurity::default();
                 self.procedure_due = None;
                 self.link = acl::Link::default();
@@ -205,6 +210,12 @@ impl Host {
             self.state = State::Ready;
             return Ok(());
         }
+        if matches!(op, ADV_PARAMS | ADV_DATA | ADV_ENABLE) {
+            if !body.is_empty() {
+                return Err(Error::Malformed);
+            }
+            return self.advertising_complete(now, op, status);
+        }
         if op == CANCEL && self.handle.is_some() {
             self.drop_link(now);
             return Ok(());
@@ -229,17 +240,17 @@ impl Host {
         match op {
             SCAN_PARAMS if self.state == State::StoppingScan => return self.scan_stopped(),
             SCAN_PARAMS => self.issue(now, SCAN_ENABLE, &[1, 1]),
-            SCAN_ENABLE if self.state == State::StoppingScan && self.scan_ms == 0 => {
+            SCAN_ENABLE if self.state == State::StoppingScan && self.window_ms == 0 => {
                 return self.scan_stopped()
             }
             SCAN_ENABLE if self.state == State::StoppingScan => {
-                self.scan_ms = 0;
+                self.window_ms = 0;
                 self.issue(now, SCAN_ENABLE, &[0, 0]);
             }
             SCAN_ENABLE => {
                 self.state = State::Scanning;
-                self.procedure_due = Some(now.saturating_add(self.scan_ms as u64));
-                self.scan_ms = 0;
+                self.procedure_due = Some(now.saturating_add(self.window_ms as u64));
+                self.window_ms = 0;
                 self.emit(Event::ScanStarted)?;
             }
             CREATE if self.state == State::Cancelling => self.issue(now, CANCEL, &[]),
@@ -318,6 +329,11 @@ impl Host {
 
     fn connection_complete(&mut self, now: u64, data: &[u8]) -> Result<(), Error> {
         if !matches!(self.state, State::Connecting | State::Cancelling) {
+            if matches!(self.state, State::Advertising | State::StoppingAdvertising)
+                || (data[0] == 0 && data[3] == 1 && self.handle.is_none())
+            {
+                return self.incoming_connection(now, data);
+            }
             return Ok(());
         }
         if self.command.as_ref().is_some_and(|c| c.opcode == CREATE) {
@@ -358,6 +374,11 @@ impl Host {
                 Event::Error(Error::Invalid)
             });
         }
+        self.publish_link(false)
+    }
+
+    pub(super) fn publish_link(&mut self, peripheral: bool) -> Result<(), Error> {
+        self.peripheral = peripheral;
         // An ACL completion can span a disconnect on the event endpoint.
         // Drain the rest of that frame even if the handle has been reused.
         self.acl_rx.discard = !self.acl_rx.data.is_empty();

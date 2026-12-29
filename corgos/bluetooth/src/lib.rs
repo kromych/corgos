@@ -1,4 +1,4 @@
-//! Single-adapter Bluetooth LE central, driven by monotonic millisecond timestamps.
+//! Single-adapter Bluetooth LE central and peripheral, driven by monotonic millisecond timestamps.
 //!
 //! Use a new generation on every attach, including recovery after a transport
 //! failure. Pass it back with every completion. The transport owns the USB
@@ -22,6 +22,7 @@ pub mod control;
 mod gatt;
 mod hci;
 pub mod hid;
+mod peripheral;
 mod replay;
 
 pub use gatt::{Attribute, GattEvent, Subscription, Uuid, MAX_MTU};
@@ -43,6 +44,9 @@ pub enum State {
     StartingScan,
     Scanning,
     StoppingScan,
+    StartingAdvertising,
+    Advertising,
+    StoppingAdvertising,
     Connecting,
     Cancelling,
     Connected,
@@ -141,6 +145,8 @@ pub enum Event {
     Ready,
     ScanStarted,
     ScanStopped,
+    AdvertisingStarted,
+    AdvertisingStopped,
     Connected(Address),
     ConnectCancelled,
     Disconnected(u8),
@@ -158,7 +164,10 @@ pub struct Host {
     command: Option<hci::Command>,
     credits: u8,
     procedure_due: Option<u64>,
-    scan_ms: u32,
+    // Scanning and advertising are mutually exclusive. A nonzero duration
+    // tracks setup until enable completes, then procedure_due owns the timer.
+    window_ms: u32,
+    peripheral: bool,
     peer: Address,
     handle: Option<u16>,
     devices: Vec<Device>,
@@ -188,6 +197,11 @@ impl Host {
 
     pub fn peer(&self) -> Option<Address> {
         (self.state == State::Connected).then_some(self.peer)
+    }
+
+    /// True only while the active link was accepted as an LE peripheral.
+    pub fn is_peripheral(&self) -> bool {
+        self.state == State::Connected && self.peripheral
     }
 
     pub fn connection(&self) -> Option<ConnectionId> {
@@ -291,7 +305,7 @@ impl Host {
             self.fault(Error::Timeout);
         } else if self.procedure_due.is_some_and(|due| due <= now_ms) {
             let result = match self.state {
-                State::Scanning => self.cancel(now_ms),
+                State::Scanning | State::Advertising => self.cancel(now_ms),
                 State::Connecting => self
                     .cancel(now_ms)
                     .and_then(|()| self.emit(Event::Error(Error::Timeout))),
