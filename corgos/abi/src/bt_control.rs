@@ -24,6 +24,15 @@ pub const RESULT: u64 = 14;
 pub const MORE: u64 = 15;
 pub const SELFTEST: u64 = 16;
 pub const CONTROLLERS: u64 = 17;
+pub const ADVERTISE: u64 = 20;
+pub const PAIR: u64 = 21;
+pub const CONFIRM: u64 = 22;
+pub const REJECT: u64 = 23;
+pub const FORGET: u64 = 24;
+pub const ENCRYPT: u64 = 25;
+pub const STATS: u64 = 26;
+/// Logical adapter index in word 4, independent of the USB enumeration ID.
+pub const MAX_RADIOS: usize = 3;
 pub const CHUNK: usize = 24;
 pub const MAX_RESPONSE: usize = 8192;
 
@@ -37,16 +46,17 @@ pub fn request(op: u64, a: u64, b: u64, c: u64) -> IpcMsg {
 
 pub fn validate(message: &IpcMsg) -> Result<(), i32> {
     let [op, a, b, c, d, e] = message.words;
-    if message.tag != TAG || message.cap_count != 0 || d != 0 || e != 0 {
+    if message.tag != TAG || message.cap_count != 0 || d >= MAX_RADIOS as u64 || e != 0 {
         return Err(-EINVAL);
     }
     let valid = match op {
-        STATUS | DETACH | CANCEL | DEVICES | DISCONNECT | RESULT | SELFTEST | CONTROLLERS => {
-            [a, b, c] == [0; 3]
-        }
+        STATUS | STATS | DETACH | CANCEL | DEVICES | DISCONNECT | RESULT | SELFTEST
+        | CONTROLLERS => [a, b, c] == [0; 3],
         // c is the exact enumeration ID, or zero for an unambiguous VID/PID.
         ATTACH => (1..=65535).contains(&a) && (1..=65535).contains(&b),
-        SCAN => (1..=60).contains(&a) && b == 0 && c == 0,
+        PAIR | REJECT | FORGET | ENCRYPT => [a, b, c] == [0; 3],
+        CONFIRM => a <= 999_999 && b == 0 && c == 0,
+        SCAN | ADVERTISE => (1..=60).contains(&a) && b == 0 && c == 0,
         CONNECT => (1..0xffff_ffff_ffff).contains(&a) && b <= 1 && c == 0,
         SERVICES | CHARACTERISTICS | DESCRIPTORS => {
             (1..=65535).contains(&a) && (a..=65535).contains(&b) && c == 0
@@ -93,6 +103,10 @@ mod tests {
     fn commands_are_exact_and_pages_expire() {
         for m in [
             request(CONTROLLERS, 0, 0, 0),
+            request(PAIR, 0, 0, 0),
+            request(CONFIRM, 0, 0, 0),
+            request(CONFIRM, 999_999, 0, 0),
+            request(ADVERTISE, 60, 0, 0),
             request(ATTACH, 0x1234, 0xabcd, 123),
             request(ATTACH, 0x8087, 0x0a2b, 0),
             request(SCAN, 60, 0, 0),
@@ -101,12 +115,20 @@ mod tests {
         ] {
             assert_eq!(validate(&m), Ok(()));
             assert_eq!(validate(&IpcMsg { cap_count: 1, ..m }), Err(-EINVAL));
+            let mut third = m;
+            third.words[4] = 2;
+            assert_eq!(validate(&third), Ok(()));
+            third.words[4] = 3;
+            assert_eq!(validate(&third), Err(-EINVAL));
             let mut dirty = m;
             dirty.words[5] = 1;
             assert_eq!(validate(&dirty), Err(-EINVAL));
         }
         for m in [
             request(CONTROLLERS, 0, 0, 1),
+            request(FORGET, 1, 0, 0),
+            request(CONFIRM, 1_000_000, 0, 0),
+            request(ADVERTISE, 61, 0, 0),
             request(ATTACH, 0, 1, 0),
             request(SCAN, 61, 0, 0),
             request(READ, 65536, 0, 0),

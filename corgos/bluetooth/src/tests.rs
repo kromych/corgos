@@ -85,7 +85,7 @@ fn le_only_uses_dedicated_buffers() {
     assert_eq!(h.controller().acl_packets, 12);
     assert_eq!(
         h.take_tx(0),
-        Some(Tx::Command(vec![1, 12, 8, 0x10, 0x80, 0, 0, 0, 0, 0, 32]))
+        Some(Tx::Command(vec![1, 12, 8, 0x90, 0x80, 0, 0, 0, 0, 0, 32]))
     );
 }
 

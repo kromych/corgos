@@ -421,9 +421,10 @@ impl Host {
                 }
                 Ok(())
             }
-            // Commands have no response. This bearer provides no GATT server.
+            // Commands have no response.
             op if op & 0x40 != 0 => Ok(()),
-            0x02 | 0x04 | 0x06 | 0x08 | 0x0a | 0x0c | 0x0e | 0x10 | 0x12 | 0x16 | 0x18 | 0x20 => {
+            0x08 | 0x0a | 0x10 => self.gap_request(now, op, body),
+            0x02 | 0x04 | 0x06 | 0x0c | 0x0e | 0x12 | 0x16 | 0x18 | 0x20 => {
                 self.reject_att(now, op, 0)
             }
             _ => {

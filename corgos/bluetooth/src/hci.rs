@@ -107,11 +107,16 @@ impl Host {
 
     pub fn disconnect(&mut self, now_ms: u64) -> Result<(), Error> {
         self.expect(State::Connected)?;
+        if self.command.is_some() {
+            return Err(Error::Busy);
+        }
         self.drop_link(now_ms);
         Ok(())
     }
 
     pub(super) fn drop_link(&mut self, now: u64) {
+        self.pairing.clear_link();
+        self.security = hid::LinkSecurity::default();
         self.state = State::Disconnecting;
         self.procedure_due = None;
         self.link = acl::Link::default();
@@ -131,10 +136,12 @@ impl Host {
                 self.completion(now, data[1], word(&data[2..]), true, &data[..1])
             }
             0x10 if data.len() == 1 => Err(Error::Controller(data[0])),
+            0x08 => self.encryption_change(now, data),
             0x13 => self.on_completed(data),
             0x3e if !data.is_empty() => match data[0] {
                 1 if data.len() == 19 => self.connection_complete(now, &data[1..]),
                 1 => Err(Error::Malformed),
+                5 => self.request_key(now, &data[1..]),
                 2 if self.state == State::Scanning => self.reports(&data[1..]),
                 _ => Ok(()),
             },
@@ -147,6 +154,7 @@ impl Host {
                 }
                 self.handle = None;
                 self.peripheral = false;
+                self.pairing.clear_link();
                 self.security = hid::LinkSecurity::default();
                 self.procedure_due = None;
                 self.link = acl::Link::default();
@@ -185,7 +193,7 @@ impl Host {
         self.command = None;
         self.credits = credits;
         let (&status, body) = data.split_first().ok_or(Error::Malformed)?;
-        if status == 0 && status_event != matches!(op, CREATE | DISCONNECT) {
+        if status == 0 && status_event != matches!(op, CREATE | DISCONNECT | pairing::ENABLE) {
             return Err(Error::Malformed);
         }
         if self.state == State::Resetting {
@@ -215,6 +223,16 @@ impl Host {
                 return Err(Error::Malformed);
             }
             return self.advertising_complete(now, op, status);
+        }
+        if matches!(op, pairing::ENABLE | pairing::REPLY | pairing::NEGATIVE) {
+            if self.handle.is_none() {
+                self.state = State::Ready;
+                return Ok(());
+            }
+            if status != 0 {
+                return Err(Error::Controller(status));
+            }
+            return self.encryption_ack(op, body);
         }
         if op == CANCEL && self.handle.is_some() {
             self.drop_link(now);
@@ -314,10 +332,10 @@ impl Host {
                 if ctrl.acl_length == 0 || ctrl.acl_packets == 0 {
                     return Err(Error::Unsupported);
                 }
-                // Disconnection complete, hardware error, LE meta event.
-                self.issue(now, MASK, &[0x10, 0x80, 0, 0, 0, 0, 0, 0x20]);
+                // Disconnection complete, encryption change, hardware error, LE meta event.
+                self.issue(now, MASK, &[0x90, 0x80, 0, 0, 0, 0, 0, 0x20]);
             }
-            (MASK, 0) => self.issue(now, LE_MASK, &[3, 0, 0, 0, 0, 0, 0, 0]),
+            (MASK, 0) => self.issue(now, LE_MASK, &[0x13, 0, 0, 0, 0, 0, 0, 0]),
             (LE_MASK, 0) => {
                 self.state = State::Ready;
                 self.emit(Event::Ready)?;

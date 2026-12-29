@@ -18,7 +18,7 @@ The [interface matcher](../corgos/usb/src/bt_hci.rs) supports the [legacy USB HC
 
 ## Ownership and recovery
 
-The [driver](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) permits three simultaneous Bluetooth leases per xHCI host, with at most one lease per USB slot. The current `btctl` session controls one adapter. Each additional radio requires a separate host session. A generation identifies each lease across all buses, even if two buses use the same slot number. Every service pass collects completions for all active leases and waits until the earliest deadline.
+The [driver](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) permits three simultaneous Bluetooth leases per xHCI host, with at most one lease per USB slot. `bluetoothd` maintains three independent sessions. Choose a slot with `sudo btctl -a 2 attach VID PID ID`. Use the same slot on every subsequent command. Slots 1 through 3 are available, with slot 1 as the default. The USB enumeration ID identifies a physical controller. The slot identifies its service session. `sudo btctl -a 2 stats` reports retries, command latency and the longest scheduling delay. A generation identifies each lease across all buses, even if two buses use the same slot number. Every service pass collects completions for all active leases and waits until the earliest deadline.
 
 Each lease uses three transfer rings and one private DMA page. The host passes one regular shared page per transfer. The driver copies one complete outbound command or ACL packet, or returns one inbound fragment with its kind and byte count. USB carries no H4 prefix. Reassembly and HCI command credits belong to the host.
 

@@ -5,12 +5,20 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use corgos_abi::{bt_control as ctl, bt_usb, ipc::IpcMsg, posix::*};
 
+mod radios;
+pub use radios::Radios;
+
 pub enum Rx {
     Event(Vec<u8>),
     Acl(Vec<u8>),
 }
 
 pub trait Transport {
+    /// Only real transports with OS entropy may initiate pairing.
+    fn entropy(&mut self, _bytes: &mut [u8; 48]) -> Result<(), i32> {
+        Err(-EOPNOTSUPP)
+    }
+
     /// Cached descriptors only. The boolean signals a bounded, truncated list.
     fn controllers(&self) -> Result<(Vec<bt_usb::Controller>, bool), i32>;
     /// Return the physical enumeration ID actually leased, never a fallback.
@@ -51,6 +59,7 @@ pub struct Control<T> {
     result: String,
     snapshot: String,
     serial: u64,
+    stats: radios::Stats,
 }
 
 fn errno(e: Error) -> i32 {
@@ -113,6 +122,7 @@ impl<T: Transport> Control<T> {
             result: String::new(),
             snapshot: String::new(),
             serial: 0,
+            stats: radios::Stats::default(),
         }
     }
 
@@ -125,7 +135,7 @@ impl<T: Transport> Control<T> {
         let interval = match self.host.state() {
             State::Detached => return 0,
             State::Ready => 1_000,
-            State::Connected | State::Scanning => 10,
+            State::Connected | State::Scanning | State::Advertising => 10,
             _ => 5,
         };
         self.host
@@ -149,6 +159,7 @@ impl<T: Transport> Control<T> {
                 return Err(errno(e));
             }
         };
+        self.stats = radios::Stats::default();
         self.adapter = Some(Adapter {
             generation,
             id: selected,
@@ -205,7 +216,7 @@ impl<T: Transport> Control<T> {
         }
     }
 
-    fn step(&mut self, id: u64, now: u64) -> Result<bool, i32> {
+    fn step(&mut self, id: u64, now: u64, clock: &impl Fn() -> u64) -> Result<bool, i32> {
         self.host.tick(now);
         self.drain();
         if self.host.state() == State::Fault {
@@ -221,10 +232,17 @@ impl<T: Transport> Control<T> {
         if let Some(tx) = self.pending.as_ref() {
             match self.usb.send(tx) {
                 Ok(()) => {
+                    self.stats.tx += 1;
+                    self.stats.last_progress = Some(now);
+                    if matches!(tx, Tx::Command(_)) {
+                        self.stats.command_since = Some(now);
+                        self.stats.commands += 1;
+                    }
                     self.pending = None;
                     sent = true;
                 }
                 Err(e) if e == -EBUSY || e == -EAGAIN => {
+                    self.stats.busy += 1;
                     if let Some(Tx::Command(bytes)) = self.pending.as_mut() {
                         self.host
                             .retry_command(core::mem::take(bytes))
@@ -235,13 +253,22 @@ impl<T: Transport> Control<T> {
                 Err(e) => return Err(e),
             }
         }
-        let result = match self.usb.recv()? {
+        let rx = self.usb.recv()?;
+        let now = clock();
+        let result = match rx {
             None => return Ok(sent),
             Some(Rx::Event(frame)) => self.host.feed_event(id, now, &frame),
             Some(Rx::Acl(frame)) => self.host.feed_acl(id, now, &frame),
         };
         self.drain();
         result.map_err(errno)?;
+        self.stats.rx += 1;
+        self.stats.last_progress = Some(now);
+        if self.host.command.as_ref().is_none_or(|cmd| !cmd.sent) {
+            if let Some(start) = self.stats.command_since.take() {
+                self.stats.max_ack = self.stats.max_ack.max(now.saturating_sub(start));
+            }
+        }
         Ok(true)
     }
 
@@ -271,12 +298,12 @@ impl<T: Transport> Control<T> {
         });
     }
 
-    fn cleanup(&mut self, id: u64, now: u64) {
+    fn cleanup(&mut self, id: u64, now: u64, clock: &impl Fn() -> u64) {
         let Some(mut close) = self.cleanup.take() else {
             return;
         };
         if matches!(close.reset, Reset::Waiting) {
-            if now >= close.deadline || self.step(id, now).is_err() {
+            if now >= close.deadline || self.step(id, now, clock).is_err() {
                 close.reset = Reset::Unknown;
             } else if self.host.state() == State::Ready {
                 close.reset = Reset::Confirmed;
@@ -306,21 +333,34 @@ impl<T: Transport> Control<T> {
     /// Limit each turn so a controller producing continuous events leaves
     /// time for client cancellation and other USB endpoints.
     pub fn pump(&mut self, now: u64) {
+        self.pump_until(now, u64::MAX, &|| now)
+    }
+
+    fn pump_until(&mut self, start: u64, stop: u64, clock: &impl Fn() -> u64) {
         let Some(id) = self.adapter.as_ref().map(|a| a.generation) else {
             return;
         };
         if self.cleanup.is_some() {
-            self.cleanup(id, now);
+            self.cleanup(id, start, clock);
             return;
         }
-        for _ in 0..4 {
+        for turn in 0..4 {
+            let now = if turn == 0 { start } else { clock() };
+            if now >= stop {
+                break;
+            }
             let previous = self.host.state();
-            match self.step(id, now) {
+            match self.step(id, now, clock) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(code) => {
-                    self.close_after_fault(previous, code, now);
-                    self.cleanup(id, now);
+                    self.stats.errors += 1;
+                    self.stats.command_since = None;
+                    let end = clock();
+                    self.close_after_fault(previous, code, end);
+                    if end < stop {
+                        self.cleanup(id, end, clock);
+                    }
                     break;
                 }
             }
@@ -343,10 +383,37 @@ impl<T: Transport> Control<T> {
                 );
             }
             let _ = write!(out, " ID {}", a.id);
+            if c.address != [0; 6] {
+                out.push_str(" local ");
+                address(
+                    &mut out,
+                    Address {
+                        random: false,
+                        bytes: c.address,
+                    },
+                );
+            }
             if let Some(peer) = self.host.peer() {
                 out.push('\n');
                 address(&mut out, peer);
                 let _ = write!(out, " ATT MTU {}", self.host.mtu());
+                out.push_str(if self.host.is_peripheral() {
+                    " peripheral"
+                } else {
+                    " central"
+                });
+                match self.host.pairing_status() {
+                    crate::PairStatus::Compare(n) => {
+                        let _=write!(out,"\nCompare {n:06} on both devices. Confirm only if equal, otherwise reject.");
+                    }
+                    phase => {
+                        let _ = write!(out, "\nSecurity {phase:?}");
+                    }
+                }
+            }
+            if let Some(peer) = self.host.bond() {
+                out.push_str("\nVolatile bond ");
+                address(&mut out, peer);
             }
         }
         if !self.last.is_empty() {
@@ -422,15 +489,30 @@ impl<T: Transport> Control<T> {
                 return Ok("bluetoothd selftest passed (software controller)".into());
             }
             ctl::STATUS => return Ok(self.status()),
+            ctl::STATS => return Ok(self.stats.report(now)),
             ctl::CONTROLLERS => return self.controllers(),
             _ if self.cleanup.is_some() => return Err(-EBUSY),
             ctl::ATTACH => self.attach(now, a as u16, b as u16, c)?,
             ctl::DETACH => self.detach()?,
             _ if self.adapter.is_none() => return Err(-ENODEV),
             ctl::DEVICES => return Ok(self.devices()),
+            ctl::ADVERTISE => self.host.advertise(now, a as u32 * 1000).map_err(errno)?,
+            ctl::PAIR => {
+                let mut entropy = zeroize::Zeroizing::new([0u8; 48]);
+                self.usb.entropy(&mut entropy)?;
+                self.host.pair(now, *entropy).map_err(errno)?;
+            }
+            ctl::CONFIRM => self.host.compare(now, Some(a as u32)).map_err(errno)?,
+            ctl::REJECT => self.host.compare(now, None).map_err(errno)?,
+            ctl::FORGET => self.host.forget(now).map_err(errno)?,
+            ctl::ENCRYPT => self.host.start_encryption(now).map_err(errno)?,
+            ctl::CANCEL if self.host.state() == State::Connected => {
+                self.host.compare(now, None).map_err(errno)?
+            }
             ctl::SCAN => self.host.scan(now, a as u32 * 1000).map_err(errno)?,
             ctl::CANCEL => self.host.cancel(now).map_err(errno)?,
             ctl::CONNECT => {
+                self.result.clear();
                 let mut bytes = [0; 6];
                 bytes.copy_from_slice(&a.to_le_bytes()[..6]);
                 self.host

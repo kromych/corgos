@@ -7,8 +7,8 @@
 //! Drive tick at deadline_ms even if no endpoint receives data. Drain events
 //! after every call. A fault requires transport reset and reattachment.
 //!
-//! The host uses bounded queues and the default fixed ATT bearer. No pairing,
-//! link encryption, persistent keys, or trusted keyboard input is provided.
+//! The host uses bounded queues and the default fixed ATT bearer. Secure
+//! Connections supports Numeric Comparison with one volatile bond.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -19,10 +19,13 @@ use alloc::vec::Vec;
 
 mod acl;
 pub mod control;
+mod gap;
 mod gatt;
 mod hci;
 pub mod hid;
+mod pairing;
 mod peripheral;
+pub use pairing::PairStatus;
 mod replay;
 pub mod smp;
 
@@ -73,7 +76,17 @@ pub enum Error {
     Replay,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl core::fmt::Debug for Tx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // HCI encryption commands carry the long-term key.
+        match self {
+            Self::Command(packet) => write!(f, "Command({} bytes)", packet.len()),
+            Self::Acl(packet) => write!(f, "Acl({} bytes)", packet.len()),
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub enum Tx {
     Command(Vec<u8>),
     Acl(Vec<u8>),
@@ -160,6 +173,7 @@ pub struct Host {
     generation: u64,
     sequence: u64,
     security: hid::LinkSecurity,
+    pairing: pairing::Pairing,
     state: State,
     controller: Controller,
     command: Option<hci::Command>,
@@ -287,6 +301,7 @@ impl Host {
             self.acl_rx.due,
             self.link.deadline(),
             self.att.deadline(),
+            self.pairing.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -314,6 +329,10 @@ impl Host {
             };
             if let Err(e) = result {
                 self.fault(e);
+            }
+        } else if self.pairing.deadline().is_some_and(|due| due <= now_ms) {
+            if let Err(error) = self.pair_timeout(now_ms) {
+                self.fault(error);
             }
         } else if self.att.deadline().is_some_and(|due| due <= now_ms) {
             // A timed-out transaction retires this ATT bearer.

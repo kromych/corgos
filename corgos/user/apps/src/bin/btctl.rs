@@ -15,6 +15,7 @@ fn selftest() -> i32 {
             pprintln!("LE scan, timeout, cancellation and 100 connect/disconnect cycles");
             pprintln!("ACL credits, fragmentation, GATT discovery, read and write");
             pprintln!("Battery Level 86%, then 85% by notification");
+            pprintln!("LE Numeric Comparison, encryption commands, reconnect and forget");
             0
         }
         Err(error) => {
@@ -25,6 +26,8 @@ fn selftest() -> i32 {
 }
 
 fn usage() {
+    pprintln!("Use btctl [-a 1|2|3] COMMAND to select a radio slot. The default is 1.");
+    pprintln!("Use stats to inspect transfer counts and scheduling delays.");
     pprintln!("Usage: btctl selftest | status | daemon-selftest | controllers");
     pprintln!("       btctl attach VID PID [ID] | detach");
     pprintln!("       btctl scan [1..60 seconds] | devices | cancel");
@@ -34,7 +37,10 @@ fn usage() {
     pprintln!("       btctl subscribe VALUE CCCD notify|indicate|off");
     pprintln!("VID and PID are hexadecimal. Use the decimal ID from btctl controllers.");
     pprintln!("Listing is passive. Attach initializes one controller. Handles are decimal or 0x-prefixed.");
-    pprintln!("Radio controls require host root. Pairing and trusted input are unavailable.");
+    pprintln!("       btctl advertise [1..60 seconds] | pair | confirm NNNNNN | reject");
+    pprintln!("       btctl encrypt | forget");
+    pprintln!("Host root required. Compare both displays before confirming.");
+    pprintln!("One in-memory bond per adapter. Detaching or rebooting clears it.");
 }
 
 fn mac(s: &str) -> Option<u64> {
@@ -69,6 +75,7 @@ fn handle(s: &str) -> Option<u64> {
 fn parse(args: &[String]) -> Option<IpcMsg> {
     let (name, rest) = args.split_first()?;
     let (op, a, b, c) = match (name.as_str(), rest) {
+        ("stats", []) => (ctl::STATS, 0, 0, 0),
         ("status", []) => (ctl::STATUS, 0, 0, 0),
         ("daemon-selftest", []) => (ctl::SELFTEST, 0, 0, 0),
         ("controllers", []) => (ctl::CONTROLLERS, 0, 0, 0),
@@ -78,6 +85,15 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
             (ctl::ATTACH, hex(vid)?, hex(pid)?, id)
         }
         ("detach", []) => (ctl::DETACH, 0, 0, 0),
+        ("advertise", []) => (ctl::ADVERTISE, 30, 0, 0),
+        ("advertise", [secs]) => (ctl::ADVERTISE, secs.parse().ok()?, 0, 0),
+        ("pair", []) => (ctl::PAIR, 0, 0, 0),
+        ("confirm", [n]) if n.len() == 6 && n.bytes().all(|v| v.is_ascii_digit()) => {
+            (ctl::CONFIRM, n.parse().ok()?, 0, 0)
+        }
+        ("reject", []) => (ctl::REJECT, 0, 0, 0),
+        ("forget", []) => (ctl::FORGET, 0, 0, 0),
+        ("encrypt", []) => (ctl::ENCRYPT, 0, 0, 0),
         ("scan", []) => (ctl::SCAN, 10, 0, 0),
         ("scan", [seconds]) => (ctl::SCAN, seconds.parse().ok()?, 0, 0),
         ("cancel", []) => (ctl::CANCEL, 0, 0, 0),
@@ -119,6 +135,7 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
 }
 
 fn call(mut request: IpcMsg) -> Result<String, i32> {
+    let slot = request.words[4];
     let mut bytes = Vec::new();
     let mut expected = None;
     loop {
@@ -150,26 +167,38 @@ fn call(mut request: IpcMsg) -> Result<String, i32> {
             return String::from_utf8(bytes).map_err(|_| -EIO);
         }
         request = ctl::request(ctl::MORE, serial, bytes.len() as u64, 0);
+        request.words[4] = slot;
     }
 }
 
 fn run(args: &[String]) -> i32 {
+    let (slot, args) = match args {
+        [option, slot, tail @ ..] if option == "-a" => {
+            let Some(index) = slot
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=ctl::MAX_RADIOS).contains(n))
+            else {
+                usage();
+                return 2;
+            };
+            (index - 1, tail)
+        }
+        _ => (0, args),
+    };
     match args {
         [cmd] if cmd == "selftest" => return selftest(),
         [cmd] if cmd == "--help" || cmd == "-h" => {
             usage();
             return 0;
         }
-        [cmd, ..] if cmd == "pair" || cmd == "forget" => {
-            pprintln!("btctl: pairing is unavailable. No bonds are stored.");
-            return 1;
-        }
         _ => {}
     }
-    let Some(msg) = parse(args) else {
+    let Some(mut msg) = parse(args) else {
         usage();
         return 2;
     };
+    msg.words[4] = slot as u64;
     match call(msg) {
         Ok(text) => {
             pprintln!("{}", text.trim_end());
@@ -177,7 +206,8 @@ fn run(args: &[String]) -> i32 {
         }
         Err(e) => {
             let why = match e.saturating_neg() {
-                EACCES | EPERM => "host root required",
+                EPERM => "host root required",
+                EACCES => "operation denied or comparison rejected",
                 ENODEV => "no matching adapter or Bluetooth service",
                 EEXIST => {
                     "multiple matching adapters. Run btctl controllers, then attach VID PID ID"

@@ -14,7 +14,7 @@ use corgos_abi::{
     vm::{VmPerms, PAGE_SIZE},
 };
 use corgos_bluetooth::{
-    control::{Control, Rx, Transport},
+    control::{Radios, Rx, Transport},
     Tx,
 };
 use corgos_servers::{read_boot_config, signal_daemon_ready, SLOT_SVC_EP};
@@ -85,6 +85,11 @@ struct Usb {
 }
 
 impl Transport for Usb {
+    fn entropy(&mut self, bytes: &mut [u8; 48]) -> Result<(), i32> {
+        sys::random_bytes(bytes);
+        Ok(())
+    }
+
     fn controllers(&self) -> Result<(Vec<usb::Controller>, bool), i32> {
         if !self.present {
             return Ok((Vec::new(), false));
@@ -188,13 +193,13 @@ fn ms() -> u64 {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let cfg = read_boot_config(arg0);
     let _ = sys::thread_set_affinity(cfg.target_cpu);
-    let mut service = Control::new(Usb {
+    let mut service = Radios::new(|| Usb {
         present: cfg.hw_present & usb::PRESENT != 0,
         lease: None,
     });
     signal_daemon_ready();
     loop {
-        service.pump(ms());
+        service.pump(ms);
         let mut items = [EventWaitItem {
             cap: SLOT_SVC_EP,
             kind: 1,

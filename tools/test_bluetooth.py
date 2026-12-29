@@ -13,6 +13,12 @@ def check_daemon(guest: Guest):
     for command, expected in (
         ("btctl controllers", b"host root required"),
         ("btctl status", b"host root required"),
+        ("btctl -a 3 pair", b"host root required"),
+        ("btctl -a 4 status", b"Usage: btctl"),
+        ("btctl confirm 123", b"Usage: btctl"),
+        ("sudo btctl -a 2 status", b"Detached"),
+        ("sudo btctl -a 3 stats", b"max_turn_ms=0"),
+        ("sudo btctl -a 3 advertise 1", b"no matching adapter or Bluetooth service (-19)"),
         ("btctl daemon-selftest", b"host root required"),
         ("sudo btctl status", b"Detached"),
         ("sudo btctl controllers", b"no compatible USB Bluetooth controllers"),

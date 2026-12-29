@@ -36,6 +36,14 @@ impl Link {
         self.queue(now, ATT, bytes, true)
     }
 
+    pub(super) fn attribute_reply(&mut self, now: u64, pdu: &[u8]) -> Result<(), Error> {
+        self.queue(now, ATT, pdu, false)
+    }
+
+    pub(super) fn security(&mut self, now: u64, pdu: &[u8]) -> Result<(), Error> {
+        self.queue(now, SECURITY, pdu, false)
+    }
+
     fn queue(&mut self, now: u64, cid: u16, payload: &[u8], request: bool) -> Result<(), Error> {
         if self.outbound.len() >= MAX_PDUS {
             return Err(Error::Overflow);
@@ -152,11 +160,7 @@ impl Host {
         match word(&pdu[2..]) {
             ATT => self.attribute(now, payload),
             SIGNALING => self.link.signal(now, payload),
-            SECURITY if matches!(payload.first(), Some(0x01 | 0x0b)) => {
-                // Pairing Failed, Pairing Not Supported. Never invent a bond.
-                self.link.queue(now, SECURITY, &[0x05, 0x05], false)?;
-                self.emit(Event::Error(Error::PairingRequired))
-            }
+            SECURITY => self.receive_smp(now, payload),
             _ => Ok(()),
         }
     }

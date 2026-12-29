@@ -1,9 +1,8 @@
 //! HID over GATT Report Host, one keyboard and one relative mouse.
 //!
 //! Keep the connection identity with every event all the way to the input
-//! service. Wireless input cannot supply local consent. The current host
-//! has no SMP implementation and therefore cannot grant a real input session.
-//! Positive paths are exercised with link evidence confined to unit tests.
+//! service. Wireless input cannot supply local consent. Only the security
+//! manager grants link trust after the controller confirms encryption.
 use super::*;
 use corgos_abi::input::InputEvent;
 use corgos_usb::hid::{HidKbdState, HidMouseLayout};
@@ -22,6 +21,14 @@ pub(super) struct LinkSecurity {
 }
 
 impl LinkSecurity {
+    pub(super) fn authenticated() -> Self {
+        Self {
+            encrypted: true,
+            authenticated: true,
+            bonded: true,
+        }
+    }
+
     fn allows_input(&self) -> bool {
         self.encrypted && self.authenticated && self.bonded
     }

@@ -2,7 +2,7 @@
 
 ## Software validation for 0.3.0
 
-The Low Energy central runs in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. Only host root can control it. No controller is claimed and no scan starts at boot.
+The Low Energy central and peripheral roles run in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. Only host root can control it. No controller is claimed and no scan starts at boot.
 
 Run the first two checks from a CorgOS console and inspect the initial status.
 
@@ -26,7 +26,7 @@ python3 tools/test_wifi_firmware.py
 
 The software controller exercises HCI setup, advertising, cancellation, 100 reconnects, ACL flow control, L2CAP reassembly and ATT/GATT discovery, reads and notifications. USB tests simulate device removal and ring ownership. An active controller fault triggers a bounded reset when the command channel is usable. If that reset cannot be confirmed, status reports the uncertainty. A daemon crash can leave the physical radio state unknown even after the USB lease expires.
 
-The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. Real controller revisions, vendor patch sequences, pairing, bond storage and authenticated wireless input still need validation or implementation. Simulated HID reports do not authorize input from a radio. Hardware trials are a separate step.
+The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged for offline use. The [pairing test](bluetooth_pairing.md) supports Numeric Comparison and one in-memory bond per radio. Real controller revisions, firmware loading, persistent bonds and authenticated wireless input still need separate qualification. Simulated HID reports do not authorize input from a radio. Hardware trials are a separate step.
 
 ## Roadmap
 
@@ -60,7 +60,7 @@ Steps 1–2 give discovery in **3–6 weeks**. Steps 1–4 give input in **10–
 
 - Keep endpoint configuration and DMA in [xhcid](../corgos/user/servers/src/bin/xhcid.rs). For the [legacy USB HCI transport](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host-controller-interface/usbtransport-layer-hci-usb--specification.html), use control for commands, interrupt IN for events, bulk IN/OUT for ACL data, and separate isochronous endpoints for synchronous voice. The camera input path alone cannot send headset audio. Match by interface and alternate setting. Never bind an unrelated function of a composite device.
 - Give a proposed `bluetoothd` access to that transport only. Keep host state machines in a testable library. Bound queues, respect controller credits, reject stale completions after removal and cancel outstanding work on restart. Return explicit busy, timeout and disconnected results. A slow client must not stall USB service. Start with one adapter and one connection.
-- Offer scan, pair, connected devices, disconnect and forget through a small client and desktop settings. These commands do not exist yet. Keep advertising and discovery off by default. Show local confirmation with the device name and pairing method. Require authenticated pairing for keyboards. Wireless input must not approve its own pairing or a physical microphone challenge. Use session-only bonds on live media and protect persistent bonds separately from logs and diagnostics.
+- Offer scan, pair, connected devices, disconnect and forget through a small client and desktop settings. The CLI covers these operations. Desktop controls remain future work. Keep advertising and discovery off by default. Show local confirmation with the device name and pairing method. Require authenticated pairing for keyboards. Wireless input must not approve its own pairing or a physical microphone challenge. Use session-only bonds on live media and protect persistent bonds separately from logs and diagnostics.
 - Reuse [HID decoding](../corgos/usb/src/hid.rs) where report formats agree. Feed approved devices into the input service with source attribution and a disconnect event. Feed one mixed PCM stream from [audiod](../corgos/user/servers/src/bin/audiod.rs) to a bounded audio worker. Preserve the foreground playback and microphone rules. Switch between stereo and headset-call modes explicitly. Never send private audio to the speakers after an unexpected disconnect.
 - Test truncated and fragmented events, zero credits, delayed completion, radio disable, sleep or restart where available, and 100 unplug/reconnect cycles with synthetic transcripts. On each laptop measure input latency, lost reports, audio underruns, idle CPU and Wi-Fi throughput before and during a 30-minute run. Record the cold-boot result, firmware identity and unsupported profiles for each device. Keep a wired recovery path.
 

@@ -50,8 +50,8 @@ pub(super) fn initialize(host: &mut Host, now: u64) -> Result<u64, Error> {
         (&[9, 16, 0], &[6, 5, 4, 3, 2, 1]),
         (&[2, 32, 0], &[0, 0, 0]),
         (&[5, 16, 0], &[27, 0, 0, 1, 0, 0, 0]),
-        (&[1, 12, 8, 0x10, 0x80, 0, 0, 0, 0, 0, 0x20], &[]),
-        (&[1, 32, 8, 3, 0, 0, 0, 0, 0, 0, 0], &[]),
+        (&[1, 12, 8, 0x90, 0x80, 0, 0, 0, 0, 0, 0x20], &[]),
+        (&[1, 32, 8, 0x13, 0, 0, 0, 0, 0, 0, 0], &[]),
     ] {
         complete(host, id, now, cmd, reply)?;
     }
@@ -282,5 +282,5 @@ pub fn self_test() -> Result<(), Error> {
         check(host.pop_event() == Some(Event::Disconnected(0x16)) && host.state() == State::Ready)?;
         host.detach(id)?;
     }
-    Ok(())
+    super::pairing::two_hosts()
 }
