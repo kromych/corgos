@@ -361,6 +361,7 @@ pub struct PosixProc {
     pub main_stack: core::ops::Range<u64>,
     pub envp: Vec<String>,
     pub umask: u32,
+    pub core_disabled: bool,
     pub abi: ImageAbi,
     pub jail_id: u32,
     pub jail_root: Option<String>,
@@ -448,6 +449,7 @@ impl PosixProc {
                 String::from("TMPDIR=/tmp"),
             ],
             umask: 0o022,
+            core_disabled: false,
             abi: ImageAbi::Native,
             jail_id: 0,
             jail_root: None,
@@ -1224,7 +1226,7 @@ impl PosixState {
         if path1.len() > 4095 || path2.len() > 4095 {
             return Err(-ENAMETOOLONG);
         }
-        let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic) && path1 != path2;
+        let rename = matches!(op, PosixOp::Rename | PosixOp::RenameAtomic | PosixOp::RenameNew) && path1 != path2;
         let plan = if rename { self.prepare_removal(path2)? } else { None };
         let replaced = if rename { self.removal_charge(path2) } else { None };
         self.invalidate_symlink_cache();

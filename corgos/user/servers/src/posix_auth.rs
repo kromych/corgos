@@ -606,7 +606,7 @@ impl PosixState {
         if creds.is_root() && jail_root.is_none() {
             return Ok(String::from(norm_path));
         }
-        self.walk_checked_path(creds, jail_root, norm_path, follow_final, depth)
+        self.walk_checked_path(creds, jail_root, norm_path, follow_final, depth, false)
     }
 
     // Exec also needs the resolved image name for the kernel-facing process
@@ -618,6 +618,7 @@ impl PosixState {
         norm_path: &str,
         follow_final: bool,
         depth: usize,
+        reject_links: bool,
     ) -> Result<String, i32> {
         if depth > 16 {
             return Err(-ELOOP);
@@ -684,6 +685,9 @@ impl PosixState {
                 return Err(lrc);
             }
             dir_st = self.read_shm_stat();
+            if reject_links && dir_st.st_mode & S_IFMT == S_IFLNK {
+                return Err(-ELOOP);
+            }
             if (dir_st.st_mode & S_IFMT) == S_IFLNK && (!is_last || follow_final) {
                 let rrep = self.vfs_call(PosixOp::ReadLink, &cur, 0, 0)?;
                 let rlen = rrep.words[0] as i64;
@@ -720,6 +724,7 @@ impl PosixState {
                     &rebuilt,
                     follow_final,
                     depth + 1,
+                    reject_links,
                 );
             }
         }
@@ -748,7 +753,7 @@ impl PosixState {
         if norm.len() > 4095 {
             return Err(-ENAMETOOLONG);
         }
-        let eff = self.walk_checked_path(caller.creds(), caller.jail_root.as_deref(), &norm, false, 0)?;
+        let eff = self.walk_checked_path(caller.creds(), caller.jail_root.as_deref(), &norm, false, 0, false)?;
         if eff.len() > 4095 || eff.contains('\0') {
             return Err(-EINVAL);
         }
@@ -806,7 +811,14 @@ impl PosixState {
         let want_w = acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC) != 0;
 
         let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
-        let eff_path = self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !exclusive, 0)?;
+        // No other native request can mutate the namespace between this
+        // walk and the descriptor allocation in the same posixd dispatch.
+        let regular = flags & O_REGULAR_NOLINKS != 0;
+        let eff_path = if regular {
+            self.walk_checked_path(creds, jr.as_deref(), norm_path, false, 0, true)?
+        } else {
+            self.resolve_and_check_parents(creds, jr.as_deref(), norm_path, !exclusive, 0)?
+        };
         if !self.is_host_root(pid) && host_private(&eff_path) {
             return Err(-EACCES);
         }
@@ -818,6 +830,9 @@ impl PosixState {
                 return Err(-EEXIST);
             }
             let st = self.read_shm_stat();
+            if regular && st.st_mode & S_IFMT != S_IFREG {
+                return Err(-EINVAL);
+            }
             if want_w && (st.st_mode & S_IFMT) == S_IFDIR {
                 return Err(-EISDIR);
             }
@@ -889,7 +904,7 @@ impl PosixState {
     pub fn check_exec_perm(&self, pid: u32, norm_path: &str) -> Result<String, i32> {
         let creds = self.proc_creds(pid);
         let jr = self.proc_jail_root(pid);
-        let eff = self.walk_checked_path(creds, jr.as_deref(), norm_path, true, 0)?;
+        let eff = self.walk_checked_path(creds, jr.as_deref(), norm_path, true, 0, false)?;
         if !self.is_host_root(pid) && host_private(&eff) {
             return Err(-EACCES);
         }

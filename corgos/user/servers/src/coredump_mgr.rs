@@ -124,6 +124,9 @@ pub fn write_core_dump_for_proc(
     fault_addr_hint: u64,
 ) -> Option<(String, usize)> {
     let proc = st.procs.get(&pid)?;
+    if proc.core_disabled {
+        return None;
+    }
     let (ppid, exe_path, aspace) = (proc.ppid, proc.exe_path.as_str(), proc.aspace_cap?);
     if aspace == 0 {
         return None;

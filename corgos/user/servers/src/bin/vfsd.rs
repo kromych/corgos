@@ -3003,6 +3003,7 @@ impl VfsState {
                     || v == PosixOp::Link as u64
                     || v == PosixOp::Rename as u64
                     || v == PosixOp::RenameAtomic as u64
+                    || v == PosixOp::RenameNew as u64
                     || v == PosixOp::Truncate as u64
                     || v == PosixOp::Chmod as u64
                     || v == PosixOp::Chown as u64
@@ -3217,13 +3218,26 @@ impl VfsState {
                 };
             }
 
-            x if x == PosixOp::Rename as u64 || x == PosixOp::RenameAtomic as u64 => {
+            x if x == PosixOp::Rename as u64
+                || x == PosixOp::RenameAtomic as u64
+                || x == PosixOp::RenameNew as u64 => {
                 let new_path = read_shm_str(data_shm, msg.words[1] as usize, self.scratch_va);
                 if new_path.is_empty() || new_path.len() as u64 != msg.words[1] {
                     reply.words[0] = (-EIO as i64) as u64;
                     return reply;
                 }
-                let strict = x == PosixOp::RenameAtomic as u64;
+                // Keep the no-follow lookup and publication in this one
+                // VFS dispatch, including on tmpfs. Fail closed on I/O errors.
+                if x == PosixOp::RenameNew as u64 {
+                    match self.stat_path_entry(&new_path, true, 0) {
+                        Err(e) if e == -ENOENT => (),
+                        result => {
+                            reply.words[0] = (result.err().unwrap_or(-EEXIST) as i64) as u64;
+                            return reply;
+                        }
+                    }
+                }
+                let strict = x != PosixOp::Rename as u64;
                 match self.rename_paths(path, &new_path, strict) {
                     Ok(changed) => reply.words[1] = u64::from(!changed),
                     Err(e) => reply.words[0] = (e as i64) as u64,

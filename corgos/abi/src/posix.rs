@@ -65,6 +65,9 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_CLOEXEC: u32 = 0o2000000;
+/// Native Open. Require a regular file and reject links in every component.
+/// Also permitted with exclusive creation. Checked inside the open RPC.
+pub const O_REGULAR_NOLINKS: u32 = 0x2000_0000;
 
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
@@ -664,6 +667,10 @@ pub enum PosixOp {
     SerialMicConsent = 133,
     /// Host root only. Bounded per-jail process, socket and filter diagnostics.
     JailInspect = 134,
+    /// Permanently suppress memory dumps for this process and its forks.
+    DisableCore = 135,
+    /// Atomic same-directory rename that fails if any entry exists.
+    RenameNew = 136,
 }
 
 pub const PLAYBACK_OPEN: u64 = 1;

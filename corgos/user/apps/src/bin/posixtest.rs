@@ -329,6 +329,31 @@ fn test_full_directory_names() {
     assert!(names.lines().any(|n| n == prefix));
     assert!(names.lines().any(|n| n == last));
     assert_eq!(posix::symlink("/testdir/file.txt", "/testdir/names/link"), 0);
+    let strict = O_RDONLY | O_REGULAR_NOLINKS;
+    assert_eq!(posix::open("/testdir/names/link", strict, 0), -ELOOP);
+    assert_eq!(posix::symlink("/testdir", "/testdir/names/parent"), 0);
+    assert_eq!(posix::open("/testdir/names/parent/file.txt", strict, 0), -ELOOP);
+    assert_eq!(posix::unlink("/testdir/names/parent"), 0);
+    assert_eq!(posix::open("/dev/null", strict, 0), -EACCES);
+    let regular = posix::open("/testdir/file.txt", strict, 0);
+    assert!(regular >= 0);
+    assert_eq!(posix::close(regular), 0);
+    let staged = "/testdir/names/hidden";
+    let published = "/testdir/names/download";
+    let fd = posix::open(staged, O_REGULAR_NOLINKS | O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(fd >= 0);
+    assert_eq!(posix::write(fd, b"draft"), 5);
+    assert_eq!(posix::fsync(fd), 0);
+    assert_eq!(posix::close(fd), 0);
+    assert_eq!(posix::rename_new(staged, "/testdir/names/link"), -EEXIST);
+    assert_eq!(posix::rename_new(staged, published), 0);
+    let fd = posix::open(staged, O_CREAT | O_EXCL | O_WRONLY, 0o600);
+    assert!(fd >= 0);
+    assert_eq!(posix::close(fd), 0);
+    assert_eq!(posix::rename_new(staged, published), -EEXIST);
+    assert_eq!(posix::lstat(staged).unwrap().st_size, 0);
+    let st = posix::lstat(published).unwrap();
+    assert_eq!((st.st_size, st.st_mode), (5, S_IFREG | 0o600));
     let (rc, output) = capture_exec_stdout("/bin/rm", &["rm", "-r", dir]);
     assert_eq!(rc, 0, "recursive removal failed: {output}");
     assert!(posix::stat(dir).is_err());
@@ -707,11 +732,30 @@ fn test_fork_pipe_poll_exec_waitpid() {
     assert!(log.contains("path=/exec-echo-link image=/bin/echo\n"));
     assert!(!log.contains("execve-elf-ok"));
 
-    let core_size = expect_child_core(SIGSEGV, || {
+    let fault = || {
         let bad_ptr = core::hint::black_box(0x0000_0000_0000_1000usize as *const u64);
         // SAFETY: Deliberate unmapped-page read in the isolated test child.
         let _ = core::hint::black_box(unsafe { core::ptr::read_volatile(bad_ptr) });
-    });
+    };
+    // Check inheritance in a separate process. The original parent still
+    // needs its normal diagnostics for the next assertion.
+    let private = posix::fork();
+    assert!(private >= 0);
+    if private == 0 {
+        posix::disable_core().unwrap();
+        let worker = posix::fork();
+        assert!(worker >= 0);
+        if worker == 0 {
+            fault();
+            posix::exit(127);
+        }
+        assert_eq!(posix::waitpid(worker, 0), Ok((worker as u32, SIGSEGV)));
+        let path = alloc::format!("/var/cores/core.posixtest.{worker}");
+        assert_eq!(posix::lstat(&path).err(), Some(-ENOENT));
+        posix::exit(0);
+    }
+    assert_eq!(posix::waitpid(private, 0), Ok((private as u32, 0)));
+    let core_size = expect_child_core(SIGSEGV, fault);
 
     // Verify `SIGKILL` delivery terminates child and is logged.
     let kpid = posix::fork();
