@@ -3,15 +3,15 @@
 
 python3 tools/test_freebsd_kernel.py --fetch -a x86_64
 python3 tools/test_freebsd_kernel.py --no-build --wait4
-python3 tools/test_freebsd_kernel.py --no-build --buildkernel
+python3 tools/test_freebsd_kernel.py --no-build --buildkernel --timeout 86400
 python3 tools/test_freebsd_kernel.py --exec ./guest-command --jail build
 
 --exec runs a single guest command string through the named executable. Supply
 a dedicated, idle, already configured jail with a matching /usr/src and toolchain.
-Probes create a unique directory under /usr/obj. --buildkernel also runs the
-release's GENERIC target, which updates the kernel object tree. It uses the
-release's llvm-nm and builds wc from FreeBSD source without Casper. The linker
-runs single-threaded and TIME_ENV=env selects harness telemetry.
+Probes create a unique directory under /usr/obj. --buildkernel also builds
+the configured GENERIC kernel there, without modules or the threaded CTF
+merger. The build uses LLVM utilities and a single linker thread. On amd64
+it builds wc from FreeBSD source without Casper.
 
 --wait4 compiles and runs tools/freebsd_wait4.c inside the jail. In QEMU the
 test source is added to the disposable fixture. With --exec, stage that same
@@ -101,12 +101,15 @@ class Probe:
             raise RuntimeError(f"empty guest output {path}")
         return value
 
-    def elf_id(self, path: str, *, program: bool = False) -> str:
+    def check_elf(self, path: str, *, program: bool) -> None:
         # File creation and linker success can still leave an all-zero mmap output.
         output = self.check(f"xxd -p -l 20 {self.root}{path}")
         machine = "3e00" if self.abi == "amd64" else "b700"
         kind = "0[23]00" if program else "0100"  # ET_EXEC or ET_DYN vs. ET_REL
         require(rf"^7f454c4602010109[0-9a-f]{{16}}{kind}{machine}$", output)
+
+    def elf_id(self, path: str, *, program: bool = False) -> str:
+        self.check_elf(path, program=program)
         return self.object_id(path)
 
     def wait4(self) -> None:
@@ -178,32 +181,44 @@ class Probe:
             self.elf_id(wc, program=True)
             require(r"^ *8706 +/usr/src/usr\.bin/wc/wc\.c$", self.execute(f"{wc} -c {source}"))
             env = f"/usr/bin/env PATH={self.obj}:/usr/bin:/bin:/usr/sbin:/sbin "
-        # Makefile.inc1 uses both native and cross-tool variables. The
-        # force-dynamic-hack.pico target runs the linker through cc.
-        return (f"{env}/usr/bin/make -C /usr/src buildkernel KERNCONF=GENERIC TIME_ENV=env "
-                f'NM={NM} XNM={NM} LD="{LD}" XLD="{LD}" '
-                'CCLDFLAGS="--ld-path=/usr/bin/ld.lld -Wl,--threads=1"')
+        # Use the GENERIC configuration just created by config(8). ctfmerge
+        # requires FreeBSD worker threads. Keep normal DWARF debugging info.
+        return (f"{env}/usr/bin/make -C {self.obj}/GENERIC -DNO_MODULES -DWITHOUT_CTF -D_SKIP_DEPEND "
+                f'NM={NM} SIZE=/usr/bin/llvm-size OBJCOPY=/usr/bin/llvm-objcopy LD="{LD}" '
+                'CCLDFLAGS="--ld-path=/usr/bin/ld.lld -Wl,--threads=1" all')
 
     def buildkernel(self) -> None:
         task = self.kernel_command()
         if isinstance(self.shell, Adapter):
             self.execute(f"/bin/sh -c '{task}'")
         else:
-            # Observe live processes even when make has no output for several minutes.
+            # Keep compiler output separate from live jail inspections.
             result = f"{self.obj}/result"
+            log = f"{self.obj}/build.log"
             self.shell.command(
-                f"{self.prefix}/bin/sh -c '{task} && echo BUILT > {result} || echo FAILED > {result}' &"
+                f"{self.prefix}/bin/sh -c '{task} >{log} 2>&1 && echo BUILT >{result} || echo FAILED >{result}' &"
             )
             limit = time.monotonic() + self.timeout
             while time.monotonic() < limit:
                 time.sleep(10)
                 report = self.stats("building GENERIC", live=True)
                 if re.search(r"procs: +0 /", report):
+                    # The release's tail needs Casper. Keep the last 32 lines in awk.
+                    self.execute("/usr/bin/awk '{a[NR%32]=$0} END {for(i=(NR>32?NR-31:1);"
+                                 f"i<=NR;i++) print a[i%32]}}' {log}")
                     require(r"^BUILT$", self.execute(f"/bin/cat {result}"))
                     break
             else:
                 raise TimeoutError("GENERIC build exceeded --timeout")
-        self.elf_id(f"/usr/obj/usr/src/{self.machine}.{self.abi}/sys/GENERIC/kernel", program=True)
+        kernel = f"{self.obj}/GENERIC/kernel"
+        self.check_elf(kernel, program=True)
+        # Hash through stdin so the whole kernel need not fit in Corgit.
+        require(r"^[0-9a-f]{64}$", self.execute(f"/bin/sh -c '/sbin/sha256 -q < {kernel}'"))
+        require(r"^[0-9a-f]{16} T mi_startup$", self.execute(
+            f"/bin/sh -c '{NM} -n {kernel} | grep mi_startup'"))
+        for path, section in ((kernel, ".gnu_debuglink"), (kernel + ".debug", ".debug_info")):
+            require(rf"\] {re.escape(section)} +PROGBITS\b", self.execute(
+                f"/bin/sh -c '/usr/bin/llvm-readelf -SW {path} | grep -F {section}'"))
         self.stats("GENERIC kernel")
         print("PASS buildkernel GENERIC")
 
@@ -242,7 +257,7 @@ def main() -> None:
     parser.add_argument("--jail", default="kbuild")
     parser.add_argument("--wait4", action="store_true", help="also compile and run the FreeBSD wait4 regression")
     parser.add_argument("--buildkernel", action="store_true", help="also require a linked GENERIC kernel")
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=1800, help="wall seconds allowed per command or build")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,30}", args.jail) or args.timeout <= 0:
         parser.error("invalid jail name or timeout")
@@ -273,7 +288,7 @@ def main() -> None:
         guest = Jail(args.arch, work, marker, prepare_disk=prepare, memory_mib=1536)
         try:
             guest.enter()
-            registered = guest.command(f"jail create {args.jail} /linux/test.tar", args.timeout)
+            registered = guest.command(f"jail create {args.jail} /linux/test.tar --net-none", args.timeout)
             require(r"\[jail\] Created jail", registered)
             exercise(guest, args, expected)
         finally:
