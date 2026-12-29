@@ -2,7 +2,7 @@
 //!
 //! Resolves guest paths within the process's jail root via `resolve_in_jail_with_symlinks_opt`,
 //! overlays synthetic `/proc/*`, `/etc/resolv.conf`, and `/dev/*` entries, and forwards
-//! backing storage operations to `vfsd` in chunks up to `IPC_SHM_MAX` (64 KiB).
+//! backing storage operations to `vfsd` in chunks up to `IPC_SHM_MAX` (256 KiB).
 //!
 //! Limitations: `epoll`, `eventfd`, `chown`, `fallocate`, and `flock` are minimal stubs.
 //! Extended attributes return
@@ -65,7 +65,10 @@ fn synthetic_proc_content(st: &PosixState, pid: u32, virt_path: &str) -> Option<
                         .into_bytes(),
                 )
             }
-            "maps" => Some(b"00400000-00800000 r-xp 00000000 00:01 1 /bin/sh\n".to_vec()),
+            "maps" => {
+                let proc = st.procs.get(&pid)?;
+                Some(serialize_linux_maps(&proc.exe_path, &proc.core_files, &proc.main_stack))
+            }
             "cmdline" => {
                 let mut v = st
                     .procs
@@ -197,32 +200,50 @@ fn synthetic_readlink(st: &PosixState, pid: u32, virt_path: &str) -> Option<Stri
     }
 }
 
+fn read_regular(
+    st: &mut PosixState,
+    aspace: CapId,
+    fid: u32,
+    explicit: Option<usize>,
+    dst: u64,
+    len: usize,
+) -> i64 {
+    let Some(file) = st.open_files.get(&fid) else { return -EBADF as i64 };
+    let mut cursor = file.offset;
+    // Use positional reads so a failed guest copy never advances the shared
+    // description past data the caller actually received.
+    let n = super::file_io::read(&mut cursor, explicit, dst, len, IPC_SHM_MAX, |off, va, want| {
+        let bytes = st.vfs_file_read(fid, Some(off), want)?;
+        match sys::vm_write(aspace, va, &bytes) {
+            Ok(n) if n == bytes.len() => Ok(n),
+            _ => Err(-EFAULT),
+        }
+    });
+    if explicit.is_none() && n > 0 {
+        if let Some(file) = st.open_files.get_mut(&fid) {
+            file.offset = cursor;
+        }
+    }
+    n
+}
+
 pub fn handle_linux_read(
     st: &mut PosixState,
     pid: u32,
     aspace: CapId,
     fd: usize,
     dst_va: u64,
-    max_len: usize,
+    requested: usize,
     reply_cap: CapId,
 ) -> Option<i64> {
-    let max_len = max_len.min(IPC_SHM_MAX);
+    let max_len = requested.min(IPC_SHM_MAX);
     let kind = st
         .procs
         .get(&pid)
         .and_then(|p| p.fds.get(fd))
         .and_then(|s| s.clone());
     match kind {
-        Some(FdKind::VfsFile(fid)) => match st.vfs_file_read(fid, None, max_len) {
-            Ok(bytes) => {
-                if !bytes.is_empty() && sys::vm_write(aspace, dst_va, &bytes).is_err() {
-                    Some(-EFAULT as i64)
-                } else {
-                    Some(bytes.len() as i64)
-                }
-            }
-            Err(e) => Some(e as i64),
-        },
+        Some(FdKind::VfsFile(fid)) => Some(read_regular(st, aspace, fid, None, dst_va, requested)),
         Some(FdKind::VirtualFile { content, offset }) => {
             let take = content.len().saturating_sub(offset).min(max_len);
             if take > 0 && sys::vm_write(aspace, dst_va, &content[offset..offset + take]).is_err() {
@@ -387,7 +408,7 @@ fn stat_fd_kind(st: &PosixState, kind: &FdKind) -> Result<PosixStat, i32> {
     }
 }
 
-fn stat_virt_or_host(
+pub(super) fn stat_virt_or_host(
     st: &mut PosixState,
     pid: u32,
     dirfd: i32,
@@ -481,7 +502,11 @@ pub(super) fn handle_linux_readv(
         {
             break;
         }
-        let n = handle_linux_read(st, pid, aspace, fd, va, len, reply_cap)?;
+        let remaining = super::file_io::MAX_BYTES - total as usize;
+        if remaining == 0 {
+            break;
+        }
+        let n = handle_linux_read(st, pid, aspace, fd, va, len.min(remaining), reply_cap)?;
         if n <= 0 {
             return Some(if total > 0 { total } else { n });
         }
@@ -502,41 +527,47 @@ pub fn handle_linux_io_and_fds(
 ) -> Option<i64> {
     let [a0, a1, a2, a3, _, _] = args;
     match sc {
-        LinuxSyscall::Write => {
-            let len = (a2 as usize).min(IPC_SHM_MAX);
-            let mut buf = vec![0u8; len];
-            if aspace != 0 && sys::vm_read(aspace, a1, &mut buf).is_ok() {
-                Some(st.write_fd_bytes(pid, a0 as usize, &buf))
-            } else {
-                Some(-EFAULT as i64)
+        LinuxSyscall::Write | LinuxSyscall::Pwrite64 => {
+            let fd = a0 as usize;
+            let len = a2 as usize;
+            let kind = st.procs.get(&pid).and_then(|p| p.fds.get(fd)).and_then(Option::as_ref);
+            let offset = (sc == LinuxSyscall::Pwrite64).then_some(a3 as usize);
+            let Some(kind) = kind else { return Some(-EBADF as i64) };
+            if offset.is_some() && !matches!(kind, FdKind::VfsFile(_)) {
+                return Some(-EBADF as i64);
             }
+            if aspace == 0 {
+                return Some(-EFAULT as i64);
+            }
+            let mut buf = vec![0u8; len.min(IPC_SHM_MAX)];
+            if let FdKind::VfsFile(fid) = kind {
+                let fid = *fid;
+                return Some(super::file_io::write(
+                    offset, a1, len, &mut buf,
+                    |va, bytes| sys::vm_read(aspace, va, bytes).ok(),
+                    |off, bytes| st.vfs_file_write(fid, off, bytes),
+                ));
+            }
+            // Preserve short writes and backpressure on pipes and devices.
+            if sys::vm_read(aspace, a1, &mut buf).ok() != Some(buf.len()) {
+                return Some(-EFAULT as i64);
+            }
+            Some(st.write_fd_bytes(pid, fd, &buf))
         }
         LinuxSyscall::Writev => {
-            let iovcnt = (a2 as usize).min(64);
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let mut iov = [0u8; 16];
-                if sys::vm_read(aspace, a1 + (i * 16) as u64, &mut iov).is_err() {
-                    break;
-                }
-                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-                let len = u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize;
-                let mut off = 0usize;
-                while off < len {
-                    let chunk = (len - off).min(IPC_SHM_MAX);
-                    let mut buf = vec![0u8; chunk];
-                    if sys::vm_read(aspace, base + off as u64, &mut buf).is_err() {
-                        return Some(if total > 0 { total } else { -EFAULT as i64 });
-                    }
-                    let w = st.write_fd_bytes(pid, a0 as usize, &buf);
-                    if w <= 0 {
-                        return Some(if total > 0 { total } else { w });
-                    }
-                    total += w;
-                    off += w as usize;
-                }
-            }
-            Some(total)
+            let spans = match super::read_iovecs(aspace, a1, a2) {
+                Ok(spans) => spans,
+                Err(e) => return Some(e as i64),
+            };
+            let largest = spans.iter().map(|&(_, n)| n).max().unwrap_or(0);
+            let mut buf = vec![0u8; largest.min(IPC_SHM_MAX)];
+            Some(super::file_io::writev(&spans, |va, len| {
+                super::file_io::write(
+                    None, va, len, &mut buf,
+                    |addr, bytes| sys::vm_read(aspace, addr, bytes).ok(),
+                    |_, bytes| st.write_fd_bytes(pid, a0 as usize, bytes),
+                )
+            }))
         }
         LinuxSyscall::Pread64 => {
             let fd = a0 as usize;
@@ -548,18 +579,7 @@ pub fn handle_linux_io_and_fds(
                 .and_then(|p| p.fds.get(fd))
                 .and_then(|s| s.clone());
             match kind {
-                Some(FdKind::VfsFile(fid)) => {
-                    match st.vfs_file_read(fid, Some(off as usize), max_len) {
-                        Ok(bytes) => {
-                            if !bytes.is_empty() && sys::vm_write(aspace, a1, &bytes).is_err() {
-                                Some(-EFAULT as i64)
-                            } else {
-                                Some(bytes.len() as i64)
-                            }
-                        }
-                        Err(e) => Some(e as i64),
-                    }
-                }
+                Some(FdKind::VfsFile(fid)) => Some(read_regular(st, aspace, fid, Some(off as usize), a1, a2 as usize)),
                 Some(FdKind::VirtualFile { content, .. }) => {
                     let o = off as usize;
                     let take = content.len().saturating_sub(o).min(max_len);
@@ -568,26 +588,6 @@ pub fn handle_linux_io_and_fds(
                     } else {
                         Some(take as i64)
                     }
-                }
-                _ => Some(-EBADF as i64),
-            }
-        }
-        LinuxSyscall::Pwrite64 => {
-            let fd = a0 as usize;
-            let len = (a2 as usize).min(IPC_SHM_MAX);
-            let off = a3;
-            let kind = st
-                .procs
-                .get(&pid)
-                .and_then(|p| p.fds.get(fd))
-                .and_then(|s| s.clone());
-            match kind {
-                Some(FdKind::VfsFile(fid)) => {
-                    let mut buf = vec![0u8; len];
-                    if len > 0 && sys::vm_read(aspace, a1, &mut buf).is_err() {
-                        return Some(-EFAULT as i64);
-                    }
-                    Some(st.vfs_file_write(fid, Some(off as usize), &buf))
                 }
                 _ => Some(-EBADF as i64),
             }
@@ -1321,14 +1321,15 @@ pub fn handle_linux_path_ops(
                     if let Err(e) = st.check_dir_read_perm(pid, &path) {
                         return Some(e as i64);
                     }
-                    match st.vfs_call_owned(PosixOp::GetDents, &path, offset as u64, 0, media_id) {
+                    match st.vfs_call_owned(PosixOp::GetDentsLong, &path, offset as u64, 0, media_id) {
                         Ok(r) if (r.words[0] as i64) > 0 => {
-                            let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirent>();
+                            let max_ents = IPC_SHM_MAX / core::mem::size_of::<PosixDirentLong>();
                             let cnt = (r.words[0] as usize).min(max_ents);
-                            // SAFETY: `st.shm_data_va` maps `IPC_SHM_MAX` bytes populated by `vfsd` with `cnt` `PosixDirent`s.
+                            // SAFETY: GetDentsLong writes aligned PosixDirentLong records
+                            // to the mapped data window. The count is bounded by that window.
                             let ents = unsafe {
                                 core::slice::from_raw_parts(
-                                    st.shm_data_va as *const PosixDirent,
+                                    st.shm_data_va as *const PosixDirentLong,
                                     cnt,
                                 )
                             };
@@ -1364,8 +1365,6 @@ pub fn handle_linux_path_ops(
             Some(0)
         }
         LinuxSyscall::UtimensAt => {
-            const LINUX_UTIME_NOW: i64 = 0x3FFF_FFFF;
-            const LINUX_UTIME_OMIT: i64 = 0x3FFF_FFFE;
             let nofollow = (a3 as u32 & AT_SYMLINK_NOFOLLOW) != 0;
             let (atime, mtime) = if a2 == 0 {
                 (UTIME_NOW_IPC, UTIME_NOW_IPC)
@@ -1374,19 +1373,19 @@ pub fn handle_linux_path_ops(
                 if sys::vm_read(aspace, a2, &mut ts).is_err() {
                     return Some(-EFAULT as i64);
                 }
-                let parse_ts = |off: usize| -> u32 {
-                    let sec = i64::from_le_bytes(ts[off..off + 8].try_into().unwrap());
-                    let nsec = i64::from_le_bytes(ts[off + 8..off + 16].try_into().unwrap());
-                    if nsec == LINUX_UTIME_NOW {
-                        UTIME_NOW_IPC
-                    } else if nsec == LINUX_UTIME_OMIT {
-                        UTIME_OMIT_IPC
-                    } else {
-                        (sec.max(0) as u64).min((u32::MAX - 2) as u64) as u32
-                    }
-                };
-                (parse_ts(0), parse_ts(16))
+                match decode_file_times(&ts, st.procs.get(&pid)?.abi) {
+                    Ok(pair) => pair,
+                    Err(e) => return Some(-i64::from(e)),
+                }
             };
+            if atime == UTIME_OMIT_IPC && mtime == UTIME_OMIT_IPC {
+                // FreeBSD still looks up the path. Neither ABI changes ctime.
+                if super::freebsd::active(st, pid) {
+                    let raw = st.read_remote_cstr(aspace, a1);
+                    return Some(stat_virt_or_host(st, pid, a0 as i32, &raw, a3 as u32).map_or_else(i64::from, |_| 0));
+                }
+                return Some(0);
+            }
             let target_host = if a1 == 0 {
                 // `futimens(dirfd, times)`
                 match st.checked_fd_path(pid, a0 as usize) {

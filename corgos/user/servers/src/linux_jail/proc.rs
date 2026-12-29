@@ -13,7 +13,7 @@
 //! `getrandom` uses the boot-seeded kernel RNG.
 
 use crate::posix_state::{
-    PendingFutex, PendingWaitPid, PosixProc, PosixState, ThreadMeta, MAX_PROCS,
+    GuestWaitOutput, PendingFutex, PendingWaitPid, PosixProc, PosixState, ThreadMeta, MAX_PROCS,
 };
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -180,6 +180,7 @@ pub fn handle_linux_clone(
         child.controlling_tty = parent.controlling_tty;
         child.images = parent.images;
         child.core_files.clone_from(&parent.core_files);
+        child.main_stack = parent.main_stack.clone();
     }
     child.envp = envp;
     child.umask = umask;
@@ -398,11 +399,12 @@ pub fn handle_linux_wait4(
     st: &mut PosixState,
     pid: u32,
     aspace: CapId,
-    target: i32,
-    status_va: u64,
-    options: u64,
+    args: [u64; 4],
     reply_cap: CapId,
 ) -> Option<i64> {
+    let [target, status_va, options, usage_va] = args;
+    let target = target as i32;
+    let output = GuestWaitOutput { aspace, status_va, usage_va };
     let opts = options as i32;
     let nohang = (opts & WNOHANG) != 0;
     let want_stopped = (opts & WUNTRACED) != 0;
@@ -411,18 +413,21 @@ pub fn handle_linux_wait4(
         .procs
         .values()
         .find(|p| p.ppid == pid && p.exited && (target <= 0 || p.pid as i32 == target))
-        .map(|p| (p.pid, p.exit_status));
-    if let Some((zpid, zst)) = zombie {
+        .map(|p| (p.pid, p.exit_status, p.wait_cpu_ns()));
+    if let Some((zpid, zst, cpu_ns)) = zombie {
+        if !output.write(zst, cpu_ns) {
+            return Some(-EFAULT as i64);
+        }
+        if let Some(parent) = st.procs.get_mut(&pid) {
+            parent.retired_cpu_ns = parent.retired_cpu_ns.saturating_add(cpu_ns);
+        }
         if let Some(old_proc) = st.procs.remove(&zpid) {
             if let Some(as_cap) = old_proc.aspace_cap {
                 let _ = sys::cap_delete(as_cap);
             }
         }
-        if status_va != 0 && aspace != 0 {
-            let _ = sys::vm_write(aspace, status_va, &zst.to_le_bytes());
-        }
         Some(zpid as i64)
-    } else if let Some((spid, ssig)) = if want_stopped {
+    } else if let Some(spid) = if want_stopped {
         st.procs
             .values()
             .find(|p| {
@@ -432,16 +437,15 @@ pub fn handle_linux_wait4(
                     && !p.stop_reported
                     && (target <= 0 || p.pid as i32 == target)
             })
-            .map(|p| (p.pid, p.stop_sig))
+            .map(|p| p.pid)
     } else {
         None
     } {
         if let Some(p) = st.procs.get_mut(&spid) {
+            if !output.write(make_stopped_status(p.stop_sig), p.wait_cpu_ns()) {
+                return Some(-EFAULT as i64);
+            }
             p.stop_reported = true;
-        }
-        let wst = make_stopped_status(ssig);
-        if status_va != 0 && aspace != 0 {
-            let _ = sys::vm_write(aspace, status_va, &wst.to_le_bytes());
         }
         Some(spid as i64)
     } else if let Some(cpid) = if want_cont {
@@ -459,10 +463,10 @@ pub fn handle_linux_wait4(
         None
     } {
         if let Some(p) = st.procs.get_mut(&cpid) {
+            if !output.write(WCONTINUED_STATUS, p.wait_cpu_ns()) {
+                return Some(-EFAULT as i64);
+            }
             p.cont_reported = true;
-        }
-        if status_va != 0 && aspace != 0 {
-            let _ = sys::vm_write(aspace, status_va, &WCONTINUED_STATUS.to_le_bytes());
         }
         Some(cpid as i64)
     } else {
@@ -480,11 +484,7 @@ pub fn handle_linux_wait4(
                     target_pid: if target <= 0 { -1 } else { target },
                     options: opts,
                     reply_cap,
-                    linux_status_out: if status_va != 0 {
-                        Some((aspace, status_va))
-                    } else {
-                        None
-                    },
+                    guest_output: Some(output),
                 });
             }
             None
@@ -619,8 +619,8 @@ pub fn handle_linux_proc_misc(
             } else {
                 (a0 as u32, 0, a1)
             };
-            let jid = st.procs.get(&pid).map_or(0, |p| p.jail_id);
-            let lims = st.jails.get(jid).map(|j| j.limits).unwrap_or_default();
+            let Some(proc) = st.procs.get(&pid) else { return Some(-ESRCH as i64) };
+            let lims = st.jails.get(proc.jail_id).map(|j| j.limits).unwrap_or_default();
             let jail_ceil = match resource {
                 0 => {
                     if lims.max_cpu_ns > 0 {
@@ -643,17 +643,12 @@ pub fn handle_linux_proc_misc(
                         u64::MAX
                     }
                 }
-                3 => 8 * 1024 * 1024, // RLIMIT_STACK = 8 MiB
+                3 => proc.main_stack.end - proc.main_stack.start,
                 7 => 256,             // RLIMIT_NOFILE = 256
                 _ => u64::MAX,
             };
             if old_rlim_va != 0 {
-                let (cur, max) = if resource == 3 {
-                    (8 * 1024 * 1024, u64::MAX)
-                } else {
-                    (jail_ceil, jail_ceil)
-                };
-                let wire = serialize_linux_rlimit(cur, max);
+                let wire = serialize_linux_rlimit(jail_ceil, jail_ceil);
                 if sys::vm_write(aspace, old_rlim_va, &wire).is_err() {
                     return Some(-EFAULT as i64);
                 }

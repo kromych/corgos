@@ -4,7 +4,7 @@ use corgos_abi::{cap::CapId, ipc::IpcMsg, posix::*};
 use corgos_elf_posix::{
     elf_loader::ImageAbi,
     freebsd_abi,
-    linux_abi::{serialize_linux_stat, LinuxArch, LinuxSyscall, ARCH_SET_FS},
+    linux_abi::{serialize_linux_stat, LinuxArch, LinuxSyscall, ARCH_SET_FS, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
 };
 use libcorgo::sys;
 
@@ -43,6 +43,14 @@ pub(super) fn translate(
             a[1] = u64::from_le_bytes(fs);
             Ok(LinuxSyscall::ArchPrctl)
         }
+        191 | 513 if matches!(a[1] as u32, 59 | 64) => {
+            // pathconf/lpathconf for _PC_ACL_EXTENDED and _PC_ACL_NFS4.
+            // Neither ACL model is present. Still require a valid, accessible path.
+            let flags = if msg.tag == 513 { AT_SYMLINK_NOFOLLOW } else { 0 };
+            let path = st.read_remote_cstr(aspace, a[0]);
+            super::fs::stat_virt_or_host(st, pid, AT_FDCWD, &path, flags).map_err(i64::from)?;
+            Err(0)
+        }
         194 => {
             let proc = st.procs.get(&pid).ok_or(-(ESRCH as i64))?;
             let lim = st.jails.get(proc.jail_id).map(|j| j.limits).unwrap_or_default();
@@ -50,15 +58,7 @@ pub(super) fn translate(
                 0 => lim.max_cpu_ns.div_ceil(1_000_000_000),
                 1 => lim.max_disk_bytes,
                 2 | 5 | 10 => lim.max_mem_bytes,
-                3 => {
-                    use corgos_abi::vm::{PAGE_SIZE, SMALL_STACK_PAGES, USER_STACK_PAGES};
-                    let pages = if lim.max_mem_bytes > 0 && lim.max_mem_bytes < 4 * 1024 * 1024 {
-                        SMALL_STACK_PAGES
-                    } else {
-                        USER_STACK_PAGES
-                    };
-                    (pages * PAGE_SIZE) as u64
-                }
+                3 => proc.main_stack.end - proc.main_stack.start,
                 7 => u64::from(lim.max_procs),
                 8 => crate::posix_state::MAX_FDS as u64,
                 4 | 6 | 9 | 11..=15 => 0,

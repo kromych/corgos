@@ -207,12 +207,38 @@ pub struct SocketMeta {
     pub peer_port: u16,
 }
 
+pub struct GuestWaitOutput {
+    pub aspace: CapId,
+    pub status_va: u64,
+    pub usage_va: u64,
+}
+
+impl GuestWaitOutput {
+    pub fn write(&self, status: i32, cpu_ns: u64) -> bool {
+        corgos_elf_posix::linux_abi::copy_wait_result(
+            self.status_va, self.usage_va, status, cpu_ns, |addr, bytes| {
+                sys::vm_write(self.aspace, addr, bytes) == Ok(bytes.len())
+            },
+        )
+    }
+}
+
 pub struct PendingWaitPid {
     pub target_pid: i32,
     pub options: i32,
     pub reply_cap: CapId,
-    /// When set, write Linux `wstatus` (i32) into `(aspace_cap, status_va)` upon child state change.
-    pub linux_status_out: Option<(CapId, u64)>,
+    pub guest_output: Option<GuestWaitOutput>,
+}
+
+impl PendingWaitPid {
+    /// A failed copyout must leave the child available for a later wait.
+    fn complete(self, child: u32, status: i32, cpu_ns: u64) -> bool {
+        let copied = self.guest_output.is_none_or(|out| out.write(status, cpu_ns));
+        let mut rep = IpcMsg::default();
+        rep.words[0] = if copied { child as u64 } else { (-EFAULT as i64) as u64 };
+        rep.words[1] = status as u64;
+        sys::ipc_reply(self.reply_cap, &rep).is_ok() && copied
+    }
 }
 
 pub enum DeferredIo {
@@ -331,6 +357,8 @@ pub struct PosixProc {
     pub exe_path: String,
     pub images: PerfImages,
     pub core_files: Vec<CoreFileMapping>,
+    /// Main stack reserved by exec, including untouched demand-zero pages.
+    pub main_stack: core::ops::Range<u64>,
     pub envp: Vec<String>,
     pub umask: u32,
     pub abi: ImageAbi,
@@ -338,6 +366,8 @@ pub struct PosixProc {
     pub jail_root: Option<String>,
     pub exited: bool,
     pub exit_status: i32,
+    /// CPU of retired guest images and reaped children. No old capabilities retained.
+    pub retired_cpu_ns: u64,
     pub stopped: bool,
     pub stop_sig: i32,
     pub stop_reported: bool,
@@ -366,6 +396,14 @@ pub struct PosixProc {
 }
 
 impl PosixProc {
+    /// Timer ticks and context switches account CPU. The last partial
+    /// quantum of a running thread may not yet be included at sampling time.
+    pub fn wait_cpu_ns(&self) -> u64 {
+        let current = self.aspace_cap.filter(|_| self.jail_id != 0)
+            .and_then(|cap| sys::aspace_jail_cpu_ns(cap).ok()).unwrap_or(0);
+        self.retired_cpu_ns.saturating_add(current)
+    }
+
     pub fn new_on_tty(pid: u32, ppid: u32, cwd: String, tty: u8) -> Self {
         Self::new_with_stdio(pid, ppid, cwd, FdKind::SerialTty(tty))
     }
@@ -400,6 +438,7 @@ impl PosixProc {
             exe_path: String::from("/bin/sh"),
             images: PerfImages::default(),
             core_files: Vec::new(),
+            main_stack: 0..0,
             envp: vec![
                 String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
                 String::from("HOME=/root"),
@@ -414,6 +453,7 @@ impl PosixProc {
             jail_root: None,
             exited: false,
             exit_status: 0,
+            retired_cpu_ns: 0,
             stopped: false,
             stop_sig: 0,
             stop_reported: true,
@@ -1633,6 +1673,7 @@ impl PosixState {
         } else {
             layout.stack
         };
+        let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
 
         // Map each segment demand-zero RW (`CAP_NULL`), populate non-zero runs via `vm_write`, then apply W^X perms.
         let map_res: Result<u64, i32> = (|| {
@@ -1695,7 +1736,6 @@ impl PosixState {
                     stack_pages,
                 },
             );
-            let stack_bottom = stack_top - (stack_pages * PAGE_SIZE) as u64;
             sys::vm_map(
                 aspace,
                 CAP_NULL,
@@ -1803,11 +1843,17 @@ impl PosixState {
             proc.abi = plan.abi;
             proc.images = images;
             proc.core_files = core_files;
+            proc.main_stack = stack_bottom..stack_top;
             proc.envp = envs.to_vec();
             proc.sigchld_handled = false;
             // A legacy child can exec before the parent's ForkBind arrives.
             proc.fork_pending = false;
+            proc.retired_cpu_ns = proc.wait_cpu_ns();
             if let Some(old_as) = proc.aspace_cap.replace(aspace) {
+                // Deferred wait outputs belong to the replaced image.
+                for waiter in proc.waiters.drain(..) {
+                    let _ = sys::cap_delete(waiter.reply_cap);
+                }
                 let _ = sys::cap_delete(old_as);
             }
             if plan.abi.confined() {
@@ -2760,6 +2806,7 @@ impl PosixState {
                 Some(p) => {
                     let was_alive = !p.exited;
                     let jid = p.jail_id;
+                    p.retired_cpu_ns = p.wait_cpu_ns();
                     let as_cap = p.aspace_cap.take();
                     let fds = core::mem::take(&mut p.fds);
                     let waiters = core::mem::take(&mut p.waiters);
@@ -3150,8 +3197,8 @@ impl PosixState {
     /// Wake a parent `waitpid`/`wait4` waiter registered with `WUNTRACED` or `WCONTINUED`
     /// when `child_pid` stops (`SIGSTOP`/`SIGTSTP`) or resumes (`SIGCONT`).
     pub fn notify_parent_state_change(&mut self, child_pid: u32, status: i32, is_cont: bool) {
-        let ppid = match self.procs.get(&child_pid) {
-            Some(p) => p.ppid,
+        let (ppid, cpu_ns) = match self.procs.get(&child_pid) {
+            Some(p) => (p.ppid, p.wait_cpu_ns()),
             None => return,
         };
         let req_flag = if is_cont { WCONTINUED } else { WUNTRACED };
@@ -3161,17 +3208,7 @@ impl PosixState {
                 (w.target_pid == -1 || w.target_pid == child_pid as i32)
                     && (w.options & req_flag) != 0
             }) {
-                let waiter = parent.waiters.remove(pos);
-                if let Some((aspace, st_va)) = waiter.linux_status_out {
-                    if aspace != 0 && st_va != 0 {
-                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
-                    }
-                }
-                let mut rep = IpcMsg::default();
-                rep.words[0] = child_pid as u64;
-                rep.words[1] = status as u64;
-                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
-                true
+                parent.waiters.remove(pos).complete(child_pid, status, cpu_ns)
             } else {
                 false
             }
@@ -3238,8 +3275,8 @@ impl PosixState {
     }
 
     pub fn notify_parent_exit(&mut self, child_pid: u32, status: i32) {
-        let ppid = match self.procs.get(&child_pid) {
-            Some(p) => p.ppid,
+        let (ppid, cpu_ns) = match self.procs.get(&child_pid) {
+            Some(p) => (p.ppid, p.wait_cpu_ns()),
             None => return,
         };
         let mut wake_sigchld_pipe = false;
@@ -3250,16 +3287,10 @@ impl PosixState {
                 .iter()
                 .position(|w| w.target_pid == -1 || w.target_pid == child_pid as i32)
             {
-                let waiter = parent.waiters.remove(pos);
-                if let Some((aspace, st_va)) = waiter.linux_status_out {
-                    if aspace != 0 && st_va != 0 {
-                        let _ = sys::vm_write(aspace, st_va, &status.to_le_bytes());
-                    }
+                if !parent.waiters.remove(pos).complete(child_pid, status, cpu_ns) {
+                    return;
                 }
-                let mut rep = IpcMsg::default();
-                rep.words[0] = child_pid as u64;
-                rep.words[1] = status as u64;
-                let _ = sys::ipc_reply(waiter.reply_cap, &rep);
+                parent.retired_cpu_ns = parent.retired_cpu_ns.saturating_add(cpu_ns);
                 if let Some(old_proc) = self.procs.remove(&child_pid) {
                     if let Some(as_cap) = old_proc.aspace_cap {
                         let _ = sys::cap_delete(as_cap);

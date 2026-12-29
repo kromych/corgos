@@ -188,9 +188,27 @@ def checksum(g: Jail, name: str, path: str, data: bytes) -> None:
     require(rf"^{hashlib.sha256(data).hexdigest()} +{re.escape(path)}$", result)
 
 
+def long_names(g: Jail, prefix: str) -> None:
+    # These collide in the original 63-byte directory record.
+    names = ["x" * 63 + suffix for suffix in (".dtso", ".pkt")]
+    g.check(prefix + "mkdir /tmp/names")
+    for name in names:
+        g.check(prefix + f"cp /etc/message /tmp/names/{name}")
+    # BusyBox colors its terminal output even in single-column mode.
+    listing = re.sub(r"\x1b\[[0-9;]*m", "", g.check(prefix + "ls -1 /tmp/names")).splitlines()
+    if any(listing.count(name) != 1 for name in names):
+        raise RuntimeError(f"long directory names lost or duplicated: {listing}")
+    print("PASS distinct directory entries sharing a 63-byte prefix")
+
+
 def storage(g: Jail) -> None:
     for name in PEERS:
         g.check(f"jail create {name} /linux/test.tar")
+        maps = g.check(busy(name, "cat /proc/self/maps"))
+        require(r"^[0-9a-f]+-[0-9a-f]+ r-xp [0-9a-f]+ 00:00 0 /bin/busybox$", maps)
+        stack = require(r"^([0-9a-f]+)-([0-9a-f]+) rw-p 00000000 00:00 0 \[stack\]$", maps)
+        if int(stack[2], 16) - int(stack[1], 16) != 2 * 1024 * 1024:
+            raise RuntimeError("unexpected main stack reservation")
         g.check(busy(name, "cp /etc/message /tmp/pending"))
         checksum(g, name, "/tmp/pending", MESSAGE)
         g.check(busy(name, f"sh -c 'echo {name} >> /tmp/pending'"))
@@ -203,6 +221,7 @@ def storage(g: Jail) -> None:
         g.check(busy(name, "rm /tmp/item"))
         g.check(busy(name, "test -e /tmp/item"), ok=False)
         checksum(g, name, "/etc/message", MESSAGE)
+    long_names(g, busy("one", ""))
     print("PASS separate roots and create, append, rename, readback and unlink")
 
 

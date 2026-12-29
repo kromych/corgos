@@ -9,6 +9,7 @@
 //! utilities. Unsupported syscalls return `-ENOSYS`. The first 128 distinct
 //! numbers are logged once each for the lifetime of the server.
 
+mod file_io;
 mod freebsd;
 mod fs;
 mod mem;
@@ -132,9 +133,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
                 st,
                 pid,
                 aspace,
-                a0 as i64 as i32,
-                a1,
-                a2,
+                [a0, a1, a2, a3],
                 reply_cap,
             ) {
                 reply_i64(reply_cap, r);
@@ -144,7 +143,7 @@ pub fn dispatch_linux_syscall(st: &mut PosixState, mut msg: IpcMsg, reply_cap: C
         LinuxSyscall::WaitId => {
             // Map `waitid(idtype, id, infop, options)` for `P_PID` (1) or `P_ALL` (0) onto `wait4` (does not populate `siginfo_t`).
             let target = if a0 == 1 { a1 as i32 } else { -1 };
-            if let Some(r) = proc::handle_linux_wait4(st, pid, aspace, target, 0, a3, reply_cap) {
+            if let Some(r) = proc::handle_linux_wait4(st, pid, aspace, [target as u64, 0, a3, 0], reply_cap) {
                 reply_i64(reply_cap, if r > 0 { 0 } else { r });
             }
             return;

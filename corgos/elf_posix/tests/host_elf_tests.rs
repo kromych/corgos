@@ -301,6 +301,122 @@ fn freebsd_errno_and_metadata_use_native_field_sizes() {
 }
 
 #[test]
+fn guest_maps_reports_exec_offsets_and_the_reserved_stack() {
+    use corgos_abi::vm::{SMALL_STACK_PAGES, STACK_BAND_SIZE, USER_STACK_PAGES};
+    use corgos_elf_posix::coredump::CoreFileMapping;
+    let image = CoreFileMapping {
+        start: 0x40002000,
+        end: 0x40004000,
+        file_offset: 0x2000,
+    };
+    for (top, pages) in [
+        (USER_STACK_TOP, USER_STACK_PAGES),
+        (USER_STACK_TOP - STACK_BAND_SIZE, SMALL_STACK_PAGES),
+    ] {
+        let base = top - (pages * corgos_abi::vm::PAGE_SIZE) as u64;
+        let maps = serialize_linux_maps("/bin/test\nline", &[image], &(base..top));
+        assert_eq!(
+            String::from_utf8(maps).unwrap(),
+            format!("40002000-40004000 r-xp 00002000 00:00 0 /bin/test\\012line\n\
+                     {base:x}-{top:x} rw-p 00000000 00:00 0 [stack]\n")
+        );
+    }
+    assert!(serialize_linux_maps("", &[], &(0..0)).is_empty());
+}
+
+#[test]
+fn guest_wait4_accepts_rusage_and_checks_both_copyouts() {
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut args = [42, 0x100, 0, 0x200, 0, 0];
+        assert_eq!(decode(arch, 7, &mut args), Ok(LinuxSyscall::Wait4));
+        args[2] = 4;
+        assert_eq!(decode(arch, 7, &mut args), Ok(LinuxSyscall::Unknown(7)));
+    }
+    let mut copied = Vec::new();
+    assert!(copy_wait_result(0x100, 0x200, 0x700, 12_345_678_999, |a, bytes| {
+        copied.push((a, bytes.to_vec()));
+        true
+    }));
+    assert_eq!(copied.len(), 2);
+    assert_eq!(copied[0], (0x100, vec![0, 7, 0, 0]));
+    let (addr, ru) = &copied[1];
+    assert_eq!((*addr, ru.len()), (0x200, 144));
+    assert_eq!(ru[..8], 12_i64.to_le_bytes());
+    assert_eq!(ru[8..16], 345_678_i64.to_le_bytes());
+    assert!(ru[16..].iter().all(|&b| b == 0));
+    assert!(copy_wait_result(0, 0, 0, 0, |_, _| panic!("null pointer")));
+    assert!(!copy_wait_result(1, 2, 0, 0, |a, _| a != 1));
+    assert!(!copy_wait_result(0, 2, 0, 0, |a, _| a != 2));
+}
+
+#[test]
+fn freebsd_rfork_rejects_rfspawn_for_libc_vfork_fallback() {
+    use corgos_abi::posix::EINVAL;
+    use corgos_elf_posix::freebsd_abi::decode;
+    const RFSPAWN: u64 = 1 << 31;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut a = [0; 6];
+        for flags in [RFSPAWN, 0xffff_ffff_8000_0000, RFSPAWN | 0x14] {
+            a[0] = flags;
+            assert_eq!(decode(arch, 251, &mut a), Err(EINVAL));
+        }
+        a[0] = 0x14; // RFPROC | RFFDG is a separate, unsupported operation.
+        assert_eq!(decode(arch, 251, &mut a), Ok(LinuxSyscall::Unknown(251)));
+        assert_eq!(decode(arch, 66, &mut a), Ok(LinuxSyscall::Vfork));
+    }
+}
+
+#[test]
+fn freebsd_file_metadata_translates_flags_before_dispatch() {
+    use corgos_abi::posix::{EFAULT, EINVAL, EOPNOTSUPP};
+    use corgos_elf_posix::freebsd_abi::decode;
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let mut a = [0x2000, 1, 0, 0, 0, 0];
+        assert_eq!(decode(arch, 376, &mut a), Ok(LinuxSyscall::Access));
+        a[1] = 8;
+        assert_eq!(decode(arch, 376, &mut a), Err(EINVAL));
+        let mut path = [AT_FDCWD as u64, 0x2000, 0o755, 0, 0, 0];
+        assert_eq!(decode(arch, 490, &mut path), Ok(LinuxSyscall::FchmodAt));
+        path[3] = 0x200;
+        assert_eq!(decode(arch, 490, &mut path), Err(EOPNOTSUPP));
+        path[2] = 0x3000;
+        assert_eq!(decode(arch, 547, &mut path), Ok(LinuxSyscall::UtimensAt));
+        assert_eq!(path[3], u64::from(AT_SYMLINK_NOFOLLOW));
+        assert_eq!(decode(arch, 547, &mut path), Err(EINVAL));
+        path[2] = 1;
+        assert_eq!(decode(arch, 489, &mut path), Ok(LinuxSyscall::FaccessAt));
+        path[1] = 0;
+        path[3] = 0;
+        assert_eq!(decode(arch, 547, &mut path), Err(EFAULT));
+    }
+}
+
+#[test]
+fn file_time_sentinels_are_specific_to_each_guest_abi() {
+    use corgos_abi::posix::{EINVAL, UTIME_NOW_IPC, UTIME_OMIT_IPC};
+    for (abi, other, now) in [
+        (ImageAbi::FreeBsd, ImageAbi::Linux, -1_i64),
+        (ImageAbi::Linux, ImageAbi::FreeBsd, 0x3fff_ffff),
+    ] {
+        let mut times = [0; 32];
+        times[..8].copy_from_slice(&(-1_i64).to_le_bytes());
+        times[8..16].copy_from_slice(&now.to_le_bytes());
+        times[24..].copy_from_slice(&(now - 1).to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Ok((UTIME_NOW_IPC, UTIME_OMIT_IPC)));
+        times[..8].copy_from_slice(&42_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, other), Err(EINVAL));
+        times[8..16].copy_from_slice(&999_999_999_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Ok((42, UTIME_OMIT_IPC)));
+        times[8..16].copy_from_slice(&1_000_000_000_i64.to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Err(EINVAL));
+        times[8..16].fill(0);
+        times[..8].copy_from_slice(&i64::from(UTIME_OMIT_IPC).to_le_bytes());
+        assert_eq!(decode_file_times(&times, abi), Err(EINVAL));
+    }
+}
+
+#[test]
 fn freebsd_numbers_never_fall_through_to_linux() {
     use corgos_elf_posix::freebsd_abi::decode;
     for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
@@ -330,6 +446,25 @@ fn freebsd_numbers_never_fall_through_to_linux() {
         assert_eq!(a[2], 0o2001101);
         a[2] = 0x100;
         assert!(decode(arch, 499, &mut a).is_err());
+    }
+}
+
+#[test]
+fn guest_directory_records_preserve_long_names_and_record_boundaries() {
+    use corgos_abi::posix::PosixDirentLong;
+    let name = "x".repeat(255);
+    let entry = PosixDirentLong::encode(7, 1, &name).unwrap();
+    for (abi, header) in [(ImageAbi::Linux, 19), (ImageAbi::FreeBsd, 24)] {
+        let (wire, count) = directory_records(&[entry, entry], 280, 9, abi);
+        assert_eq!((wire.len(), count), (280, 1));
+        assert_eq!(&wire[8..16], &10_u64.to_le_bytes());
+        assert_eq!(&wire[16..18], &280_u16.to_le_bytes());
+        if abi == ImageAbi::FreeBsd {
+            assert_eq!(&wire[20..22], &255_u16.to_le_bytes());
+        }
+        assert_eq!(&wire[header..header + name.len()], name.as_bytes());
+        assert_eq!(wire[header + name.len()], 0);
+        assert_eq!(directory_records(&[entry], 279, 9, abi).1, 0);
     }
 }
 

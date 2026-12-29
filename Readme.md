@@ -6,9 +6,9 @@ Security starts with a separate address space for each process. The microkernel 
 
 As host root, you can [sample kernel and user call stacks](#debugging-and-profiling) with `perf stacks` and capture packets with `tcpdump`. When a process crashes, look for an ELF64 core dump in `/var/cores`. After a warm reboot, check `/proc/last_crash` for the latest available crash report. On a fatal error, CorgOS can also save the reboot reason, uptime and system counters in UEFI NVRAM for the next boot.
 
-![CorgOS tmux on a Dell XPS 13 9370 with a Linux clone, btop, perf stacks and Sniff reading LKML](docs/screenshots/tmux.webp)
+![Six tmux panes on a Dell XPS 13 9370 showing Corgit, btop with wlan0, perf stacks, Linux and FreeBSD kernel builds in separate jails, and Sniff reading LKML](docs/screenshots/tmux.webp)
 
-Captured over SSH on a Dell XPS 13 9370. In one [tmux session](#terminal-sessions), Corgit indexes a shallow Linux clone as it arrives from GitHub, `btop` tracks the load, `perf stacks` samples the running system and Sniff displays the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/).
+Captured over SSH on a Dell XPS 13 9370 running CorgOS 0.2.9. In the bottom row of this [tmux session](#terminal-sessions), GCC builds Linux and Clang builds FreeBSD in [separate jails](docs/jails.md), alongside Sniff reading the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/). Above them, Corgit indexes a shallow Linux clone from GitHub, `btop` shows traffic on `wlan0` and `perf stacks` shows a sample of the running system.
 
 <details>
 <summary>Video calls, desktop, hardware, console and game screenshots</summary>
