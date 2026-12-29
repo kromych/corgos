@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use corgos_abi::{
     bt_usb as usb,
     cap::{CapId, CAP_SELF_ASPACE},
@@ -71,7 +71,9 @@ fn call(msg: IpcMsg) -> Result<IpcMsg, i32> {
             -EIO
         });
     }
-    if reply.words[1] == 0 || (msg.tag != usb::ATTACH && reply.words[1] != msg.words[0]) {
+    if msg.tag != usb::CONTROLLERS
+        && (reply.words[1] == 0 || (msg.tag != usb::ATTACH && reply.words[1] != msg.words[0]))
+    {
         return Err(-EIO);
     }
     Ok(reply)
@@ -83,18 +85,54 @@ struct Usb {
 }
 
 impl Transport for Usb {
-    fn attach(&mut self, vid: u16, pid: u16) -> Result<(), i32> {
+    fn controllers(&self) -> Result<(Vec<usb::Controller>, bool), i32> {
+        if !self.present {
+            return Ok((Vec::new(), false));
+        }
+        // The inventory must not touch the active lease's transfer page.
+        let page = Page::new()?;
+        let reply = call(usb::controllers(page.cap))?;
+        let [_, count, truncated, a, b, c] = reply.words;
+        let count = count as usize;
+        if count > usb::MAX_CONTROLLERS
+            || truncated > 1
+            || (truncated != 0 && count != usb::MAX_CONTROLLERS)
+            || [a, b, c] != [0; 3]
+        {
+            return Err(-EIO);
+        }
+        let mut bytes = vec![0; count * usb::RECORD_BYTES];
+        // SAFETY: the synchronous inventory request completed. The count
+        // is bounded by a single mapped page and the Vec has exactly len bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(page.va as *const u8, bytes.as_mut_ptr(), bytes.len())
+        }
+        let mut rows = Vec::with_capacity(count);
+        for record in bytes.as_chunks::<{ usb::RECORD_BYTES }>().0 {
+            let row = usb::Controller::decode(record).ok_or(-EIO)?;
+            rows.push(row);
+        }
+        Ok((rows, truncated != 0))
+    }
+
+    fn attach(&mut self, vid: u16, pid: u16, id: u64) -> Result<u64, i32> {
         if !self.present {
             return Err(-ENODEV);
         }
         let page = Page::new()?;
-        let reply = call(usb::attach(vid, pid))?;
-        if reply.words[2] != vid as u64 || reply.words[3] != pid as u64 {
+        let reply = call(usb::attach_at(vid, pid, id))?;
+        let selected = reply.words[4];
+        if reply.words[2] != vid as u64
+            || reply.words[3] != pid as u64
+            || selected == 0
+            || (id != 0 && selected != id)
+            || reply.words[5] != 0
+        {
             let _ = call(usb::detach(reply.words[1]));
             return Err(-EIO);
         }
         self.lease = Some((reply.words[1], page));
-        Ok(())
+        Ok(selected)
     }
 
     fn detach(&mut self) -> Result<(), i32> {

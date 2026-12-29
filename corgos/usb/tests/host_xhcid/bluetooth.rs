@@ -6,19 +6,22 @@
 mod bluetooth;
 #[path = "../../../user/servers/src/bin/xhcid/bt_io.rs"]
 mod bt_io;
+#[path = "bluetooth_multiple.rs"]
+mod multiple;
 use super::events;
 
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb};
 use corgos_abi::{
     bt_usb as wire,
     ipc::IpcMsg,
-    posix::{EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT},
+    posix::{EAGAIN, EBUSY, EEXIST, EINVAL, EIO, ENODEV, ETIMEDOUT},
 };
 use corgos_usb::{
     bt_hci::{classify, Ports},
     descriptors::UsbDeviceDescriptor,
     xhci_hcd::{
-        DmaArena, XhciController, XhciEvent, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, PAGE_TRBS,
+        DmaArena, SlotTopology, XhciController, XhciEvent, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS,
+        PAGE_TRBS,
     },
 };
 use std::collections::VecDeque;
@@ -65,6 +68,7 @@ mod sys {
 
 const X1: (u16, u16) = (0x8087, 0x0a2b);
 const DELL: (u16, u16) = (0x0489, 0xe0a2);
+const DONGLE: (u16, u16) = (0x1234, 0xabcd);
 const RESET: &[u8] = &[3, 12, 0];
 const ACL: &[u8] = &[1, 32, 2, 0, 0xaa, 0xbb];
 
@@ -158,17 +162,19 @@ struct Device {
     vid: u16,
     pid: u16,
     bt_ports: Option<Ports>,
+    bt_id: u64,
 }
 
 struct XhciHost {
     online: bool,
+    disconnected: Option<u8>,
     bus_num: u8,
     hotplug_follow_up: bool,
     hc: XhciController<MockXhciMmio>,
     arena: DmaArena,
     devices: Vec<Device>,
     pending: VecDeque<XhciEvent>,
-    bluetooth: Option<bluetooth::Link>,
+    bluetooth: Vec<bluetooth::Link>,
     control_pages: events::ControlPages,
     fail_cmd: bool,
     serial: u64,
@@ -177,50 +183,66 @@ struct XhciHost {
 
 impl XhciHost {
     fn new(backing: &mut [u8], id: (u16, u16)) -> Self {
+        Self::new_at(backing, id, SlotTopology::root(1, 1))
+    }
+    fn new_at(backing: &mut [u8], id: (u16, u16), topo: SlotTopology) -> Self {
         sys::TIME.set(1);
         sys::DELETED.set(0);
         let mut arena = make_arena(backing, 64);
-        let mut hc =
-            XhciController::init(MockXhciMmio::new(id == X1, 0, 4), &mut arena, |_| {}).unwrap();
-        hc.submit_address_device(1, 1, 1, &mut arena).unwrap();
-        let (dev, raw) = descriptors(id);
-        let bt_ports = classify(&dev, &raw, 1);
-        assert!(bt_ports.is_some());
-        let mut control_pages = events::ControlPages::default();
-        control_pages.get(1, &mut arena).unwrap();
-        Self {
+        let hc =
+            XhciController::init(MockXhciMmio::new(id == X1, 0, 8), &mut arena, |_| {}).unwrap();
+        let mut host = Self {
             online: true,
+            disconnected: None,
             bus_num: 1,
             hotplug_follow_up: false,
             hc,
             arena,
-            devices: vec![Device {
-                slot_id: 1,
-                vid: id.0,
-                pid: id.1,
-                bt_ports,
-            }],
+            devices: Vec::new(),
             pending: VecDeque::new(),
-            bluetooth: None,
-            control_pages,
+            bluetooth: Vec::new(),
+            control_pages: events::ControlPages::default(),
             fail_cmd: false,
             serial: 0,
             page: [0; 4096],
-        }
+        };
+        host.add(id, topo);
+        host
+    }
+    fn add(&mut self, id: (u16, u16), topo: SlotTopology) {
+        let slot = self.devices.len() as u8 + 1;
+        self.hc
+            .submit_address_device_topo(slot, topo, &mut self.arena)
+            .unwrap();
+        self.control_pages.get(slot, &mut self.arena).unwrap();
+        let (dev, raw) = descriptors(id);
+        let bt_ports = classify(&dev, &raw, topo.speed);
+        assert!(bt_ports.is_some());
+        self.devices.push(Device {
+            slot_id: slot,
+            vid: id.0,
+            pid: id.1,
+            bt_ports,
+            bt_id: 0,
+        });
     }
     fn check_slot_port(&self, slot: u8) -> Result<(), i32> {
-        if slot == 1 && self.online {
+        if self.online && self.disconnected != Some(slot) && self.hc.slots[slot as usize].active {
             Ok(())
         } else {
             Err(-ENODEV)
         }
     }
-    fn wait_cmd(&self, _: u64, ms: u64) -> Result<(u8, u8), i32> {
+    fn wait_cmd(&self, pa: u64, ms: u64) -> Result<(u8, u8), i32> {
         assert!(ms <= 100);
         if self.fail_cmd {
             Err(-ETIMEDOUT)
         } else {
-            Ok((1, CC_SUCCESS))
+            let base = self.hc.cmd_ring.pa;
+            assert!((base..=base + 4096 - 16).contains(&pa) && pa.is_multiple_of(16));
+            // SAFETY: The checked TRB lies in the mock's identity-mapped command ring.
+            let command = unsafe { std::ptr::read_volatile(pa as *const Trb) };
+            Ok(((command.control >> 24) as u8, CC_SUCCESS))
         }
     }
     fn call(&mut self, request: IpcMsg) -> IpcMsg {
@@ -246,7 +268,14 @@ impl XhciHost {
         let reply = self.call(wire::attach(d.vid, d.pid));
         assert_eq!(
             reply.words,
-            [0, self.serial, d.vid.into(), d.pid.into(), 1, 1]
+            [
+                0,
+                self.serial,
+                d.vid.into(),
+                d.pid.into(),
+                self.devices[0].bt_id,
+                0
+            ]
         );
         assert_ne!(self.serial, 0);
         self.serial
@@ -255,7 +284,10 @@ impl XhciHost {
         bluetooth::advance(std::slice::from_mut(self)).unwrap_or(0)
     }
     fn trb(&self, dci: u8, back: usize) -> (u64, Trb) {
-        let ring = self.hc.slots[1].rings[dci as usize].unwrap();
+        self.trb_for(1, dci, back)
+    }
+    fn trb_for(&self, slot: u8, dci: u8, back: usize) -> (u64, Trb) {
+        let ring = self.hc.slots[slot as usize].rings[dci as usize].unwrap();
         let idx = (ring.enq + PAGE_TRBS - 2 - back) % (PAGE_TRBS - 1);
         // SAFETY: idx addresses a data TRB in a live mock ring. The aligned
         // backing outlives the host and the mock has no concurrent DMA.
@@ -263,23 +295,30 @@ impl XhciHost {
         (ring.pa + 16 * idx as u64, trb)
     }
     fn completion(&mut self, dci: u8, cc: u8, residual: u32) {
+        self.complete_for(1, dci, cc, residual);
+    }
+    fn complete_for(&mut self, slot: u8, dci: u8, cc: u8, residual: u32) {
         let event = XhciEvent::Transfer {
-            slot_id: 1,
+            slot_id: slot,
             dci,
             cc,
-            trb_pa: self.trb(dci, 0).0,
+            trb_pa: self.trb_for(slot, dci, 0).0,
             residual,
         };
         events::queue_event(&mut self.pending, &mut 0, event);
     }
     fn input(&mut self, dci: u8, bytes: &[u8]) {
-        let (_, trb) = self.trb(dci, 0);
+        self.input_for(1, dci, bytes);
+    }
+    fn input_for(&mut self, slot: u8, dci: u8, bytes: &[u8]) {
+        let (_, trb) = self.trb_for(slot, dci, 0);
         let size = trb.status & 0x1ffff;
         assert!(bytes.len() <= size as usize && size <= 1024);
         // SAFETY: make_arena uses the mapped host address as the simulated PA.
         // The TRB still owns its IN region and the payload fits its recorded size.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), trb.param as *mut u8, bytes.len()) };
-        self.completion(
+        self.complete_for(
+            slot,
             dci,
             if bytes.len() == size as usize {
                 CC_SUCCESS
@@ -291,9 +330,169 @@ impl XhciHost {
     }
 }
 
+fn request(
+    hosts: &mut [XhciHost],
+    serial: &mut u64,
+    msg: IpcMsg,
+) -> (IpcMsg, Vec<wire::Controller>) {
+    let mut page = [0u8; 4096];
+    let listing = msg.tag == wire::CONTROLLERS;
+    let before = sys::DELETED.get();
+    sys::IPC.set(Some(msg));
+    let rescan = bluetooth::dispatch(hosts, page.as_mut_ptr() as u64, serial);
+    assert_eq!(rescan, !listing);
+    assert_eq!(sys::DELETED.get() - before, msg.cap_count as usize);
+    let reply = sys::IPC.take().unwrap();
+    let mut rows = Vec::new();
+    if listing {
+        assert_eq!(reply.words[0], 0);
+        let used = reply.words[1] as usize * wire::RECORD_BYTES;
+        for record in page[..used].as_chunks::<{ wire::RECORD_BYTES }>().0 {
+            rows.push(wire::Controller::decode(record).unwrap());
+        }
+    }
+    (reply, rows)
+}
+
+#[test]
+fn mixed_inventory_filters_incompatible_functions_without_touching_rings() {
+    let mut a = alloc_aligned_dma_backing(64);
+    let mut b = alloc_aligned_dma_backing(64);
+    let mut c = alloc_aligned_dma_backing(64);
+    let mut hosts = [
+        XhciHost::new(&mut a, X1),
+        XhciHost::new(&mut b, DONGLE),
+        XhciHost::new(&mut c, DONGLE),
+    ];
+    hosts[1].bus_num = 2;
+    hosts[1].hc.slots[1].topo.route_string = 0x53;
+    hosts[2].bus_num = 3;
+    // Same IDs and endpoint sizes, but a non-HCI interface on the third host.
+    let (device, mut raw) = descriptors(DONGLE);
+    raw[14] = 0xff;
+    hosts[2].devices[0].bt_ports = classify(&device, &raw, 1);
+    assert!(hosts[2].devices[0].bt_ports.is_none());
+    // Even a stale cached ID cannot override descriptor classification.
+    hosts[2].devices[0].bt_id = 987;
+    let pages = hosts.each_ref().map(|h| h.arena.used_pages());
+    let heads = |h: &XhciHost| (h.hc.cmd_ring.enq, h.hc.slots[1].rings[1].unwrap().enq);
+    let rings = hosts.each_ref().map(heads);
+    let mut serial = 0;
+    let list = wire::controllers(9);
+    let (_, rows) = request(&mut hosts, &mut serial, list);
+    assert_eq!(rows.len(), 2);
+    let internal = rows[0];
+    let external = rows[1];
+    assert_eq!((internal.vid, internal.pid, internal.bus), (X1.0, X1.1, 1));
+    assert_eq!(
+        (external.vid, external.pid, external.bus),
+        (DONGLE.0, DONGLE.1, 2)
+    );
+    assert_eq!((external.slot, external.port, external.route), (1, 1, 0x53));
+    assert_eq!(request(&mut hosts, &mut serial, list).1, rows);
+    let stale = wire::attach_at(DONGLE.0, DONGLE.1, internal.id);
+    assert_eq!(
+        request(&mut hosts, &mut serial, stale).0.words[0] as i32,
+        -ENODEV
+    );
+    let invalid = wire::attach_at(DONGLE.0, DONGLE.1, 987);
+    assert_eq!(
+        request(&mut hosts, &mut serial, invalid).0.words[0] as i32,
+        -ENODEV
+    );
+    assert_eq!(hosts.each_ref().map(heads), rings);
+    assert!(hosts
+        .iter()
+        .all(|h| h.bluetooth.is_empty() && !h.hotplug_follow_up));
+    assert_eq!(hosts.each_ref().map(|h| h.arena.used_pages()), pages);
+    let req = wire::attach(DONGLE.0, DONGLE.1);
+    let attached = request(&mut hosts, &mut serial, req).0;
+    assert_eq!((attached.words[0], attached.words[4]), (0, external.id));
+    assert!(hosts[0].bluetooth.is_empty() && hosts[2].bluetooth.is_empty());
+    assert_eq!(hosts[1].bluetooth.len(), 1);
+    assert_eq!(request(&mut hosts, &mut serial, list).1, rows);
+    assert_eq!(
+        request(&mut hosts, &mut serial, wire::detach(attached.words[1]))
+            .0
+            .words[0],
+        0
+    );
+    assert_eq!(hosts.each_ref().map(|h| h.arena.used_pages()), pages);
+    hosts[1].online = false;
+    assert_eq!(request(&mut hosts, &mut serial, list).1, [internal]);
+    assert_eq!(
+        request(&mut hosts, &mut serial, req).0.words[0] as i32,
+        -ENODEV
+    );
+    let by_id = wire::attach_at(DONGLE.0, DONGLE.1, external.id);
+    assert_eq!(
+        request(&mut hosts, &mut serial, by_id).0.words[0] as i32,
+        -ENODEV
+    );
+}
+
+#[test]
+fn identical_adapters_require_an_exact_current_id_and_do_not_switch_automatically() {
+    let mut a = alloc_aligned_dma_backing(64);
+    let mut b = alloc_aligned_dma_backing(64);
+    let mut hosts = [XhciHost::new(&mut a, DONGLE), XhciHost::new(&mut b, DONGLE)];
+    hosts[1].bus_num = 2;
+    let mut serial = 0;
+    let list = wire::controllers(9);
+    let rows = request(&mut hosts, &mut serial, list).1;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    let unknown = wire::attach(DONGLE.0, DONGLE.1);
+    assert_eq!(
+        request(&mut hosts, &mut serial, unknown).0.words[0] as i32,
+        -EEXIST
+    );
+    assert!(hosts.iter().all(|h| h.bluetooth.is_empty()));
+    let attach = |i: usize| wire::attach_at(DONGLE.0, DONGLE.1, rows[i].id);
+    let leased = request(&mut hosts, &mut serial, attach(1)).0;
+    assert_eq!((leased.words[0], leased.words[4]), (0, rows[1].id));
+    assert!(hosts[0].bluetooth.is_empty());
+    // A lease on one matching adapter never makes the other implicit.
+    assert_eq!(
+        request(&mut hosts, &mut serial, unknown).0.words[0] as i32,
+        -EEXIST
+    );
+    assert_eq!(
+        request(&mut hosts, &mut serial, attach(1)).0.words[0] as i32,
+        -EBUSY
+    );
+    assert_eq!(
+        request(&mut hosts, &mut serial, wire::detach(leased.words[1]))
+            .0
+            .words[0],
+        0
+    );
+    assert_eq!(request(&mut hosts, &mut serial, list).1, rows);
+    hosts[1].disconnected = Some(1);
+    assert_eq!(
+        request(&mut hosts, &mut serial, attach(1)).0.words[0] as i32,
+        -ENODEV
+    );
+    assert!(hosts[0].bluetooth.is_empty());
+    let another = request(&mut hosts, &mut serial, attach(0)).0;
+    assert_eq!((another.words[0], another.words[4]), (0, rows[0].id));
+    assert_eq!(
+        request(&mut hosts, &mut serial, wire::detach(leased.words[1]))
+            .0
+            .words[0] as i32,
+        -ENODEV
+    );
+    assert_eq!(
+        request(&mut hosts, &mut serial, wire::detach(another.words[1]))
+            .0
+            .words[0],
+        0
+    );
+}
+
 #[test]
 fn shared_rings_handle_hci_frames_short_transfers_and_busy_pipes() {
-    for id in [X1, DELL] {
+    for id in [X1, DELL, DONGLE] {
         let mut backing = alloc_aligned_dma_backing(64);
         let mut h = XhciHost::new(&mut backing, id);
         let baseline = h.arena.used_pages();
@@ -308,7 +507,7 @@ fn shared_rings_handle_hci_frames_short_transfers_and_busy_pipes() {
         assert_eq!(h.status(command), -EINVAL);
         h.page[..3].copy_from_slice(RESET);
         assert_eq!(h.status(command), 0);
-        assert!(h.bluetooth.as_ref().unwrap().owns_ep0(1));
+        assert!(h.bluetooth[0].owns_ep0(1));
         assert_eq!(h.trb(1, 2).1.param, (3 << 48) | 0x20);
         assert_eq!(h.status(command), -EBUSY);
         assert_eq!(h.status(wire::detach(generation)), -EBUSY);
@@ -366,20 +565,33 @@ fn stale_generation_rejected_after_100_simulated_replacements() {
     let mut backing = alloc_aligned_dma_backing(64);
     let mut h = XhciHost::new(&mut backing, X1);
     let baseline = h.arena.used_pages();
+    let descriptor = h.devices[0];
     let mut old = 0;
     for _ in 0..100 {
+        let inventory = h.call(wire::controllers(9));
+        assert_eq!(inventory.words[..3], [0, 1, 0]);
+        let id = wire::Controller::decode(&h.page[..wire::RECORD_BYTES])
+            .unwrap()
+            .id;
+        assert!(id > old);
         let generation = h.attach();
         assert!(generation > old);
         if old != 0 {
             assert_eq!(h.status(wire::detach(old)), -ENODEV);
         }
         let page_count = h.arena.used_pages();
-        bluetooth::retire(&mut h, 1);
+        h.disconnected = Some(1);
+        assert_eq!(h.call(wire::controllers(9)).words, [0; 6]);
+        assert_eq!(h.advance(), 0);
         assert_eq!(h.status(wire::recv(generation, 9)), -ENODEV);
         assert_eq!(h.arena.used_pages(), page_count);
+        assert_eq!(h.devices[0].bt_id, 0);
         bluetooth::disabled(&mut h, 1);
         h.hc.reclaim_slot_dma(1, &mut h.arena);
         h.hc.submit_address_device(1, 1, 1, &mut h.arena).unwrap();
+        h.devices[0] = descriptor;
+        h.disconnected = None;
+        assert_eq!(h.status(wire::attach_at(X1.0, X1.1, id)), -ENODEV);
         assert_eq!(h.arena.used_pages(), baseline);
         old = generation;
     }
@@ -470,7 +682,7 @@ fn no_fallback_on_ambiguous_adapters_timeout_or_failed_drop() {
     let mut h = XhciHost::new(&mut backing, DELL);
     let attach = wire::attach(DELL.0, DELL.1);
     h.devices.push(h.devices[0]);
-    assert_eq!(h.status(attach), -EBUSY);
+    assert_eq!(h.status(attach), -EEXIST);
     h.devices.pop();
     assert_eq!(h.status(wire::attach(X1.0, X1.1)), -ENODEV);
     let base = h.arena.used_pages();

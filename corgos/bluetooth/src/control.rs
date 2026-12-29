@@ -3,7 +3,7 @@
 use crate::{Address, Error, Event, GattEvent, Host, State, Subscription, Tx};
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
-use corgos_abi::{bt_control as ctl, ipc::IpcMsg, posix::*};
+use corgos_abi::{bt_control as ctl, bt_usb, ipc::IpcMsg, posix::*};
 
 pub enum Rx {
     Event(Vec<u8>),
@@ -11,7 +11,10 @@ pub enum Rx {
 }
 
 pub trait Transport {
-    fn attach(&mut self, vid: u16, pid: u16) -> Result<(), i32>;
+    /// Cached descriptors only. The boolean signals a bounded, truncated list.
+    fn controllers(&self) -> Result<(Vec<bt_usb::Controller>, bool), i32>;
+    /// Return the physical enumeration ID actually leased, never a fallback.
+    fn attach(&mut self, vid: u16, pid: u16, id: u64) -> Result<u64, i32>;
     fn detach(&mut self) -> Result<(), i32>;
     /// EBUSY and EAGAIN are safe only for packets never submitted.
     fn send(&mut self, packet: &Tx) -> Result<(), i32>;
@@ -20,6 +23,7 @@ pub trait Transport {
 
 struct Adapter {
     generation: u64,
+    id: u64,
     vid: u16,
     pid: u16,
 }
@@ -129,11 +133,15 @@ impl<T: Transport> Control<T> {
             .map_or(interval, |d| d.saturating_sub(now).clamp(1, interval))
     }
 
-    fn attach(&mut self, now: u64, vid: u16, pid: u16) -> Result<(), i32> {
+    fn attach(&mut self, now: u64, vid: u16, pid: u16, id: u64) -> Result<(), i32> {
         if self.adapter.is_some() {
             return Err(-EBUSY);
         }
-        self.usb.attach(vid, pid)?;
+        let selected = self.usb.attach(vid, pid, id)?;
+        if selected == 0 || (id != 0 && selected != id) {
+            let _ = self.usb.detach();
+            return Err(-EIO);
+        }
         let generation = match self.host.attach(now) {
             Ok(id) => id,
             Err(e) => {
@@ -143,6 +151,7 @@ impl<T: Transport> Control<T> {
         };
         self.adapter = Some(Adapter {
             generation,
+            id: selected,
             vid,
             pid,
         });
@@ -167,10 +176,16 @@ impl<T: Transport> Control<T> {
         if self.host.state() != State::Ready {
             return Err(-EBUSY);
         }
-        self.usb.detach()?;
+        let released = self.usb.detach();
+        if released == Err(-EBUSY) {
+            return released;
+        }
         self.forget_transport();
-        self.last.clear();
-        Ok(())
+        self.last = match released {
+            Ok(()) => String::new(),
+            Err(err) => format!("USB release error {err}"),
+        };
+        released
     }
 
     fn drain(&mut self) {
@@ -327,6 +342,7 @@ impl<T: Transport> Control<T> {
                     c.hci_version, c.revision, c.manufacturer, c.subversion
                 );
             }
+            let _ = write!(out, " ID {}", a.id);
             if let Some(peer) = self.host.peer() {
                 out.push('\n');
                 address(&mut out, peer);
@@ -337,6 +353,37 @@ impl<T: Transport> Control<T> {
             let _ = write!(out, "\nlast event {}", self.last);
         }
         out
+    }
+
+    fn controllers(&self) -> Result<String, i32> {
+        let (rows, truncated) = self.usb.controllers()?;
+        if rows.len() > bt_usb::MAX_CONTROLLERS {
+            return Err(-EIO);
+        }
+        if rows.is_empty() {
+            return Ok("no compatible USB Bluetooth controllers".into());
+        }
+        let mut out = String::new();
+        for row in rows {
+            let _ = write!(
+                out,
+                "ID {} {:04x}:{:04x} bus {} slot {} port {}",
+                row.id, row.vid, row.pid, row.bus, row.slot, row.port,
+            );
+            let mut route = row.route;
+            while route != 0 {
+                let _ = write!(out, ".{}", route & 15);
+                route >>= 4;
+            }
+            if self.adapter.as_ref().is_some_and(|a| a.id == row.id) {
+                out.push_str(" [attached]");
+            }
+            out.push('\n');
+        }
+        if truncated {
+            out.push_str("controller list truncated");
+        }
+        Ok(out)
     }
 
     fn devices(&self) -> String {
@@ -375,8 +422,9 @@ impl<T: Transport> Control<T> {
                 return Ok("bluetoothd selftest passed (software controller)".into());
             }
             ctl::STATUS => return Ok(self.status()),
+            ctl::CONTROLLERS => return self.controllers(),
             _ if self.cleanup.is_some() => return Err(-EBUSY),
-            ctl::ATTACH => self.attach(now, a as u16, b as u16)?,
+            ctl::ATTACH => self.attach(now, a as u16, b as u16, c)?,
             ctl::DETACH => self.detach()?,
             _ if self.adapter.is_none() => return Err(-ENODEV),
             ctl::DEVICES => return Ok(self.devices()),

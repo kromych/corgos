@@ -23,6 +23,7 @@ pub const SUBSCRIBE: u64 = 13;
 pub const RESULT: u64 = 14;
 pub const MORE: u64 = 15;
 pub const SELFTEST: u64 = 16;
+pub const CONTROLLERS: u64 = 17;
 pub const CHUNK: usize = 24;
 pub const MAX_RESPONSE: usize = 8192;
 
@@ -40,8 +41,11 @@ pub fn validate(message: &IpcMsg) -> Result<(), i32> {
         return Err(-EINVAL);
     }
     let valid = match op {
-        STATUS | DETACH | CANCEL | DEVICES | DISCONNECT | RESULT | SELFTEST => [a, b, c] == [0; 3],
-        ATTACH => (1..=65535).contains(&a) && (1..=65535).contains(&b) && c == 0,
+        STATUS | DETACH | CANCEL | DEVICES | DISCONNECT | RESULT | SELFTEST | CONTROLLERS => {
+            [a, b, c] == [0; 3]
+        }
+        // c is the exact enumeration ID, or zero for an unambiguous VID/PID.
+        ATTACH => (1..=65535).contains(&a) && (1..=65535).contains(&b),
         SCAN => (1..=60).contains(&a) && b == 0 && c == 0,
         CONNECT => (1..0xffff_ffff_ffff).contains(&a) && b <= 1 && c == 0,
         SERVICES | CHARACTERISTICS | DESCRIPTORS => {
@@ -88,6 +92,8 @@ mod tests {
     #[test]
     fn commands_are_exact_and_pages_expire() {
         for m in [
+            request(CONTROLLERS, 0, 0, 0),
+            request(ATTACH, 0x1234, 0xabcd, 123),
             request(ATTACH, 0x8087, 0x0a2b, 0),
             request(SCAN, 60, 0, 0),
             request(CONNECT, 0x0123456789ab, 1, 0),
@@ -100,6 +106,7 @@ mod tests {
             assert_eq!(validate(&dirty), Err(-EINVAL));
         }
         for m in [
+            request(CONTROLLERS, 0, 0, 1),
             request(ATTACH, 0, 1, 0),
             request(SCAN, 61, 0, 0),
             request(READ, 65536, 0, 0),

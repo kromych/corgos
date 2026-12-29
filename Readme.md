@@ -301,7 +301,7 @@ On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
-Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Host root controls attachment, scanning, connections and GATT queries. See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
+Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Run `sudo btctl controllers` to [list compatible built-in controllers and USB dongles](docs/bluetooth_usb.md#selecting-a-controller) without starting a scan. Host root controls attachment, scanning, connections and GATT queries. See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
 
 The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
 

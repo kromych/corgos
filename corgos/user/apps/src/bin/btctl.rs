@@ -25,13 +25,15 @@ fn selftest() -> i32 {
 }
 
 fn usage() {
-    pprintln!("Usage: btctl selftest | status | daemon-selftest | attach VID PID | detach");
+    pprintln!("Usage: btctl selftest | status | daemon-selftest | controllers");
+    pprintln!("       btctl attach VID PID [ID] | detach");
     pprintln!("       btctl scan [1..60 seconds] | devices | cancel");
     pprintln!("       btctl connect AA:BB:CC:DD:EE:FF [public|random] | disconnect");
     pprintln!("       btctl services [START END] | characteristics START END");
     pprintln!("       btctl descriptors START END | read HANDLE | result");
     pprintln!("       btctl subscribe VALUE CCCD notify|indicate|off");
-    pprintln!("VID and PID are hexadecimal. Handles are decimal or 0x-prefixed.");
+    pprintln!("VID and PID are hexadecimal. Use the decimal ID from btctl controllers.");
+    pprintln!("Listing is passive. Attach initializes one controller. Handles are decimal or 0x-prefixed.");
     pprintln!("Radio controls require host root. Pairing and trusted input are unavailable.");
 }
 
@@ -69,7 +71,12 @@ fn parse(args: &[String]) -> Option<IpcMsg> {
     let (op, a, b, c) = match (name.as_str(), rest) {
         ("status", []) => (ctl::STATUS, 0, 0, 0),
         ("daemon-selftest", []) => (ctl::SELFTEST, 0, 0, 0),
+        ("controllers", []) => (ctl::CONTROLLERS, 0, 0, 0),
         ("attach", [vid, pid]) => (ctl::ATTACH, hex(vid)?, hex(pid)?, 0),
+        ("attach", [vid, pid, id]) if id.bytes().all(|b| b.is_ascii_digit()) => {
+            let id = id.parse::<u64>().ok().filter(|n| *n != 0)?;
+            (ctl::ATTACH, hex(vid)?, hex(pid)?, id)
+        }
         ("detach", []) => (ctl::DETACH, 0, 0, 0),
         ("scan", []) => (ctl::SCAN, 10, 0, 0),
         ("scan", [seconds]) => (ctl::SCAN, seconds.parse().ok()?, 0, 0),
@@ -172,6 +179,9 @@ fn run(args: &[String]) -> i32 {
             let why = match e.saturating_neg() {
                 EACCES | EPERM => "host root required",
                 ENODEV => "no matching adapter or Bluetooth service",
+                EEXIST => {
+                    "multiple matching adapters. Run btctl controllers, then attach VID PID ID"
+                }
                 EBUSY => "busy. Check status and cancel or disconnect before detaching",
                 EAGAIN => "response expired. Repeat the query",
                 ETIMEDOUT => "service timed out",
