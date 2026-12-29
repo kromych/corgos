@@ -8,6 +8,7 @@ use corgos_abi::input::InputEvent;
 use corgos_usb::hid::{HidKbdState, HidMouseLayout};
 
 mod map;
+pub mod remote;
 #[cfg(test)]
 mod tests;
 
