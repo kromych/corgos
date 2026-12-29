@@ -43,8 +43,20 @@ pub const EVENT: u64 = 4;
 pub const ACL: u64 = 2;
 pub const MAX_COMMAND: usize = 3 + 255;
 pub const MAX_ACL: usize = 4 + 1024;
-pub const MAX_FRAGMENT: usize = 1024;
+/// Each private IN staging region must accommodate the ACL header too.
+pub const MAX_FRAGMENT: usize = MAX_ACL;
 pub const IDLE_NS: u64 = 30_000_000_000;
+
+/// Validate a received transfer before copying from the shared IPC page.
+/// A high-speed interrupt endpoint can advertise up to 1024 bytes.
+pub fn recv_length(kind: u64, len: u64) -> Option<usize> {
+    let limit = match kind {
+        EVENT => 1024,
+        ACL => MAX_ACL,
+        _ => return None,
+    };
+    (1..=limit as u64).contains(&len).then_some(len as usize)
+}
 
 /// A single inventory reply fits one page and its text fits btctl's snapshot.
 pub const MAX_CONTROLLERS: usize = 96;
@@ -196,6 +208,18 @@ pub fn validate(msg: &IpcMsg) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_limits_include_the_acl_header_only_on_bulk() {
+        for (kind, limit) in [(EVENT, 1024), (ACL, 1028)] {
+            assert_eq!(recv_length(kind, 0), None);
+            assert_eq!(recv_length(kind, 1), Some(1));
+            assert_eq!(recv_length(kind, limit), Some(limit as usize));
+            assert_eq!(recv_length(kind, limit + 1), None);
+            assert_eq!(recv_length(kind, u64::MAX), None);
+        }
+        assert_eq!(recv_length(0, 1), None);
+    }
 
     #[test]
     fn static_address_requires_two_high_bits_and_mixed_low_bits() {

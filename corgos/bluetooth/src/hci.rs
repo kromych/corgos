@@ -23,9 +23,14 @@ const DISCONNECT: u16 = 0x0406;
 
 pub(super) struct Command {
     pub(super) opcode: u16,
-    pub sent: bool,
-    pub bytes: Vec<u8>,
+    pub queued: Option<Tx>,
     pub due: u64,
+}
+
+impl Command {
+    pub(super) fn sent(&self) -> bool {
+        self.queued.is_none()
+    }
 }
 
 impl Host {
@@ -36,8 +41,7 @@ impl Host {
         bytes.extend_from_slice(params);
         self.command = Some(Command {
             opcode,
-            sent: false,
-            bytes,
+            queued: Some(Tx::Command(bytes)),
             due: now.saturating_add(COMMAND_MS),
         });
     }
@@ -83,7 +87,7 @@ impl Host {
             _ => return Err(Error::Busy),
         };
         self.procedure_due = None;
-        if self.command.as_ref().is_some_and(|cmd| !cmd.sent) {
+        if self.command.as_ref().is_some_and(|cmd| !cmd.sent()) {
             self.command = None;
             self.state = State::Ready;
             return self.emit(if connecting {
@@ -162,7 +166,11 @@ impl Host {
                 self.procedure_due = None;
                 self.link = acl::Link::default();
                 self.att = gatt::Client::default();
-                if !self.command.as_ref().is_some_and(|cmd| cmd.sent) {
+                if self.command.as_ref().is_some_and(|cmd| cmd.sent()) {
+                    // Retire the peer now. Only the command slot and its
+                    // deadline survive until the outstanding reply arrives.
+                    self.state = State::Disconnecting;
+                } else {
                     self.command = None;
                     self.state = State::Ready;
                 }
@@ -189,7 +197,7 @@ impl Host {
         if !self
             .command
             .as_ref()
-            .is_some_and(|cmd| cmd.sent && op == cmd.opcode)
+            .is_some_and(|cmd| cmd.sent() && op == cmd.opcode)
         {
             return Ok(());
         }
@@ -228,10 +236,6 @@ impl Host {
             return self.advertising_complete(now, op, status);
         }
         if matches!(op, pairing::ENABLE | pairing::REPLY | pairing::NEGATIVE) {
-            if self.handle.is_none() {
-                self.state = State::Ready;
-                return Ok(());
-            }
             if status != 0 {
                 return Err(Error::Controller(status));
             }
@@ -368,7 +372,7 @@ impl Host {
         }
         let cancelled = self.state == State::Cancelling;
         self.procedure_due = None;
-        if self.command.as_ref().is_some_and(|c| !c.sent) {
+        if self.command.as_ref().is_some_and(|c| !c.sent()) {
             self.command = None;
         }
         if data[0] != 0 {

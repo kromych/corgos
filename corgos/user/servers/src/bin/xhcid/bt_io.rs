@@ -4,7 +4,7 @@
 use super::events::ControlCompletion;
 use alloc::collections::VecDeque;
 use corgos_abi::{
-    bt_usb::{ACL, EVENT, IDLE_NS, SEND_ACL, SEND_COMMAND},
+    bt_usb::{ACL, EVENT, IDLE_NS, MAX_ACL, SEND_ACL, SEND_COMMAND},
     posix::{EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ETIMEDOUT},
 };
 use corgos_usb::{
@@ -92,13 +92,16 @@ impl Pipes {
             .enumerate()
         {
             if matches!(self.input[idx], Input::Idle) {
-                // Let xHCI collect a complete event (two header bytes and
-                // up to 255 parameters) across interrupt packets. Requiring
-                // a daemon round trip per packet can interrupt a busy scan.
-                let packet = ep.max_packet_size;
-                let len = if idx == 0 { packet.max(257) } else { packet };
-                let pa = submit(idx, ep, usize::from(len))?;
-                self.input[idx] = Input::Pending(pa, u32::from(len));
+                // Core Vol 4, Part B §2.1.1: one HCI packet can span many
+                // USB transactions in one transfer. Match Linux btusb's
+                // HCI_MAX_FRAME_SIZE for ACL IN, including the four-byte header.
+                let len = if idx == 0 {
+                    usize::from(ep.max_packet_size.max(257))
+                } else {
+                    MAX_ACL
+                };
+                let pa = submit(idx, ep, len)?;
+                self.input[idx] = Input::Pending(pa, len as u32);
             }
         }
         Ok(())
@@ -208,12 +211,13 @@ impl Pipes {
         result
     }
 
-    /// Alternate between event and ACL IN when both are ready.
+    /// On a fresh tie, deliver a possible connection event before its ACL
+    /// data. An ACL already deferred once takes priority over the next event.
     pub fn recv(&mut self) -> Result<(u64, usize, usize), i32> {
         for idx in [self.next, 1 - self.next] {
             if let Input::Ready(len) = self.input[idx] {
                 self.input[idx] = Input::Idle;
-                self.next = 1 - idx;
+                self.next = usize::from(matches!(self.input[1], Input::Ready(_)));
                 return Ok(([EVENT, ACL][idx], idx, len));
             }
         }

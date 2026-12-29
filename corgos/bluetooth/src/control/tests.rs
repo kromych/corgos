@@ -296,6 +296,65 @@ fn control_scan_connect_gatt_read_and_detach() {
     assert_eq!(c.wait_ms(1011), 0);
 }
 
+fn blocked_read() -> Control<Radio> {
+    let mut c = Control::new(Radio::default());
+    attach(&mut c);
+    call(&mut c, ctl::CONNECT, 0x0605_0403_0201, 0, 5).unwrap();
+    c.pump(5);
+    c.usb.busy = true;
+    call(&mut c, ctl::READ, 3, 0, 6).unwrap();
+    c
+}
+
+#[test]
+fn refused_acl_cannot_earn_credit_or_satisfy_a_read() {
+    for premature in [
+        Rx::Event(COMPLETED.to_vec()),
+        Rx::Acl(vec![66, 32, 6, 0, 2, 0, 4, 0, 11, 86]),
+    ] {
+        let mut c = blocked_read();
+        let id = c.adapter.as_ref().unwrap().generation;
+        c.usb.input.push_back(premature);
+        assert!(c.step(id, 7, &|| 7).is_err());
+        assert_eq!(c.host.state(), State::Fault);
+    }
+}
+
+#[test]
+fn refused_acl_retries_once_or_expires_at_the_original_deadline() {
+    let mut c = blocked_read();
+    let sends = c.usb.sends;
+    c.pump(7);
+    c.pump(8);
+    assert_eq!(c.usb.sends, sends);
+    c.usb.busy = false;
+    c.pump(9);
+    assert_eq!(c.usb.sends, sends + 1);
+    assert_eq!(call(&mut c, ctl::RESULT, 0, 0, 10).unwrap(), "handle 3 56");
+
+    let mut c = blocked_read();
+    c.pump(7);
+    c.pump(10_005);
+    assert_eq!(c.host.state(), State::Connected);
+    c.host.tick(10_006);
+    assert_eq!(c.host.state(), State::Fault);
+}
+
+#[test]
+fn refused_acl_is_discarded_on_link_loss_even_when_the_handle_is_reused() {
+    let mut c = blocked_read();
+    c.usb.input.push_back(Rx::Event(LOST.to_vec()));
+    c.pump(7);
+    assert_eq!(c.host.state(), State::Ready);
+    let sends = c.usb.sends;
+    c.usb.busy = false;
+    call(&mut c, ctl::CONNECT, 0x0605_0403_0201, 0, 8).unwrap();
+    c.pump(8);
+    assert_eq!(c.host.state(), State::Connected);
+    assert_eq!(c.usb.sends, sends + 1);
+    assert_eq!(call(&mut c, ctl::RESULT, 0, 0, 9), Err(-ENODATA));
+}
+
 #[test]
 fn absent_controller_writes_nothing_and_software_test_needs_no_lease() {
     let mut c = Control::new(Radio {
@@ -314,6 +373,24 @@ fn absent_controller_writes_nothing_and_software_test_needs_no_lease() {
 }
 
 #[test]
+fn busy_command_waits_for_credit_if_controller_retracts_it() {
+    let mut c = Control::new(Radio::default());
+    attach(&mut c);
+    let sends = c.usb.sends;
+    c.usb.busy = true;
+    call(&mut c, ctl::SCAN, 1, 0, 5).unwrap();
+    c.usb.input.push_back(Rx::Event(vec![14, 3, 0, 0, 0]));
+    c.pump(5);
+    c.usb.busy = false;
+    c.pump(6);
+    assert_eq!(c.usb.sends, sends);
+    c.usb.input.push_back(Rx::Event(vec![15, 4, 0, 1, 0, 0]));
+    c.pump(7);
+    assert_eq!(c.host.state(), State::Scanning);
+    assert_eq!(c.usb.sends, sends + 2);
+}
+
+#[test]
 fn busy_retries_once_timeout_drops_pending_and_loss_invalidates_lease() {
     let mut c = Control::new(Radio {
         busy: true,
@@ -322,7 +399,7 @@ fn busy_retries_once_timeout_drops_pending_and_loss_invalidates_lease() {
     call(&mut c, ctl::ATTACH, 0x8087, 0x0a2b, 0).unwrap();
     c.pump(1);
     assert_eq!(c.usb.sends, 0);
-    assert!(c.host.command.as_ref().is_some_and(|cmd| !cmd.sent));
+    assert!(c.host.command.as_ref().is_some_and(|cmd| !cmd.sent()));
     c.usb.busy = false;
     c.pump(2);
     assert_eq!(c.usb.sends, 4);
@@ -339,7 +416,7 @@ fn busy_retries_once_timeout_drops_pending_and_loss_invalidates_lease() {
     call(&mut c, ctl::ATTACH, 0x8087, 0x0a2b, 6).unwrap();
     c.pump(7);
     c.pump(3000);
-    assert!(c.pending.is_none() && !c.usb.online);
+    assert!(c.host.command.is_none() && !c.usb.online);
     assert!(call(&mut c, ctl::STATUS, 0, 0, 3000)
         .unwrap()
         .contains("Timeout"));

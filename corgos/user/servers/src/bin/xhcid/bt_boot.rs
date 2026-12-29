@@ -15,6 +15,7 @@ const MS: u64 = 1_000_000;
 const STEP_NS: u64 = 4_000 * MS;
 const LIMIT_NS: u64 = 90_000 * MS;
 const MAX_STEPS: usize = 3_000;
+const MAX_FIRMWARE_CHUNK: usize = 1024;
 
 enum Driver {
     Intel(bt_intel::Intel),
@@ -247,7 +248,7 @@ impl Boot {
                 };
                 Some((out, d))
             }
-            Step::Bulk(d) if self.program && (1..=MAX_FRAGMENT).contains(&d.len()) => {
+            Step::Bulk(d) if self.program && (1..=MAX_FIRMWARE_CHUNK).contains(&d.len()) => {
                 if matches!(self.driver, Driver::Rome(_)) {
                     self.waiting = Waiting::Write;
                 }

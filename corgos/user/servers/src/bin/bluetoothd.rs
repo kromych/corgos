@@ -230,10 +230,7 @@ impl Transport for Usb {
             Err(e) if e == -EAGAIN => return Ok(None),
             reply => reply?,
         };
-        let len = reply.words[3] as usize;
-        if !(1..=usb::MAX_FRAGMENT).contains(&len) {
-            return Err(-EIO);
-        }
+        let len = usb::recv_length(reply.words[2], reply.words[3]).ok_or(-EIO)?;
         let mut bytes = vec![0; len];
         // SAFETY: synchronous IPC completed. The checked prefix fits in
         // both this lease's mapped page and the newly allocated vector.

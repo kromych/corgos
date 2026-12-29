@@ -237,6 +237,36 @@ fn invalid_or_failed_connections_never_expose_a_peer() {
 }
 
 #[test]
+fn link_loss_hides_peer_while_a_command_reply_is_pending() {
+    for timeout in [false, true] {
+        let (mut h, id) = active();
+        h.feed_event(id, 6, &incoming()).unwrap();
+        assert_eq!(h.pop_event(), Some(Event::Connected(PEER)));
+        // The controller needs a negative reply for this unbonded link.
+        h.feed_event(id, 7, &[62, 13, 5, 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(h.take_tx(7), Some(Tx::Command(vec![0x1b, 0x20, 2, 66, 0])));
+        h.feed_event(id, 8, &LOST).unwrap();
+        assert_eq!(h.pop_event(), Some(Event::Disconnected(0x16)));
+        assert_eq!(h.peer(), None);
+        assert_eq!(h.connection(), None);
+        assert_eq!(h.read(8, 3), Err(Error::Busy));
+        assert_eq!(h.connect(8, PEER), Err(Error::Busy));
+        assert_eq!(h.deadline_ms(), Some(7 + COMMAND_MS));
+        if timeout {
+            h.tick(7 + COMMAND_MS);
+            assert_eq!(h.state(), State::Fault);
+        } else {
+            h.feed_event(id, 9, &[14, 6, 1, 0x1b, 0x20, 2, 66, 0])
+                .unwrap();
+            assert_eq!(h.state(), State::Ready);
+            assert_eq!(h.deadline_ms(), None);
+            connected(&mut h, id, 10).unwrap();
+        }
+    }
+}
+
+#[test]
 fn peer_can_leave_while_disable_reply_is_outstanding() {
     let (mut h, id) = active();
     h.cancel(10).unwrap();

@@ -63,11 +63,18 @@ impl Link {
 
     /// LE-U uses boundary flag zero for a first fragment sent to the controller,
     /// and two for a first fragment received from the controller.
-    pub fn transmit(&mut self, handle: u16, controller: &Controller) -> Option<(Vec<u8>, bool)> {
+    pub fn transmit<E>(
+        &mut self,
+        handle: u16,
+        controller: &Controller,
+        submit: impl FnOnce(&Tx) -> Result<(), E>,
+    ) -> Result<Option<(Tx, bool)>, E> {
         if self.in_flight >= controller.acl_packets {
-            return None;
+            return Ok(None);
         }
-        let tx = self.outbound.front_mut()?;
+        let Some(tx) = self.outbound.front_mut() else {
+            return Ok(None);
+        };
         let header = if tx.offset == 0 {
             handle
         } else {
@@ -78,6 +85,10 @@ impl Link {
         packet.extend_from_slice(&header.to_le_bytes());
         packet.extend_from_slice(&(n as u16).to_le_bytes());
         packet.extend_from_slice(&tx.pdu[tx.offset..tx.offset + n]);
+        // Until USB accepts this fragment, keep its offset, credit and
+        // original send deadline intact (Core Vol 4, Part E §4.1.1).
+        let packet = Tx::Acl(packet);
+        submit(&packet)?;
         self.in_flight += 1;
         tx.offset += n;
         let complete = tx.offset == tx.pdu.len();
@@ -85,7 +96,7 @@ impl Link {
         if complete {
             self.outbound.pop_front();
         }
-        Some((packet, request_done))
+        Ok(Some((packet, request_done)))
     }
 
     fn fragment(&mut self, now: u64, boundary: u16, data: &[u8]) -> Result<Option<Vec<u8>>, Error> {

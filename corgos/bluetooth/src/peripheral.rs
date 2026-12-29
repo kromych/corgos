@@ -31,7 +31,7 @@ impl Host {
         self.state = State::StoppingAdvertising;
         match &self.command {
             // Discard a queued setup command before transmission.
-            Some(cmd) if !cmd.sent => {
+            Some(cmd) if !cmd.sent() => {
                 self.command = None;
                 return self.advertising_stopped();
             }
@@ -130,7 +130,7 @@ impl Host {
             return Err(Error::Malformed);
         }
         self.window_ms = 0;
-        if self.command.as_ref().is_some_and(|cmd| !cmd.sent) {
+        if self.command.as_ref().is_some_and(|cmd| !cmd.sent()) {
             self.command = None;
         }
         self.drop_link(now);

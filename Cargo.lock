@@ -292,10 +292,12 @@ name = "corgos_formal"
 version = "0.3.0"
 dependencies = [
  "corgos_abi",
+ "corgos_bluetooth",
  "corgos_elf_posix",
  "corgos_fs",
  "corgos_net",
  "corgos_nvme",
+ "corgos_usb",
  "loom",
  "miniz_oxide",
  "page_bitmap",

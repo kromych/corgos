@@ -224,7 +224,13 @@ impl XhciHost {
             .submit_address_device_topo(slot, topo, &mut self.arena)
             .unwrap();
         self.control_pages.get(slot, &mut self.arena).unwrap();
-        let (dev, raw) = descriptors(id);
+        let (dev, mut raw) = descriptors(id);
+        if topo.speed == 3 {
+            // Both high-speed bulk endpoint descriptors use 512-byte packets.
+            for off in [29, 36] {
+                raw[off..off + 2].copy_from_slice(&512u16.to_le_bytes());
+            }
+        }
         let bt_ports = classify(&dev, &raw, topo.speed);
         assert!(bt_ports.is_some());
         self.devices.push(Device {
@@ -345,7 +351,7 @@ impl XhciHost {
     fn input_for(&mut self, slot: u8, dci: u8, bytes: &[u8]) {
         let (_, trb) = self.trb_for(slot, dci, 0);
         let size = trb.status & 0x1ffff;
-        assert!(bytes.len() <= size as usize && size <= 1024);
+        assert!(bytes.len() <= size as usize && size as usize <= wire::MAX_FRAGMENT);
         // SAFETY: make_arena uses the mapped host address as the simulated PA.
         // The TRB still owns its IN region and the payload fits its recorded size.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), trb.param as *mut u8, bytes.len()) };
@@ -626,6 +632,77 @@ fn stale_generation_rejected_after_100_simulated_replacements() {
         assert_eq!(h.status(wire::attach_at(X1.0, X1.1, id)), -ENODEV);
         assert_eq!(h.arena.used_pages(), baseline);
         old = generation;
+    }
+}
+
+#[test]
+fn fresh_connection_event_precedes_acl_without_starving_it() {
+    let mut backing = alloc_aligned_dma_backing(64);
+    let mut h = XhciHost::new(&mut backing, DONGLE);
+    let g = h.attach();
+    let recv = wire::recv(g, 9);
+    // A lone LE Create Connection status must not give future ACL data
+    // priority over the event that establishes its connection handle.
+    h.input(3, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
+    h.advance();
+    assert_eq!(h.call(recv).words[..4], [0, g, wire::EVENT, 6]);
+    let connected = [
+        0x3e, 19, 1, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 32, 0, 0, 0, 0x90, 1, 0,
+    ];
+    h.input(5, ACL);
+    h.input(3, &connected);
+    h.advance();
+    assert_eq!(h.call(recv).words[..4], [0, g, wire::EVENT, 21]);
+    assert_eq!(&h.page[..connected.len()], &connected);
+    // The waiting ACL must win even if a new event is ready immediately.
+    h.input(3, &[0x0e, 4, 1, 3, 12, 0]);
+    h.advance();
+    assert_eq!(h.call(recv).words[..4], [0, g, wire::ACL, ACL.len() as u64]);
+    assert_eq!(&h.page[..ACL.len()], ACL);
+    assert_eq!(h.call(recv).words[..4], [0, g, wire::EVENT, 6]);
+    assert_eq!(h.status(recv), -EAGAIN);
+}
+
+#[test]
+fn acl_in_spans_transactions_and_survives_concurrent_events() {
+    for speed in [1, 3] {
+        let mut backing = alloc_aligned_dma_backing(64);
+        let mut h = XhciHost::new_at(&mut backing, DONGLE, SlotTopology::root(1, speed));
+        let g = h.attach();
+        let recv = wire::recv(g, 9);
+        // Include exact packet multiples and a full 1024-byte ACL payload.
+        for len in [64, 65, 256, 512, 1024, 1028] {
+            let (posted, input) = h.trb(5, 0);
+            assert_eq!(input.status & 0x1ffff, 1028);
+            let mut frame = vec![0xa5; len];
+            frame[..2].copy_from_slice(&[1, 0x20]);
+            frame[2..4].copy_from_slice(&((len - 4) as u16).to_le_bytes());
+            h.page[..len].copy_from_slice(&frame);
+            assert_eq!(h.status(wire::send_acl(g, 9, len)), 0);
+            h.page.fill(0);
+            let output = h.trb(4, 0).1;
+            assert!(input.param + 1028 <= output.param);
+            h.completion(4, CC_SUCCESS, 0);
+            h.input(5, &frame);
+            h.input(3, &[0x0e, 4, 1, 3, 12, 0]);
+            h.advance();
+            let event = h.call(recv);
+            assert_eq!(event.words[..4], [0, g, wire::EVENT, 6]);
+            h.advance();
+            assert_eq!(h.trb(5, 0).0, posted);
+            let acl = h.call(recv);
+            assert_eq!(acl.words[..4], [0, g, wire::ACL, len as u64]);
+            assert_eq!(wire::recv_length(acl.words[2], acl.words[3]), Some(len));
+            assert_eq!(&h.page[..len], frame);
+            assert_ne!(h.trb(5, 0).0, posted);
+            assert_eq!(h.status(recv), -EAGAIN);
+        }
+        h.input(5, &[]);
+        h.advance();
+        assert_eq!(h.status(recv), -EAGAIN);
+        h.completion(5, CC_SHORT_PACKET, 1029);
+        h.advance();
+        assert_eq!(h.status(recv), -ENODEV);
     }
 }
 

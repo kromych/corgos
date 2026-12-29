@@ -311,10 +311,10 @@ impl Host {
         // Only a synchronized event stream and an unambiguous command slot
         // can carry an emergency Reset. Never speculate about lost credits.
         let allow_reset =
-            self.event_rx.data.is_empty() && self.command.as_ref().is_none_or(|cmd| !cmd.sent);
+            self.event_rx.data.is_empty() && self.command.as_ref().is_none_or(|cmd| !cmd.sent());
         let timeout = (error == Error::Timeout).then(|| Timeout {
             phase: self.state,
-            command: self.command.as_ref().map(|cmd| (cmd.opcode, cmd.sent)),
+            command: self.command.as_ref().map(|cmd| (cmd.opcode, cmd.sent())),
             credits: self.credits,
             event: (self.event_rx.data.len(), self.event_rx.data.get(1).map(|n| 2 + *n as usize)),
             acl: (self.acl_rx.data.len(), self.acl_rx.data.get(2..4).map(|n| 4 + word(n) as usize)),
@@ -383,35 +383,31 @@ impl Host {
 
     pub fn take_tx(&mut self, now_ms: u64) -> Option<Tx> {
         self.tick(now_ms);
-        if let Some(cmd) = self.command.as_mut() {
-            if !cmd.sent && self.credits != 0 {
-                cmd.sent = true;
+        self.try_tx(|_| Ok::<_, core::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// After tick, offer one packet to the transport. Commit the credit
+    /// and response state only on acceptance, before processing any input.
+    fn try_tx<E>(&mut self, submit: impl FnOnce(&Tx) -> Result<(), E>) -> Result<Option<Tx>, E> {
+        if let Some(cmd) = self.command.as_mut().filter(|_| self.credits != 0) {
+            if let Some(packet) = &cmd.queued {
+                submit(packet)?;
                 self.credits -= 1;
-                return Some(Tx::Command(core::mem::take(&mut cmd.bytes)));
+                return Ok(cmd.queued.take());
             }
         }
-        if self.state != State::Connected {
-            return None;
-        }
-        let (packet, request_done) = self.link.transmit(self.handle?, &self.controller)?;
+        let (State::Connected, Some(handle)) = (self.state, self.handle) else {
+            return Ok(None);
+        };
+        let Some((packet, request_done)) = self.link.transmit(handle, &self.controller, submit)?
+        else {
+            return Ok(None);
+        };
         if request_done {
             self.att.sent();
         }
-        Some(Tx::Acl(packet))
-    }
-
-    /// The transport refused the command before submission. Restore both the
-    /// command and its reserved credit before accepting any inbound events.
-    fn retry_command(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        let cmd = self
-            .command
-            .as_mut()
-            .filter(|cmd| cmd.sent)
-            .ok_or(Error::Malformed)?;
-        self.credits = self.credits.checked_add(1).ok_or(Error::Overflow)?;
-        cmd.sent = false;
-        cmd.bytes = bytes;
-        Ok(())
+        Ok(Some(packet))
     }
 
     pub fn feed_event(&mut self, generation: u64, now_ms: u64, bytes: &[u8]) -> Result<(), Error> {

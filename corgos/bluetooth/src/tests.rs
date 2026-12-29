@@ -255,7 +255,19 @@ fn mtu_write_fragments_and_credit_accounting() {
     for (header, n) in [(0, 27), (16, 27), (16, 14)] {
         assert!(h.take_tx(1).is_none());
         h.feed_event(id, 1, &COMPLETED).unwrap();
-        let Some(Tx::Acl(pkt)) = h.take_tx(1) else {
+        // Refuse each fragment, including the last one, then compare
+        // the actual submission byte-for-byte with its first attempt.
+        let mut refused = None;
+        assert_eq!(
+            h.try_tx(|tx| {
+                refused = Some(tx.clone());
+                Err(())
+            }),
+            Err(())
+        );
+        let accepted = h.take_tx(1);
+        assert_eq!(accepted, refused);
+        let Some(Tx::Acl(pkt)) = accepted else {
             panic!()
         };
         assert_eq!(&pkt[..4], &[66, header, n, 0]);

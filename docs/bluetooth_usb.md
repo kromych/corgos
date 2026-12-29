@@ -46,9 +46,24 @@ The [driver](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) permits three si
 
 Each lease uses three transfer rings and one private DMA page. The host passes one regular shared page per transfer. The driver copies one complete outbound command or ACL packet, or returns one inbound fragment with its kind and byte count. USB carries no H4 prefix. Reassembly and HCI command credits belong to the host.
 
-Each pipe permits one outstanding transfer. An unread fragment holds its buffer. When both inputs are ready, reads alternate between them. An empty read returns `EAGAIN`. A busy output or a close racing command completion returns `EBUSY` and can be retried. The driver services at most one Bluetooth request per pass alongside storage, input and networking.
+Each pipe permits one outstanding transfer. An unread fragment holds its buffer. On a fresh tie, read the event first so a connection can be installed before its first ACL packet. An ACL buffer deferred by that decision wins the next read even if another event arrives. An empty read returns `EAGAIN`. A busy output or a close racing command completion returns `EBUSY` and can be retried. The driver services at most one Bluetooth request per pass alongside storage, input and networking.
 
 Unplug, a one-second write timeout or 30 seconds without a host request invalidate the affected attachment generation. An expired generation cannot consume data after reattachment. The driver reuses DMA only after a matching successful endpoint drop or slot disable. If the controller cannot confirm release, the quarantined slot counts against the limit and its buffers stay reserved until the slot is disabled. Other leases remain independent.
+
+## Specification and model coverage
+
+These checks use selected clauses of the [Bluetooth SIG Core Specification 7.0](https://www.bluetooth.com/specifications/specs/core-specification-7-0/) PDF, Volume 4. They cover the implemented subset. Full qualification and the mandatory updates listed by the SIG are separate work.
+
+| Part and sections | Contract | Evidence |
+| --- | --- | --- |
+| B §2.1.1, §§2.2–2.4 | One HCI packet can span several transactions in one USB transfer. | [Pipes](../corgos/user/servers/src/bin/xhcid/bt_io.rs) posts a 1,028-byte ACL receive including the header. [Transport tests](../corgos/usb/tests/host_xhcid/bluetooth.rs) cover full/high speed, simultaneous input, exact packet multiples, short and empty transfers, impossible residuals and a second event arriving before deferred data is read. |
+| E §§4.1.1, 4.3, 7.7.5, 7.7.19 | Charge an ACL credit on acceptance. Retire outstanding packets when the handle disconnects. | [Daemon tests](../corgos/bluetooth/src/control/tests.rs) reject credits and ATT replies for unsent packets, preserve send deadlines across retries and exercise handle reuse. [Host tests](../corgos/bluetooth/src/tests.rs) retry each fragment. [Link teardown](../corgos/bluetooth/src/peripheral/tests.rs) hides the old peer even while a command reply is pending. |
+| E §§4.4, 7.7.14–15 | Respect command flow control and unsolicited opcode-zero updates. | The host serializes commands, holds an unsent command on USB backpressure and waits for a matching reply or the original timeout. See `command_zero_credits_spurious_events_and_timeout`. |
+| E §§7.7.65.1, 7.7.65.10, 7.8.1, 7.8.12–13 | Successful Create Connection Cancel acknowledgment precedes a final connection event. | [HCI initialization](../corgos/bluetooth/src/hci.rs) selects legacy LE Connection Complete (mask byte `0x13`, enhanced bit clear). [Connection model](../formal/src/models/bluetooth_connection.rs) replays central commands through the real host, including raced success, deadlines, lost replies and reuse after reattachment. Peripheral cancellation is covered by separate host tests. |
+
+The [USB lifetime model](../formal/src/models/bluetooth_usb.rs) exercises the driver's pipe and completion logic with two radios and two lease generations. It checks that a retired buffer stays reserved until hardware confirms release, a queued completion cannot satisfy the next lease and the other radio can finish when a sibling is quarantined. Negative controls deliberately release DMA early, skip completion cleanup, suppress successful disable or allow reuse at the cancel acknowledgment. Each must yield a counterexample.
+
+The [progress checker](../formal/src/model_checker.rs) requires every reachable state in the finite model to have a path to a valid terminal state. Recovery assumes a responding controller on the progressing path and, for the host model, a successful fresh attachment. A passing run gives no wall-clock bound. On physical devices check how full-size multiples terminate, watch for data arriving a poll before the connection event and measure recovery under Wi-Fi and USB load.
 
 ## Offline validation
 

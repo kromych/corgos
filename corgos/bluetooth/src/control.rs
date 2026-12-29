@@ -80,7 +80,6 @@ pub struct Control<T> {
     input: Option<crate::hid::remote::Remote>,
     private_link: bool,
     host: Host,
-    pending: Option<Tx>,
     last: String,
     result: String,
     snapshot: String,
@@ -147,7 +146,6 @@ impl<T: Transport> Control<T> {
             input: None,
             private_link: false,
             host: Host::new(),
-            pending: None,
             last: String::new(),
             result: String::new(),
             snapshot: String::new(),
@@ -275,7 +273,6 @@ impl<T: Transport> Control<T> {
                 let _ = self.host.detach(adapter.generation);
             }
         }
-        self.pending = None;
         self.result.clear();
         self.snapshot.clear();
     }
@@ -376,37 +373,23 @@ impl<T: Transport> Control<T> {
         if self.host.state() == State::Fault {
             return Err(-EIO);
         }
-        if self.host.state() != State::Connected && matches!(self.pending, Some(Tx::Acl(_))) {
-            self.pending = None;
-        }
-        if self.pending.is_none() {
-            self.pending = self.host.take_tx(now);
-        }
-        let mut sent = false;
-        if let Some(tx) = self.pending.as_ref() {
-            match self.usb.send(tx) {
-                Ok(()) => {
-                    self.stats.tx += 1;
-                    self.stats.last_progress = Some(now);
-                    if matches!(tx, Tx::Command(_)) {
-                        self.stats.command_since = Some(now);
-                        self.stats.commands += 1;
-                    }
-                    self.pending = None;
-                    sent = true;
+        let sent = match self.host.try_tx(|tx| self.usb.send(tx)) {
+            Ok(Some(tx)) => {
+                self.stats.tx += 1;
+                self.stats.last_progress = Some(now);
+                if matches!(tx, Tx::Command(_)) {
+                    self.stats.command_since = Some(now);
+                    self.stats.commands += 1;
                 }
-                Err(e) if e == -EBUSY || e == -EAGAIN => {
-                    self.stats.busy += 1;
-                    if let Some(Tx::Command(bytes)) = self.pending.as_mut() {
-                        self.host
-                            .retry_command(core::mem::take(bytes))
-                            .map_err(errno)?;
-                        self.pending = None;
-                    }
-                }
-                Err(e) => return Err(e),
+                true
             }
-        }
+            Ok(None) => false,
+            Err(e) if e == -EBUSY || e == -EAGAIN => {
+                self.stats.busy += 1;
+                false
+            }
+            Err(e) => return Err(e),
+        };
         let rx = self.usb.recv()?;
         let now = clock();
         let result = match rx {
@@ -421,7 +404,7 @@ impl<T: Transport> Control<T> {
         result.map_err(errno)?;
         self.stats.rx += 1;
         self.stats.last_progress = Some(now);
-        if self.host.command.as_ref().is_none_or(|cmd| !cmd.sent) {
+        if self.host.command.as_ref().is_none_or(|cmd| !cmd.sent()) {
             if let Some(start) = self.stats.command_since.take() {
                 self.stats.max_ack = self.stats.max_ack.max(now.saturating_sub(start));
             }
@@ -439,7 +422,6 @@ impl<T: Transport> Control<T> {
         } else {
             format!("USB error {code}")
         };
-        self.pending = None;
         let reset = if matches!(previous, State::Ready | State::Initializing) {
             Reset::NotNeeded
         } else if self.host.state() == State::Fault && self.host.credits != 0 {
