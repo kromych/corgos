@@ -31,6 +31,52 @@ pub struct FirmwarePair {
     pub config: &'static str,
 }
 
+// Keep the file names and the bytes compiled into the USB driver in lockstep.
+// The offline media checks pin both files against vendor/firmware/bluetooth.json.
+// Embed only on x86_64 CorgOS and test hosts. Integration tests compile this
+// library as an ordinary dependency without cfg(test).
+pub(super) struct RomeFirmware {
+    pub paths: FirmwarePair,
+    pub bytes: Option<(&'static [u8], &'static [u8])>,
+}
+
+pub(super) fn rome(rom_version: u32) -> Option<RomeFirmware> {
+    macro_rules! pair {
+        ($image:literal, $config:literal) => {
+            RomeFirmware {
+                paths: FirmwarePair {
+                    image: $image,
+                    config: $config,
+                },
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    test,
+                    target_os = "macos",
+                    target_os = "linux"
+                ))]
+                bytes: Some((
+                    include_bytes!(concat!("../../../vendor/firmware/", $image)),
+                    include_bytes!(concat!("../../../vendor/firmware/", $config)),
+                )),
+                #[cfg(not(any(
+                    target_arch = "x86_64",
+                    test,
+                    target_os = "macos",
+                    target_os = "linux"
+                )))]
+                bytes: None,
+            }
+        };
+    }
+    Some(match rom_version {
+        0x200 => pair!("qca/rampatch_usb_00000200.bin", "qca/nvm_usb_00000200.bin"),
+        // The bundled 0x201 patch declares 0x200. Never upload it to a 0x201 ROM.
+        0x300 => pair!("qca/rampatch_usb_00000300.bin", "qca/nvm_usb_00000300.bin"),
+        0x302 => pair!("qca/rampatch_usb_00000302.bin", "qca/nvm_usb_00000302.bin"),
+        _ => return None,
+    })
+}
+
 /// Require a unique controller report and an exact match for both files.
 /// USB identity alone is insufficient. Never substitute a generic NVM for
 /// an unknown, regional or board-specific configuration.
@@ -57,13 +103,7 @@ pub fn select(vid: u16, pid: u16, revisions: &[Revision]) -> Option<FirmwarePair
                 rom_version,
                 nvm: RomeNvm::Standard,
             },
-        ) => match rom_version {
-            0x200 => ("qca/rampatch_usb_00000200.bin", "qca/nvm_usb_00000200.bin"),
-            0x201 => ("qca/rampatch_usb_00000201.bin", "qca/nvm_usb_00000201.bin"),
-            0x300 => ("qca/rampatch_usb_00000300.bin", "qca/nvm_usb_00000300.bin"),
-            0x302 => ("qca/rampatch_usb_00000302.bin", "qca/nvm_usb_00000302.bin"),
-            _ => return None,
-        },
+        ) => return Some(rome(rom_version)?.paths),
         _ => return None,
     };
     Some(FirmwarePair { image, config })
@@ -86,7 +126,7 @@ mod tests {
             assert_eq!(fw.image, format!("intel/ibt-{hw_variant}-{dev_revid}.sfi"));
             assert_eq!(fw.config, format!("intel/ibt-{hw_variant}-{dev_revid}.ddc"));
         }
-        for rom_version in [0x200, 0x201, 0x300, 0x302] {
+        for rom_version in [0x200, 0x300, 0x302] {
             let rev = QcaRome {
                 rom_version,
                 nvm: RomeNvm::Standard,
@@ -142,10 +182,12 @@ mod tests {
                 None
             );
         }
-        let unknown = QcaRome {
-            rom_version: 0x130302,
-            nvm: RomeNvm::Standard,
-        };
-        assert_eq!(select(0x0489, 0xe0a2, &[unknown]), None);
+        for rom_version in [0x201, 0x130302] {
+            let unknown = QcaRome {
+                rom_version,
+                nvm: RomeNvm::Standard,
+            };
+            assert_eq!(select(0x0489, 0xe0a2, &[unknown]), None);
+        }
     }
 }
