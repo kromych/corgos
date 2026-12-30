@@ -8,14 +8,14 @@ As host root, you can [sample kernel and user call stacks](#debugging-and-profil
 
 ![Six tmux panes on a Dell XPS 13 9370 showing Corgit, btop with wlan0, perf stacks, Linux and FreeBSD kernel builds in separate jails, and Sniff reading LKML](docs/screenshots/tmux.webp)
 
-Captured over SSH on a Dell XPS 13 9370 running CorgOS 0.2.9. In the bottom row of this [tmux session](#terminal-sessions), GCC builds Linux and Clang builds FreeBSD in [separate jails](docs/jails.md), alongside Sniff reading the [Linux Kernel Mailing List archive](https://www.spinics.net/lists/kernel/). Above them, Corgit indexes a shallow Linux clone from GitHub, `btop` shows traffic on `wlan0` and `perf stacks` shows a sample of the running system.
+In this [tmux session](#terminal-sessions) on a Dell XPS 13 9370, GCC builds Linux and Clang builds FreeBSD in [separate jails](docs/jails.md). The other panes show Sniff, Corgit, Wi-Fi traffic on `wlan0` and live stack samples.
 
 <details>
 <summary>Video calls, desktop, hardware, console and game screenshots</summary>
 
 ![Both ends of a Snout video call with a corgi in daylight on one console and a corgi at night on the other](docs/screenshots/snout.png)
 
-Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-way-video). Simulated cameras sent 320×240 MJPEG frames over TLS 1.3. Each console measured 30 fps at the time of capture.
+Each console shows the other end of a [two-way Snout call](docs/snout.md#two-way-video) using simulated cameras.
 
 ![CorgOS Picture Viewer and Calendar on the Nord desktop in QEMU](docs/screenshots/workspace.png)
 
@@ -43,6 +43,7 @@ Both consoles show the other side of a [two-way Snout call](docs/snout.md#two-wa
   - [Desktop, Audio, and Games](#desktop-audio-and-games)
   - [Matrix and Element Calls](#matrix-and-element-calls)
   - [System Administration, Time, and Networking](#system-administration-time-and-networking)
+  - [Bluetooth Low Energy](#bluetooth-low-energy)
   - [Web Browser](#web-browser)
   - [Feeds, Chat, and Mail](#feeds-chat-and-mail)
   - [DNS and network throughput](#dns-and-network-throughput)
@@ -82,55 +83,42 @@ Download a [CorgOS release](https://github.com/kromych/corgos/releases/latest) a
 
 Verify the download in the directory containing both files. For the x86-64-v3 ISO, run `sha256sum -c corgos-live-x86_64.iso.sha256`.
 
-Release builds produce UEFI-only Live ISO images and GPT USB flash images for x86-64-v3, x86-64-v2, and ARMv8.4-A. Write the USB image directly to a removable drive with `dd` or boot the ISO from UEFI firmware with Secure Boot disabled. The Live ISO uses an in-memory ext2 root filesystem. Changes to that root disappear on reboot, while storage drivers keep target disks accessible for inspection and installation. The USB flash image mounts its second GPT partition as a persistent ext2 root filesystem.
+Boot the ISO in UEFI mode with Secure Boot disabled. The ISO runs in RAM, so changes to the system disappear on reboot. For a persistent Live system, write the USB image to a removable drive. **Writing the image erases that drive.**
 
-On the local console, sign in as `corgi` and press **Enter** at the password prompt. The Live and QEMU test images give this account a private home and passwordless `sudo` on the console. Anyone at that console can administer the system. Use `id` to check your account and `sudo install --list` to inspect disks.
+At the local console, sign in as `corgi` and press **Enter** at the password prompt. Anyone at the Live console can use `sudo` without a password. Use `id` to check your account and `sudo install --list` to inspect disks.
 
 For a USB session with a temporary root, build a [RAM USB image](docs/x1_carbon_gen6_bringup.md#live-boot-and-recovery). With two slots, press **B** at boot or use the builder's one-time `CorgosLiveTrial` request to try the new build unattended. The next USB boot defaults to the recovery build. The selector leaves the firmware boot order unchanged.
 
 ### Installing to Disk
 
-Use `install` with a VirtIO or USB mass storage disk. It requires GPT, 512-byte logical sectors and a partition entry array of at most 256 KiB. Installation to internal AHCI and NVMe disks is not supported yet.
+**Back up the target disk and its EFI loaders first.** Installation formats the selected root as ext2 and replaces the boot files in `/EFI/CORGOS`. It never moves or shrinks a partition.
 
-Prepare a FAT32 EFI System Partition (ESP) and at least 64 MiB for the root filesystem, either in one unallocated gap or in an existing Linux/CorgOS partition. The installer checks the boot files and available ESP space before changing the GPT or formatting the root. It does not shrink or resize partitions.
-
-**Back up the target disk and its EFI loaders first.** Installation formats the selected root as ext2. It writes the loader, kernel and boot INI under `/EFI/CORGOS/`. By default it also replaces the fallback loader at `/EFI/BOOT/BOOTX64.EFI` on x86-64 or `/EFI/BOOT/BOOTAA64.EFI` on ARM64.
-
-Inspect candidate disks, existing partitions, and unallocated space before writing anything.
+For internal SATA (AHCI) or NVMe storage, boot the Live ISO or a USB image that runs in RAM. The standard persistent Live USB can install to a different USB drive or VirtIO disk. The target needs GPT, 512-byte logical sectors, a partition entry array up to 256 KiB and an existing FAT32 EFI System Partition (ESP).
 
 ```sh
 sudo install --list
+sudo install
 ```
 
-Run `sudo install` for interactive selection. The installer asks for a username, primary group and password before writing the disk. Press **Enter** at the group prompt to use the username. The new user owns a private home and can run `sudo` with their own password. Direct root password login is locked when you create this account.
+Choose a disk and a root target from the list. Enter `p2` to **erase partition 2** or `g1` to fill the first numbered gap with a new partition, rounded down to a whole 4 KiB block. To use only part of a gap, first create a Linux or CorgOS partition of the size you want, then select that partition. The root partition must be between 64 MiB and 2 TiB. Startup checks are limited on roots over 64 GiB.
 
-You can supply the names with `--user` and `--group`. Enter the password twice on the terminal. The installer starts with fresh accounts and home directories and leaves Live credentials, host keys and the passwordless policy behind.
-
-To create a new `CorgOS-Root` partition in the largest unallocated gap on `/dev/vda`, omit `--root-part`.
+You can also specify the target on the command line. These examples are alternatives. Replace the disk and numbers with your own choices.
 
 ```sh
-sudo install --disk /dev/vda --hostname workstation --user sam --group staff
+sudo install --disk /dev/nvme0n1 --esp-part 1 --gap 1
+sudo install --disk /dev/sda --root-part 2 --user sam
 ```
 
-Alternatively, to use partition 1 as the ESP and **erase and reformat existing partition 2** as the root, specify both partition numbers.
+Review the disk, partition boundaries and EFI paths. Enter a username to add a sudo administrator, or leave it blank for a root-only system. The primary group defaults to the username. Use `--group` with `--user` to choose another group. Set and confirm a new root password, then a separate password for the administrator if you created one. Live credentials, host keys and Wi-Fi settings stay behind.
 
-```sh
-sudo install --disk /dev/vda --esp-part 1 --root-part 2 --hostname workstation
-```
+For an internal disk, type the exact confirmation shown, such as `INSTALL /dev/nvme0n1 g1`. Even `--yes` requires this confirmation and the password prompts. For VirtIO and USB, `--yes` skips confirmation and optional questions. These disks default to the largest gap when no root target is specified.
 
-For a disk shared with Windows or GRUB, add `--shared-esp` to leave the fallback loader in place. The following command still **erases partition 2**.
+| Boot mode | Effect and next boot |
+| --- | --- |
+| `--shared-esp` (internal default) | Keeps the fallback loader. In firmware, select `/EFI/CORGOS/BOOTX64.EFI` or `/EFI/CORGOS/BOOTAA64.EFI`, or chainload it from GRUB. |
+| `--default-boot` (VirtIO and USB default) | **Replaces the fallback loader** under `/EFI/BOOT`. Remove the Live medium and select the target disk in firmware. |
 
-```sh
-sudo install --disk /dev/vda --esp-part 1 --root-part 2 --shared-esp
-```
-
-Leaving the username empty creates a root-only installation. With `--yes`, the installer skips disk confirmation and optional questions. It still asks for a password if you specify `--user`. Without `--user`, sign in as `root` with `corgos` after installation and immediately run `passwd`.
-
-`install --list` and the confirmation screen look for common EFI filenames and report Windows Boot Manager or GRUB when found. Detection is advisory and does not select the installation mode. The installer leaves the firmware boot order, Windows boot configuration and GRUB menu unchanged.
-
-After installation, remove the Live medium. For the default installation, select the target disk in UEFI firmware. With `--shared-esp`, select `/EFI/CORGOS/BOOTX64.EFI` or `/EFI/CORGOS/BOOTAA64.EFI` in the firmware file browser or chainload it from GRUB. For example, with GRUB's root set to the target ESP on x86-64, run `chainloader /EFI/CORGOS/BOOTX64.EFI` followed by `boot`.
-
-The installed INI identifies the root partition by its GPT GUID (`root_part_guid`). If the selected filesystem is missing, CorgOS leaves persistent storage unmounted. Keep the UEFI loader, kernel, initrd and userspace together when upgrading.
+The installer leaves the firmware boot order and other boot menus unchanged. See `man install` for all options.
 
 ### Consoles, Shortcuts, and Shell
 
@@ -157,7 +145,8 @@ The console banner identifies the architecture, hostname, release, Git revision 
 | `Ctrl+L` | Shell (`/bin/sh`) | Clear terminal screen and redraw prompt |
 | `Ctrl+C` / `Ctrl+Z` / `Ctrl+D` | Shell (`/bin/sh`) | Send `SIGINT`, suspend foreground job (`SIGTSTP`), or send EOF |
 | `F1` / `Alt+Space` | Desktop | Open or close Program Start menu |
-| `F2` / `F3` / `F4` | Desktop | Cycle focused window, switch color theme, or save a new `/root/screenshot.png` as root |
+| `Alt+Tab` | Desktop | Switch windows, including when PawPost has focus |
+| `F2` / `F3` / `F4` | Desktop, outside PawPost | Switch windows, change the color theme, or save a new `/root/screenshot.png` as root |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Desktop | Copy, cut, or paste text and files via Wayland clipboard |
 | `Ctrl+Q` | Desktop | Exit desktop back to virtual console |
 
@@ -190,7 +179,7 @@ tmux attach -t build
 tmux kill-session -t build
 ```
 
-Each session starts one `tmuxd` under your account. The daemon keeps up to eight shell windows and the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. The process server checks the user and jail before handing out the two private pipes. Sessions live in memory until the last window closes, the session is killed or the system restarts.
+Each session supports up to eight shell windows and keeps the last 64 KiB of output per window. Use `Ctrl+B` followed by `c` to create a window, `n` or `p` to switch, `0` through `7` to select one, `&` to close it, or `?` for help. One client can attach at a time. Resizing its terminal updates all windows, including those in the background. Sessions end when the last window closes, you kill the session or the system restarts.
 
 Press `Ctrl+B` then `g` for four windows in two columns, or `Ctrl+B` then `G` for six windows in three columns. Press the same keys again to return to one window. Both grids need at least 16 rows and 33 characters per column. Smaller terminals show only the selected window. Use `Ctrl+B` then `c` to fill the grid. The highlighted window receives your keystrokes. Selecting a window on another page brings its group into view.
 
@@ -202,14 +191,14 @@ Log in on the active local console and run `desktop` in the foreground as your o
 
 SSH, `tmux`, background jobs and `/etc/rc.sh` cannot take over the screen. Switching virtual consoles releases the desktop and returns the keyboard to the text console. Host root is required for `aynid`, screen capture, display output changes and system-wide scaling. Root can also run `display status` over SSH.
 
-The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. CPU performance counters and Bark playback require root. Ordinary users can listen and speak in Snout calls on the active console. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>`, capture PNG screenshots with `screenshot` or `screenshot --vram`, adjust Intel HDA playback level with `volume` or play MP3 files in the console with `bark`.
+The desktop includes a file explorer, notes editor, command runner, system monitor, live connected-devices window with hotplug notifications, battery indicator when an ACPI battery is present, the Sniff web browser, Snout Camera and the Bark MP3 player. Use Bark and join Snout calls from your local account. CPU performance counters require root. Select a theme with `--theme` using `slate`, `amber`, `nord`, `forest`, or `paper`. Use `Ctrl++`, `Ctrl+-` and `Ctrl+0` for text size in Notes and the command runner. As root, adjust the desktop scale with `display scale <1..4|auto>` and capture PNG screenshots with `screenshot` or `screenshot --vram`.
 
 Click the clock or select Calendar from the Start menu. Use `Left` and `Right` to browse months and `Home` to return to today. The desktop clock and calendar use the same local time as `date` and `cal`. Changes from `geoip --set-tz` or `date --set-tz ZONE` appear on the next clock update. Run `cal 2 2024` for one month or `cal 2026` for a year.
 
 Open a PNG or JPEG in File Explorer or run `desktop --calendar --view /path/to/picture.png`. The terminal viewer works as an ordinary user and uses 256 colors and half-block characters. Use `view --sixel FILE` over SSH if the receiving terminal supports SIXEL. Both viewers accept JPEG and non-interlaced 8-bit PNG images up to 16 MiB, 8192 pixels per side and 8,388,608 pixels total.
 
 ```sh
-screenshot --vram /tmp/console.png
+sudo screenshot --vram /tmp/console.png
 view --info /tmp/console.png
 view /tmp/console.png
 ```
@@ -220,7 +209,7 @@ Run `screensaver` for the Matrix rain and Cardigan Corgi animation on the consol
 
 The automatic saver runs for five seconds at up to five frames per second, then clears the console and waits for input. On battery power it skips the animation. This stops the redraws while leaving the panel backlight on. Running `screensaver` yourself keeps the animation going until you press a key. Disabling the saver leaves the console lock timer in effect.
 
-Use an 80x24 terminal or larger for the full controls. The three games and `bark` update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
+Use an 80x24 terminal or larger for the full controls. The three games update in place over SSH and on the local console. Press `Ctrl+L` to repaint the screen or `q` to return to the shell.
 
 Open [Snout Camera](docs/snout.md#desktop-camera) from Start or run `desktop --snout`. The camera starts off. Press **P** to preview and **S** to save the displayed JPEG privately in your home directory. Press **Esc** or switch windows to stop the camera.
 
@@ -234,13 +223,22 @@ For [direct voice calls](docs/snout.md#direct-voice-calls), use `snout --voice-a
 
 For [unencrypted two-way video](docs/snout.md#unencrypted-calls-on-one-subnet) on a trusted subnet, select **LAN** in Snout Camera or use `snout --lan-call` and `snout --lan-answer`. Enter the other machine’s IPv4 address and the same port at both ends. Both users confirm on the console. **UNENCRYPTED** stays visible during the call. Others on the network could view or alter the video.
 
-Live ISO and USB images include four CorgOS MP3 tracks in `/usr/share/music/`. The installer copies them to the new system. Run `bark --list` to see the playlist or open Bark on the desktop. For QEMU, `run.py` also copies additional MP3 files from `assets/music/`.
+Run `bark` at the local console or open **Bark** on the desktop. Use `bark --list` to see the four bundled tracks or `bark song.mp3` to play your own file. Press **Space** to pause or resume. Use **+**, **−** and **M** to adjust the volume or mute the output. The `volume` command shows the current level. Run `volume 15` to set it to 15%.
 
-Up to eight audio inputs can play together. Each Bark process has its own queue. Volume and mute are shared. Run `sudo cat /proc/audio` to check `active_inputs` and `mixed_frames`. The latter counts frames with nonzero samples from at least two inputs while unmuted.
+Playback is available to logged-in local users. You can switch consoles while music plays. Use the active console to change the system volume or control Bluetooth. SSH sessions, including root, can list tracks but cannot play them or operate radios on standard builds.
 
-For a private voice note with Howl, run `howl --seconds 10 note.wav` or `snout --record --seconds 15 note.mp3` on the active local console. The original `record` command also works. Enter the displayed four digits to start. [Voice recordings](docs/snout.md#voice-notes) require a supported HDA input.
+Up to eight audio sources can play together. They share the volume and mute controls. Run `sudo cat /proc/audio` to see the active inputs and how many frames contain sound from multiple sources.
 
-Run `aynid` to play Doom when an IWAD such as `freedoom1.wad` is present under `/usr/share/doom/`. Live images omit IWADs. For QEMU, `run.py` accepts `--doom-wad <path>` to include one.
+To record a [private voice note](docs/snout.md#voice-notes) with Howl, use the active local console and a supported HDA microphone.
+
+```sh
+howl --seconds 10 note.wav
+howl --seconds 15 note.mp3
+```
+
+Enter the four digits shown on the console to start, or press **Q** to cancel. Choose a new filename for each recording. The `record` and `snout --record` commands also work.
+
+Run `sudo aynid` to play Doom with a compatible IWAD such as `/usr/share/doom/freedoom1.wad`. Live images do not include an IWAD.
 
 ### Matrix and Element Calls
 
@@ -268,9 +266,9 @@ The default mode requires a verified device and end-to-end encrypted media. **F6
 
 ### System Administration, Time, and Networking
 
-Network drivers support VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters, and Intel 7265D and Qualcomm QCA6174 Wi-Fi. The x86-64 Live images include Wi-Fi firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md), [Dell XPS 13 9370](docs/xps_9370_bringup.md) and [Lenovo ThinkPad X1 Carbon 6th Gen](docs/x1_carbon_gen6_bringup.md). The ThinkPad’s [Intel 8265 station driver](docs/x1_carbon_gen6_bringup.md#station-trial) is experimental and disabled by default.
+CorgOS supports VirtIO-Net, Realtek RTL8168 Ethernet, USB RTL8153 and CDC-ECM adapters. The x86-64 Live images include Wi-Fi firmware for the [GPD MicroPC](docs/gpd_micropc_bringup.md) (Intel 7265D), [Dell XPS 13 9370](docs/xps_9370_bringup.md) (Qualcomm QCA6174) and [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md) (Intel 8265).
 
-On a persistent root filesystem, run `sudo nano /etc/wifi.conf` and enter your network name and WPA2 passphrase in the editor. This keeps the passphrase out of shell history.
+Use `sudo nano /etc/wifi.conf` to enter your network name and WPA2 passphrase. This keeps the passphrase out of shell history.
 
 ```ini
 ssid=Your network name
@@ -279,7 +277,7 @@ psk=Your passphrase
 
 Save with `Ctrl+S` and exit with `Ctrl+X`. The file holds the passphrase in plain text. Keep it owned by root with mode `0600`. Anyone with passwordless `sudo`, including the Live console user, can read it. The installer skips this file. Configure Wi-Fi on the installed system.
 
-For a disk used with different adapters, put each pair under its card model. Use `[iwl7265]` for the GPD, `[qca6174]` for the XPS 9370 and `[iwl8265]` for the experimental ThinkPad station driver.
+For a disk used with different adapters, give each card a separate section. Use `[iwl7265]` for the GPD, `[qca6174]` for the XPS 9370 and `[iwl8265]` for the ThinkPad.
 
 ```ini
 [qca6174]
@@ -291,33 +289,59 @@ ssid=Home
 psk=Home passphrase
 ```
 
-An unlisted card stays idle unless you supply a complete `[default]` section or a pair before the first section. Each section needs both settings. Older releases only understand the flat format. Update the driver before using sections.
+An unlisted card stays idle unless you supply a complete `[default]` section or a pair before the first section. Each section needs both settings.
 
-The driver reads the file at startup. After booting back into CorgOS, check `wlan0` with `ip addr`. Use `sudo dmesg | grep ath10kd` on the XPS 9370 or `sudo dmesg | grep iwlwifid` on the MicroPC for driver messages. See `man 5 wifi.conf` for the file format.
+The ThinkPad’s Intel 8265 is enabled by default on standard x86-64 media and in both RAM USB slots. It checks for a Wi-Fi profile every three seconds. You can use Ethernet while setting up Wi-Fi. Re-enter the profile after each RAM boot. On a persistent installation with the Intel 7265D or QCA6174, reboot after saving. Check `wlan0` with `ip addr`. See `man 5 wifi.conf` for details.
 
-On the [XPS 8930](docs/xps_8930_bringup.md), try the Realtek Ethernet port first. The x86-64 builder includes its RTL8168F PHY patch and QCA9377 firmware for bring-up. The Realtek driver does not yet load the patch. The QCA9377 and Killer E2400 still need driver support.
-
-On the ThinkPad, the [8265 probe](docs/x1_carbon_gen6_bringup.md#intel-wireless-ac-8265) tests firmware startup, calibration and passive listening. The experimental [station mode](docs/x1_carbon_gen6_bringup.md#station-trial) can join WPA2-Personal networks on 2.4 and 5 GHz in a Live RAM trial. It supports HT20 and receive Block Ack. Build an x86-64 trial with `--recovery-slot <payload-directory> --iwl8265-station`, keep Ethernet connected for recovery and provision the profile after boot. Normal boots leave this card inactive.
+On the [XPS 8930](docs/xps_8930_bringup.md), use the Realtek Ethernet port. The QCA9377 and Killer E2400 are unsupported.
 
 Inspect interfaces and routes with `ip`, capture packets with `tcpdump`, inspect sockets with `netstat`, test reachability with `ping`, inspect hardware with `lspci`, `lsusb`, and `lsblk`, and monitor live CPU, memory, NVMe SMART, and process metrics with `btop`. Set the system hostname with `hostname` and update dynamic DNS records with `ddns`.
 
-Try `btctl selftest` for a Bluetooth Low Energy demonstration with a software controller. Use `sudo btctl status` to check the local service or `sudo btctl daemon-selftest` to exercise it without a radio. Use `lsbth` for a passive list and `sudo lsbth -v` for known HCI and firmware parameters and timing. Run `sudo btctl controllers` to [list compatible built-in controllers and USB dongles](docs/bluetooth_usb.md#selecting-a-controller) without starting a scan. The [firmware guide](docs/bluetooth_usb.md#probing-and-initializing-firmware) covers `probe` and `initialize` for supported controllers. Host root can control up to three radios with `btctl -a 1`, `-a 2` and `-a 3`. The [two-host test](docs/bluetooth_pairing.md) covers Numeric Comparison and reconnecting with a temporary bond. For desktop input, [authorize a paired keyboard or mouse at the local console](docs/bluetooth_pairing.md#desktop-input). See `man btctl` and the [Bluetooth validation notes](docs/bluetooth_plan.md) for hardware and pairing limitations.
-
-The SSH-2 server `sshd` starts automatically on port 22 with NIST P-256 key exchange (`ecdh-sha2-nistp256`) and ChaCha20-Poly1305 encryption. Remote connections support interactive PTYs and window resize events. Transfer files from another computer using SFTP or `scp -O`. Use `ssh` for outbound sessions.
-
-Corgit, `ssh` and `sshd` rotate session keys after 1 GiB of combined traffic or one hour with an open channel. A peer can request an earlier exchange. The shell or transfer continues on the same channel. The client checks the original host key again on every exchange.
+`sshd` listens on port 22. Connect with `ssh` and transfer files with SFTP or `scp -O`.
 
 System time synchronizes over SNTP with `ntpdate`. Time zones are configured in `/etc/timezone` using IANA names or `/etc/localtime` TZif binary files. Query or update the timezone with `date` or detect location and timezone with `geoip`.
 
 ```sh
 date --tz America/Los_Angeles
-date --set-tz Europe/Berlin
-geoip --set-tz
+sudo date --set-tz Europe/Berlin
+sudo geoip --set-tz
 ```
 
 As root, use `dmesg | more` or `dmesg | less` on the console, over interactive SSH, or in a `tmux` window. Space advances a page and `q` returns to the shell. Use `Ctrl+L` to repaint the display in either pager, `man` or `btop`. Without a terminal, both pagers pass the text through.
 
-Standard text, firmware, and inspection utilities include `find`, `grep`, `xxd`, `ls`, `cat`, `more`, `less`, `du`, `tree`, `dd`, `iso`, `mkfs`, `mount`, `umount`, `free`, `uptime`, `iostat`, `ps`, `kill`, `dmesg`, `acpi`, `efivar`, `fetch`, `cowsay`, and `sysctl`.
+### Bluetooth Low Energy
+
+CorgOS can use up to three [built-in USB controllers or external dongles](docs/bluetooth_usb.md#selecting-a-controller) at once. Radios start detached. Run `btctl` and `lsbth -v` in the foreground at the active local console. You can list local hardware without attaching a radio or scanning for nearby devices.
+
+#### Find a controller
+
+Open **Start → Connected Devices → Bluetooth** or run `desktop --bluetooth`. Press Tab to switch views and use the arrow keys or mouse wheel to scroll. The list updates when you plug in or remove a radio. Use the USB IDs and port to tell identical adapters apart. The desktop view is read-only. Its device numbers are USB slots on each bus. Use the IDs from `btctl controllers` when attaching.
+
+![Connected Devices showing the Barrot and TP-Link Bluetooth adapters passed through to CorgOS on the XPS 13 9370](docs/screenshots/bluetooth.png)
+
+| Command | What it shows |
+| --- | --- |
+| `lsbth` | Local Bluetooth USB devices, speed and port |
+| `lsbth -v` | Known HCI versions, firmware results and timing counters |
+| `btctl controllers` | Compatible controllers and the IDs to use for attachment |
+| `btctl -a 1 status` | Current state and last event for session 1 |
+
+#### Scan and pair
+
+Select a controller from `btctl controllers`. Use the same session number (1, 2 or 3) throughout. If the controller needs firmware, follow the [initialization guide](docs/bluetooth_usb.md#probing-and-initializing-firmware) and proceed directly to scanning once it is ready. Otherwise, replace `VID PID ID` with the two hexadecimal USB IDs and decimal enumeration ID and run the following commands.
+
+```sh
+btctl -a 1 attach VID PID ID
+btctl -a 1 status
+```
+
+Once the status shows `Ready`, run `btctl -a 1 scan 10`. After ten seconds, `btctl -a 1 devices` lists nearby peers. Use `btctl -a 1 cancel` to stop early.
+
+Use [LE Numeric Comparison](docs/bluetooth_pairing.md#connect-and-compare) to pair. Confirm only if all six digits match on both displays. Each controller keeps one bond in memory. A fault, detach or reboot clears it. Disconnect the peer before running `btctl -a 1 detach`.
+
+#### Desktop input
+
+A paired keyboard or mouse needs a separate [input grant at the active local console](docs/bluetooth_pairing.md#desktop-input). Only one wireless input device can control the desktop at a time. Devices requiring passkey entry or Just Works pairing are unsupported. Bluetooth audio is unavailable in this build.
 
 ### Web Browser
 
@@ -336,7 +360,7 @@ Sniff removes links to common ad networks and links marked as sponsored. Their l
 
 ### Feeds, Chat, and Mail
 
-Use `feeds` for headlines, `irc` for a live chat session and `matrix` to read or send messages in a room. The clients verify the server certificate and hostname. Check the clock with `date` before connecting. Outbound TCP handshakes time out after 15 seconds. DNS resolution and subsequent transfers have separate waits. After the last descriptor closes, TCP allows up to 30 seconds for the peer to acknowledge remaining data before freeing the buffers. Open connections have no such idle timeout.
+Use `feeds` for headlines, `irc` for live chat and `matrix` for room messages. Check the clock with `date` before connecting so the clients can verify server certificates.
 
 ```sh
 feeds -n 10 hn
@@ -350,15 +374,15 @@ matrix chat.example.org --token /home/alice/matrix.token read '!room:example.org
 matrix chat.example.org --token /home/alice/matrix.token calls '!room:example.org'
 ```
 
-`feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. `vfsd` checks ownership, links, mode and size on the file it reads. The clients take the file path on the command line and refuse redirects.
+`feeds` reads RSS, Atom and saved X API JSON. `--opml` lists subscriptions without fetching them. Feed documents and Matrix downloads are limited to 512 KiB. Live services may require API access or limit requests. Store each X or Matrix bearer token in a separate file you own with one link and mode `0400` or `0600`. Use a private directory on the root ext filesystem or in `/tmp`. The token must fit in 4096 bytes. The clients take the file path on the command line and refuse redirects.
 
 IRC uses TLS on port 6697 by default. Type `/help` for commands. SASL is unavailable. Matrix takes the homeserver address directly. Use `send` in place of `read` to type one line for a plaintext room. After reading your line, the client checks the room state and refuses to send if the room is encrypted or the state check fails. Encrypted chat messages appear as placeholders. [Snout calls](#matrix-and-element-calls) support end-to-end encrypted media.
 
 Use `calls` or [`snout --matrix-calls`](docs/snout.md#inspect-a-room-without-joining) to list participants and check LiveKit availability in an unencrypted room without joining its call.
 
-Choose **PawPost** from Start, run `desktop --pawpost`, or use `pawpost tui` on the console or over SSH. Both interactive clients open the newest 50 messages without marking them as read. They display plain text and let you save or send binary attachments. A valid system clock and trusted TLS certificate are required.
+Choose **PawPost** from Start, run `desktop --pawpost`, or use `pawpost tui` on the console or over SSH. The terminal needs at least 48 columns and 14 rows. Both clients list up to 50 recent messages. You can read plain text without marking a message as read, save attachments and send files.
 
-Press F2 at sign-in for mailbox.org, Gmail or iCloud, or enter the IMAP and SMTP servers yourself. Use an app password authorized for both hosts. The password stays in the current session. See the [mail guide](docs/mail.md) for server settings, attachment limits and supported authentication.
+At sign-in, press `Ctrl+P` in the terminal or `F2` on the desktop to choose mailbox.org, Gmail or iCloud. You can also enter the servers yourself. PawPost checks the TLS certificate for each server, so make sure the clock is correct. Use an app password authorized for both hosts. PawPost signs in to IMAP to list your mail and connects to SMTP when you send. See the [mail guide](docs/mail.md) for server settings, shortcuts and attachment limits.
 
 The original `mail` and `desktop --mail` commands still work. One-shot commands prompt on a terminal. They use IMAP LOGIN on port 993 and SMTP AUTH PLAIN on port 465 over implicit TLS. Append `:PORT` to override either port. Use `list` to find the UID. The CLI reads raw messages up to 256 KiB and sends a single UTF-8 text file up to 256 KiB.
 
@@ -368,15 +392,13 @@ pawpost read imap.example.org alice 42
 pawpost send smtp.example.org alice alice@example.org bob@example.org 'Test message' /home/alice/note.txt
 ```
 
-The [mail plan](docs/mail_031.md) covers the design and further work.
-
-![CorgOS console showing a detached session, leap day, feeds and Matrix messages from offline test files](docs/screenshots/terminal.png)
+![CorgOS console showing a detached session, leap day, feeds and Matrix messages](docs/screenshots/terminal.png)
 
 ### DNS and network throughput
 
 Use `nslookup example.org` for an address or `nslookup -type=MX example.org` for mail servers. An optional final IPv4 address selects a specific DNS server.
 
-To measure one TCP stream between two machines, run `iperf -s -1` on the receiver and `iperf -c 192.0.2.1 -t 10` on the sender, substituting the receiver's address. Add `-R` on the client to reverse direction. Either side can use the standard iperf3 program. The CorgOS shell accepts `iperf3`, `ipperf` and `nslokkup` as aliases.
+To measure one TCP stream between two machines, run `iperf -s -1` on the receiver and `iperf -c 192.0.2.1 -t 10` on the sender, substituting the receiver's address. Add `-R` on the client to reverse direction. Either side can use the standard iperf3 program. You can also run `iperf3` on CorgOS.
 
 ### Included Commands
 
@@ -397,13 +419,11 @@ To measure one TCP stream between two machines, run `iperf -s -1` on the receive
 
 [Corgit](docs/corgit.md) works with local repositories and Git servers over HTTPS or SSH. Inspect history with `log` and `show`, review working and staged changes with `status` and `diff`, then commit the index. Corgit tracks upstream branches, fetches incremental updates, switches branches, tags releases, merges and rebases linear history. Use [`--resolve`](docs/corgit.md#resolve-conflicts) to inspect and resolve conflicting files before changing the worktree. Use `reflog` to find an earlier tip and `--force-with-lease=OID` to replace a known remote tip.
 
-Corgit can index a pack as it arrives and resolve independent deltas on several CPUs. For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
+For a smaller HTTPS clone, use [`--depth 1` for the latest revision or `--filter=blob:none` to skip historical file contents](docs/corgit.md#smaller-https-clones).
 
 Use [`clone --recurse`](docs/corgit.md#clone-with-submodules) to check out pinned submodules such as CorgOS's `edk2-uefi`. Each successful clone reports the total time, network pack bytes, logical writes, checkout size and counts of files, refs and submodules.
 
-In a filtered clone, Corgit can write verified files while the next batch downloads. It reuses data decoded during indexing and keeps the checkout index private until all batches succeed. Later, `show`, `cat-file`, `checkout` and `switch` can retrieve missing files from an anonymous HTTPS origin. Use `fetch --deepen 5` to add five generations of history or `fetch --unshallow` to retrieve the remaining history.
-
-The [parallel checkout test](docs/corgit.md#two-parallel-linux-checkouts) clones the first Linux commit twice over HTTPS as `corgi`. The [full-history test](docs/corgit.md#two-full-linux-histories) runs two clones from a packed mirror or over loopback HTTPS, checks out a tag and switches both repositories back to the original branch.
+After a filtered clone, `show`, `cat-file`, `checkout` and `switch` can retrieve missing files from an anonymous HTTPS origin. Use `fetch --deepen 5` to add five generations of history or `fetch --unshallow` to retrieve the remaining history.
 
 ### Users, Limits, PKI, and Jails
 
@@ -413,11 +433,9 @@ List authorized accounts explicitly in the `sudo` group in `/etc/group`, for exa
 
 TLS CA bundles reside under `/etc/ssl/certs` and `/etc/pki/tls/certs` with mode `0644`, and X.509 Certificate Revocation Lists load from `/etc/ssl/crl.pem`, `/etc/ssl/crls.pem`, and `/etc/pki/tls/crl.pem`. HTTPS utilities (`pkgget`, `ddns`, `geoip`, `jail`) check the certificate chain, SAN hostname, validity dates, and loaded revocation lists by default. They reject untrusted endpoints unless `-k` or `--insecure` is supplied explicitly. The `pkgget` options `--ca` and `--crl` require readable, valid PEM files.
 
-Private key directories `/etc/ssh`, `/etc/ssl/private`, and `/etc/pki/tls/private` are restricted to mode `0700` owned by root. The `sshd` daemon (mode `0700`, root only) prevents duplicate listeners by binding the requested port. Its PID file `/var/run/sshd.pid` (or `/var/run/sshd-PORT.pid` for other ports) is advisory. On first boot, `sshd` generates a unique CSPRNG ECDSA P-256 host key at `/etc/ssh/ssh_host_ecdsa_key` (`0600`) and refuses private keys with permissive modes or mismatched ownership. The `ssh` client enforces the same `0600` checks on identity files.
+Keep `/etc/ssh`, `/etc/ssl/private` and `/etc/pki/tls/private` owned by root with mode `0700`. SSH private keys must belong to their owner and have mode `0600`. The server creates its own host key on first boot. RAM boots generate a fresh identity.
 
-Core microkernel servers start from the initrd outside the regular process table and require the `ServerBootConfig` capability page supplied by `/init`. Regular users cannot start or kill system daemons or `sshd`.
-
-As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root (`CapRights::CONTROL`) can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
+As host root, inspect UEFI Runtime NVRAM variables with `efivar list`, `efivar info`, and `efivar boot`. Host root can update them with `efivar set`, `efivar delete`, `efivar bootnext <XXXX|clear>`, and `efivar bootorder <XXXX,...>`. `BootNext` requests a one-time boot of a four-digit hexadecimal entry such as `0002`. Some firmware ignores it, including the [GPD MicroPC firmware](docs/gpd_micropc_bringup.md).
 
 Create confined Linux and FreeBSD ELF64 jails from `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` root archives with `jail`, attaching memory, CPU, disk, bandwidth, and packet filter rules. When a user account has its `/etc/passwd` home directory inside a jail root (such as `/linux/home/<user>` or `/jails/<name>/home/<user>`), login attaches the process to the jail, remaps its working directory and `HOME` into the jail namespace, strips host capabilities, and confines path and symlink resolution to the jail.
 
@@ -441,29 +459,21 @@ Use these commands as host root on a running system.
 | `perf stacks 3` | Sample over three seconds |
 | `iostat` | Block I/O counters |
 
-`/proc/stacks` requests a snapshot from each online processor. Each entry gives the CPU and its state, with the thread and frames when available. An idle, offline or unresponsive CPU is identified in the report. Reads within 100 ms may reuse the same snapshot. The periodic profiler can remain off.
+If a stack trace shows only offsets or `[unresolved]`, use the symbol maps from the same build. Save the private `/etc/kernel.syms` and `/etc/syms/` before upgrading. See [Debugging and Profiling](#debugging-and-profiling) for crash analysis.
 
-User frames keep the original PC and include the image-relative address (`rva`) or interpreter offset (`interp_rva`) when available. The snapshot captures the load addresses before an address space can be reused. A matching private map in `/etc/syms/` adds `module!function+offset`. Keep each program and its map from the same build. If a map is missing or fails validation, `/proc/stacks` still shows the numeric frames.
+Only host root can read these histories. Save any records you need before rebooting or restarting the process server.
 
-The image builder checks generated maps against the reader limits of 4,096 symbols and 256 KiB per map. Both `/proc/stacks` and `perf stacks` use bounded caches and account for return addresses at function boundaries.
-
-Kernel frames in `/proc/stacks`, `perf` and crash records use offsets from the kernel image base. Frames outside kernel text show `out-of-image`. A missing or mismatched map leaves the offset marked `[unresolved]`. Save the private `/etc/kernel.syms` before upgrading. Run `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host to resolve a saved crash. You can supply several maps. The tool checks the recorded Git revision, architecture, CPU target and GNU build ID for each crash.
-
-Only host root can read kernel logs, core dumps, firmware tables, UEFI variables, GPU registers in `/proc/gfx`, NVMe identity and partition data, stack samples and symbol maps, capture packets, or take screenshots. The kernel checks the diagnostic capability on direct calls. Dropping privileges also closes private file descriptors and ends active packet captures. The protected programs are `acpi`, `dmesg`, `e2fsck`, `efivar`, `perf`, `screenshot`, `sshd`, and `tcpdump`.
-
-Host root can review console logins and unlock attempts, SSH authentication, `su` and `sudo` with `dmesg --logins`. The report includes totals and keeps the latest 128 successes and 128 failures separately. SSH clients can offer several keys before authenticating. The last 32 declined unsigned offers appear with `result=declined` and `method=key-offer` in a separate count. Each entry includes a sequence number, Unix time, result, account and source. SSH records include the peer and authentication method for shells, remote commands and file transfers. The process server keeps this history in memory, separate from the kernel log. It disappears on restart. Passwords and keys stay out of the report.
-
-`dmesg --exec` shows a separate total and the last 256 programs the process server started with effective UID 0. It records the time, PID, parent PID, original login UID, jail ID, executable path and, when different, the resolved image. A command run through `sudo` retains the caller's login UID. Paths use percent escapes and show `[truncated]` past 192 encoded bytes. Arguments, environment variables, shell built-ins and forks without a new executable are excluded. Reading the history starts `dmesg` and records that launch too.
-
-`dmesg --limits` counts denied writes, descriptor allocations and forks that hit a per-user limit. Repeated attempts by the same UID against the same resource and limit share one entry for 60 seconds from the first denial. Each entry gives the first and last times in milliseconds since boot, the count and the most recent request, PID and program name. For `file_bytes`, the request is the attempted end offset in bytes. The total includes groups older than the 64 retained. These three histories are private to host root and reset when the process server restarts.
-
-A noisy process has a per-second debug output budget. The next accepted message reports suppressed writes. Panic output stays available. Limits on temporary files, core storage and per-user resources also apply during normal operation. See [Daemon Supervision and Driver Model](#daemon-supervision-and-driver-model) for the limits and reboot record.
+| Command | What to look for |
+| --- | --- |
+| `dmesg --logins` | Console logins, unlocks, SSH authentication, `su` and `sudo`. A declined SSH key offer can precede a successful login. |
+| `dmesg --exec` | Programs launched as root, including the original user for a `sudo` command. Arguments and environment variables are omitted. |
+| `dmesg --limits` | Denied writes, descriptor allocations and forks. Repeated attempts can appear as a single entry with a count. |
 
 ### Filesystems
 
-Use `mount <source> <mountpoint>` to mount a filesystem. The ext driver requires 4 KiB blocks and 32-bit block addresses. It reads and writes block-mapped ext2 and ext3 files without replaying or updating the ext3 journal. Ext4 extent trees are read-only.
+Use `sudo mount <source> <mountpoint>` to mount a filesystem. The ext driver requires 4 KiB blocks and 32-bit block addresses. It reads and writes block-mapped ext2 and ext3 files without replaying or updating the ext3 journal. Ext4 extent trees are read-only.
 
-On every boot, including after a panic or an unclean shutdown, `vfsd` checks the root before account setup and before it starts serving requests. The read-only check covers classic 4 KiB ext2 allocation maps, inode and block references, directory entries, reachability, link counts, and the owners and permissions of system paths. It checks the directory entries themselves without following symlinks. The check also runs when `vfsd` restarts.
+CorgOS checks the root filesystem at startup. As host root, use these commands to inspect the result or check an offline image.
 
 | Command | Report |
 | :--- | :--- |
@@ -474,11 +484,9 @@ On every boot, including after a panic or an unclean shutdown, `vfsd` checks the
 
 The report includes counts, elapsed time at startup, and up to 32 diagnostics. `dmesg` logs the startup result. The command exits with 0 for a completed check without errors (warnings are possible), 4 for errors, 8 for an incomplete or unavailable check, and 16 for invalid arguments. An unsupported layout, a failed read, or a scan limit gives an incomplete result.
 
-The startup check reads up to 98,304 metadata blocks and checks a ten-second deadline between batches. A blocked device request can exceed that time. The checker can examine up to 393,216 allocated user inodes, 524,288 directory entries and 8 MiB of names. Large source checkouts can reach these limits. An incomplete report identifies the limit and shows how far the check got.
+Structural damage or unreadable metadata can leave the root read-only. Check `/proc/mounts` for `ro` and `/proc/e2fsck` for the reason. An incomplete check does not establish that the filesystem is clean.
 
-Startup continues after the check. If the checker finds structural damage or cannot read metadata, the root stays read-only until remount. Look for `ro` in `/proc/mounts` and the reason in `/proc/e2fsck`. Permission findings, warnings and an expired scan budget alone leave the root writable. CorgOS does not repair the filesystem or replay a journal. Check a backup of the unmounted volume from Linux before attempting repairs.
-
-Before reporting an orderly shutdown, CorgOS flushes user data, writes the shutdown summary and flushes again. If the first flush fails, the disk keeps its earlier checkpoint. A failed flush is reported as `shutdown_sync_failed` in the UEFI fallback when available. A reset during a write can still leave an ext2 volume inconsistent.
+Use `sudo poweroff` or `sudo reboot` before removing power. A forced reset can leave an ext2 volume inconsistent.
 
 CorgOS also mounts FAT32 volumes (read/write with LFN support), ISO 9660 images and discs with Rock Ridge extensions, and read-only NTFS, HFS+, APFS, and OS/2 HPFS volumes.
 
@@ -529,6 +537,7 @@ The planned system Rust compiler is [badc](https://github.com/kromych/badc) once
 
 ### Development plans
 
+- [0.3.0 release requirements](docs/release_030.md) and [mail validation](docs/mail_031.md#reproduce-the-checks).
 - [Cloud storage and desktop mail](docs/cloud_and_desktop_mail.md) covers provider support, shared desktop work and acceptance tests.
 - [Bluetooth and nearby file sharing](docs/bluetooth_plan.md) describes the Low Energy host, `btctl selftest`, software controller tests, firmware and remaining hardware work.
 
@@ -568,12 +577,14 @@ CI keeps each target's images and checksums as Actions artifacts for 14 days. Pu
 
 The installer keeps its loader, kernel and boot configuration in the root-only `/usr/share/corgos-boot` directory. With `--skip-build`, the media builder checks the CPU target, Git revision and file hashes against the last completed release build. Rebuild after switching CPU targets or updating the checkout.
 
-Run the installation, storage and console tests separately in QEMU. They run `sudo install` as `corgi`, boot the installed system with a new password and group, and use disposable disks to verify installer preflight, fallback loader handling, standalone UEFI boot, USB unplug during I/O, login, `sudo`, restricted command diagnostics, private Wi-Fi configuration in `nano`, ordinary user `tmux` sessions and processor snapshots. The internal storage test uses an existing x86-64 release build. It boots AHCI and NVMe disks by label and by GUID, writes to the selected root, and checks every sector outside it for changes. It checks both bus traces for a flush after the final write. With a missing GUID it verifies that the whole disk stays unchanged. The GUID tests reopen each disk after parallel I/O and verify the startup filesystem report, persisted contents and previous build. The SSH test uses an ephemeral client key and a loopback-only guest. It checks login and execution records, pagers on a resized terminal, and reattaching to a tmux session after losing the SSH connection.
+Run installation and storage tests on disposable QEMU disks. For the internal installer, build the x86-64 Live ISO first. The tests cover partition and gap selection, neighboring data, EFI loaders, root selection by GPT GUID, account setup and rejected operations.
 
 ```sh
-python3 tools/test_bluetooth.py --daemon
 python3 tools/test_live_install.py
 python3 tools/test_internal_storage.py
+python3 tools/build_live_media.py -a x86_64 --skip-build
+python3 tools/test_internal_install.py
+python3 tools/test_bluetooth.py --daemon
 python3 tools/usb_hotplug_stress.py
 python3 tools/test_console.py -a x86_64
 python3 tools/test_console.py -a aarch64 --accel
@@ -585,14 +596,15 @@ python3 tools/test_https8.py -a aarch64 --accel
 python3 tools/test_userland.py
 ```
 
-Use the release binaries for these audio and network checks. The mixing test needs FFmpeg and a local Freedoom IWAD containing `DEMO1`. Bark plays a calibration tone on tty1. On tty2 a second player plays a different tone, then DOOM runs with sound effects. The test checks the mixer counters and the captured HDA waveform for both pairs. The network test uses loopback DNS fixtures and a local `iperf3` executable for both client and server tests. Add `-a aarch64` to test ARM64.
+Use the release binaries for these audio and network checks. The mixing test uses FFmpeg. Two logins as `corgi` run Bark on different consoles. The test checks the mixer counters and verifies that both tones overlap in the HDA waveform. To include DOOM sound effects, supply a local Freedoom IWAD containing `DEMO1`. The network test uses loopback DNS fixtures and a local `iperf3` executable for both client and server tests. Add `-a aarch64` to test ARM64.
 
 ```sh
+python3 tools/test_bark_doom.py --mix-only
 python3 tools/test_bark_doom.py --wad /path/to/freedoom1.wad
 python3 tools/test_net_tools.py
 ```
 
-The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks incremental updates, idle output, resize and quit in `bark` and all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
+The SSH and desktop tests use the release binaries from `./run.py -b -r`. The SSH test pins the disposable guest host key and checks that remote root cannot play sound or operate Bluetooth. It checks incremental updates, idle output, resize and quit in all three terminal games. It also exercises `btop` and `screensaver` in a small window, scrolls a manual page and piped logs, resizes a pager inside `tmux` and reattaches after a disconnect. The desktop test runs with the network disabled. It starts the desktop as `corgi` and root, checks capture restrictions and pre-login and background refusals, switches away from a running desktop with a USB keyboard, compares the clock with `date` after an offline GeoIP lookup and reopens the saved desktop PNG. Run it again with `--ps2` for a PS/2 keyboard and UART console. Use `--output target/userland` with a new directory to keep the disk and logs. Hosted mail and chat tests use local fixtures. They do not submit mail or post to live services.
 
 The HTTPS test uses release binaries, OpenSSL and a temporary loopback TLS server. Two QEMU adapters have identical IPv4 addresses on separate networks. The default uses VirtIO-Net. Pass `--usb-net` to exercise two CDC-ECM adapters through `xhcid` and `netd`. The server waits for all 32 transfers and deliberately sends one wrong byte count in a later run to check failure handling.
 
@@ -629,7 +641,9 @@ Project source and configuration files stay at or below 200,000 bytes and functi
 
 ### Bare-Metal Verification
 
-On the [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md), keep Windows first and use F12 to boot from USB. The 8265 Wi-Fi driver is in development. Use an RTL8153 USB Ethernet adapter for SSH.
+Run `btctl selftest` and `btctl daemon-selftest` before testing physical radios. For automated testing over SSH, see [lab image permissions](docs/bluetooth_linux.md#optional-ssh-access-in-test-images). See the [controller results](docs/bluetooth_linux.md#corgos-on-the-dell) and [release checks](docs/bluetooth_plan.md#release-criteria-for-030).
+
+On the [ThinkPad X1 Carbon Gen 6](docs/x1_carbon_gen6_bringup.md), use F12 to boot from USB. Keep an RTL8153 USB Ethernet adapter connected for recovery while testing Wi-Fi.
 
 For Fedora installations, follow the [dual-boot update and recovery procedure](docs/bare_metal_update.md). Keep Linux as the default and use a one-shot boot into CorgOS. The [XPS 13 9370](docs/xps_9370_bringup.md) uses UEFI `BootNext`. The [GPD MicroPC](docs/gpd_micropc_bringup.md) uses a one-shot GRUB entry. Both use `watchdog_sec = 30`. A temporary `auto_reboot_sec` also bounds the test if the kernel keeps refreshing the watchdog but userspace stops responding.
 
@@ -664,6 +678,8 @@ For a profile under load, run `sudo perf stacks 5 --hz 199 --top 12` from a seco
 To exercise SSH and the RAM filesystem together, run the [concurrent SCP test](docs/stress_scp.md) from another computer. It starts uploads and downloads together, checks every file byte for byte and removes the temporary files. Use three pairs per interface on a two-adapter host to leave four SSH sessions available.
 
 ### Debugging and Profiling
+
+Use `python3 tools/symbolize_crash.py crash.log path/to/kernel.syms` on the build host. The tool matches saved reports by revision, architecture, CPU target and build ID. For user frames, use the image-relative address and the matching map under `/etc/syms/`.
 
 The kernel debugger is off by default. Set `wait_for_start = true` in the boot INI for a trusted serial UART or supported x86-64 USB xHCI Debug Capability (DbC) connection. This gives the attached debugger full kernel access. It cannot be enabled after boot.
 
@@ -737,7 +753,7 @@ A native syscall outside the role's allowed set terminates the caller with `SIGS
 
 The root process `init` enumerates PCIe/ECAM bridges and ACPI tables, mints scoped MMIO, IO port, and MSI/MSI-X/IOAPIC IRQ capabilities for each discovered device, validates the daemon dependency DAG, and starts services strictly after their dependencies signal readiness.
 
-Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM, Bluetooth HCI), `bluetoothd` (Low Energy central, detached at startup), `nvmed` (PCIe NVMe 1.4 with GPT partition bounds), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
+Hardware services include `seriald` (VirtIO console, 16550A UART, PL011, or PS/2 keyboard), primary storage (`blkdevd` or `ahcid`), `xhcid` (USB 3.x host, hubs, HID, SCSI mass storage, CDC-ECM, Bluetooth HCI), `bluetoothd` (Low Energy central and peripheral, detached at startup), `nvmed` (PCIe NVMe 1.4 with GPT partition bounds), `gfxd` (Intel Gen9 2D acceleration, HDMI/USB-C hotplug, Wayland-style compositor), `audiod` (Intel HDA), and network link drivers (`rtl8168d`, `iwlwifid`, `ath10kd`).
 
 `init` selects a stable CPU for each driver and its interrupt route. It uses separate physical cores first, then SMT siblings, and shares CPUs when needed. With the documented XPS 9370 topology, NVMe, xHCI, Wi-Fi and audio use different cores. On the four-CPU GPD MicroPC, AHCI, xHCI, Wi-Fi and Ethernet get separate CPUs before audio shares one. Restarts reuse the assignment. Ordinary processes can still run on those CPUs.
 

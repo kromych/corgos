@@ -1,6 +1,15 @@
 # Bluetooth audio for Bark, Howl and Snout
 
-**Plan for 0.3.1, 29 December 2026.** Qualify the [0.3.0 host and USB transport](bluetooth_plan.md#release-criteria-for-030) first. The audio goals are stereo playback in Bark and private voice notes in Howl. These are planned features. The current physical audio path is HDA.
+**Release target 0.3.0.** Qualify the [0.3.0 host and USB transport](bluetooth_plan.md#release-criteria-for-030) first. The audio goals are stereo playback in Bark and private voice notes in Howl. These are planned features. The current physical audio path is HDA.
+
+The [WH-1000XM4 trial](bluetooth_linux.md#sony-wh-1000xm4-on-the-dell) used Fedora for the Bluetooth link. In software, the [SDP client](../corgos/bluetooth/src/sdp.rs) resolves Audio Sink and Hands-Free services. A [two-channel test](../corgos/bluetooth/src/classic/tests/stream.rs) negotiates AVDTP, sends an encoded SBC frame over a separate media channel and closes both channels. To check the encoder against an independent decoder, install FFmpeg and run the following from the repository root.
+
+```sh
+cargo test --frozen -p corgos_bluetooth --lib
+cargo test --frozen -p corgos_bluetooth --test sbc_interop -- --ignored --nocapture
+```
+
+The decoder check uses synthetic input at 44.1 and 48 kHz in mono, stereo and joint stereo. Measure delay, gain and correlation per channel. These tests leave the physical radio and microphone closed. Native Classic link setup, routing, voice transport and physical headset qualification remain open.
 
 ## Which profile comes first?
 
@@ -75,13 +84,13 @@ Allow **14–24 engineer-weeks** through the first qualified playback and record
 
 ## Validation gates
 
-For **0.3.1**, exercise these paths in both guest architectures, then repeat on the first supported controller and headset.
+For **0.3.0**, exercise these paths in both guest architectures, then repeat on the first supported controller and headset.
 
 - Mix two Bark streams with distinguishable synthetic tones and verify both on the sink. Exercise a second console, pause, volume, mute and underrun. Confirm that neither a headset request nor a playback client can start capture.
 - Use Howl directly, through `record` and through `snout --record`. Check WAV and MP3 length, file permissions, cancellation, existing files, microphone indication, sample gaps and final close. Reject input from the wrong peer or an expired generation. No playback samples may enter a voice note.
 - Cycle stereo → voice note → stereo 100 times with a synthetic peer. Inject denied permission, delayed start, unplug, sleep, daemon exit and an obsolete completion at every transition. Verify buffer, capability and lease counts return to baseline. Run a 30-minute playback soak, measuring queue age, stalls and Wi-Fi loss. Keep every physical recording under its individual grant.
 
-For **Snout after 0.3.1**, add the following checks.
+For **Snout after 0.3.0**, add the following checks.
 
 | Stage | Required evidence |
 | --- | --- |

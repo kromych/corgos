@@ -2,19 +2,23 @@
 
 See [Linux reference captures](bluetooth_linux.md) for the Dell and GPD pairing results, eBPF and Wireshark instructions, and the Barrot failure modes.
 
-The [xHCI server](../corgos/user/servers/src/bin/xhcid.rs) records the active configuration during normal USB enumeration. Bluetooth stays idle until host root requests attachment through the [private endpoint](../corgos/abi/src/bt_usb.rs). A missing or ambiguous match leaves the hardware alone.
+The [xHCI server](../corgos/user/servers/src/bin/xhcid.rs) records the active configuration during normal USB enumeration. The radio stays idle until an authorized user requests a probe, initialization or attachment. Only `bluetoothd` uses the [private USB endpoint](../corgos/abi/src/bt_usb.rs). A missing or ambiguous match leaves the hardware alone.
 
 ## Selecting a controller
 
 On the desktop, choose **Connected Devices → Bluetooth** or run `desktop --bluetooth`. Switch tabs with Tab, Left or Right. Use the arrow keys or wheel to scroll. The device number is the USB slot on that bus. The desktop reads the same inventory as `lsbth` and never starts a scan or grants input access.
 
-Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port. Use `sudo lsbth -v` for the IDs of compatible controllers, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio. [Desktop input](bluetooth_pairing.md#desktop-input) requires a separate local grant for an authenticated peer.
+Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port.
 
-Run `sudo btctl controllers` to list compatible built-in radios and external USB dongles. The command reads a snapshot of up to 96 compatible interfaces and reports truncation. Each line includes a decimal ID, hexadecimal VID:PID, bus, slot and dotted port path. An attached controller is marked. The separate `btctl devices` command shows nearby LE devices after a scan.
+For more detail, sign in at the active, unlocked console with your regular account. Run `lsbth -v` and `btctl` directly in the foreground without `sudo` or redirection. See [concurrent lab checks](bluetooth_pairing.md#concurrent-lab-checks) for the test-only SSH exception. [Desktop input](bluetooth_pairing.md#desktop-input) always requires a separate local grant for an authenticated peer.
 
-For a unique match, use `sudo btctl attach VID PID`. If two controllers have the same VID and PID, use `sudo btctl attach VID PID ID` with the current decimal ID from the listing. An ID selects only that enumerated device and must match both hexadecimal values. A replacement in the same slot gets a new ID. Run the listing again after unplugging, rebooting or restarting the USB service.
+`lsbth -v` shows compatible controller IDs, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio. Remove controller addresses before sharing the output.
 
-Attachment initializes the selected controller, including a standard HCI Reset. Check `sudo btctl status` for Ready before starting a scan. Stop scans with `sudo btctl cancel` and disconnect active links with `sudo btctl disconnect` before `sudo btctl detach`. Detach releases the lease and preserves the device ID while plugged in. A lost controller never triggers automatic selection of another one.
+Run `btctl controllers` to list compatible built-in radios and external USB dongles. The command reads a snapshot of up to 96 compatible interfaces and reports truncation. Each line includes a decimal ID, hexadecimal VID:PID, bus, slot and dotted port path. An attached controller is marked. The separate `btctl devices` command shows nearby LE devices after a scan.
+
+For a unique match, use `btctl attach VID PID`. If two controllers have the same VID and PID, use `btctl attach VID PID ID` with the current decimal ID from the listing. An ID selects only that enumerated device and must match both hexadecimal values. A replacement in the same slot gets a new ID. Run the listing again after unplugging, rebooting or restarting the USB service.
+
+Attachment initializes the selected controller, including a standard HCI Reset. Check `btctl status` for Ready before starting a scan. Stop scans with `btctl cancel` and disconnect active links with `btctl disconnect` before `btctl detach`. Detach releases the lease and preserves the device ID while plugged in. A lost controller never triggers automatic selection of another one.
 
 Matching uses interface descriptors and endpoints, independent of vendor. The listing confirms the USB transport only. A device may still need firmware or lack Low Energy central support.
 
@@ -24,14 +28,14 @@ The [interface matcher](../corgos/usb/src/bt_hci.rs) supports the [legacy USB HC
 
 ## Probing and initializing firmware
 
-Choose one current ID from the passive inventory. For example, if the Intel controller is ID 42 in that listing, use these commands.
+Choose a current enumeration ID from `btctl controllers`. For example, if the Intel controller is ID 42 in that listing, use these commands.
 
 ```sh
-sudo btctl -a 1 probe 8087 0a2b 42
-sudo btctl -a 1 status
+btctl -a 1 probe 8087 0a2b 42
+btctl -a 1 status
 ```
 
-A probe sends vendor identification reads or the standard Read Local Version command. It releases the USB lease without resetting or programming the radio. Wait for `Detached` with `Probe complete`. For a supported revision run `sudo btctl -a 1 initialize 8087 0a2b 42`, then check status until `Ready`. Initialization repeats the identification checks under one continuous USB lease. It can load volatile firmware before bringing up HCI. The ordinary `attach` path skips the firmware driver.
+A probe sends vendor identification reads or the standard Read Local Version command. It releases the USB lease without resetting or programming the radio. Wait for `Detached` with `Probe complete`. For a supported revision run `btctl -a 1 initialize 8087 0a2b 42`, then check status until `Ready`. Initialization repeats the identification checks under one continuous USB lease. It can load volatile firmware before bringing up HCI. The ordinary `attach` path skips the firmware driver.
 
 | Controller | Identification and programming |
 | --- | --- |
@@ -44,7 +48,7 @@ The [boot driver](../corgos/user/servers/src/bin/xhcid/bt_boot.rs) takes its ima
 
 ## Ownership and recovery
 
-The [driver](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) permits three simultaneous Bluetooth leases per xHCI host, with at most one lease per USB slot. `bluetoothd` maintains three independent sessions. Choose a slot with `sudo btctl -a 2 attach VID PID ID`. Use the same slot on every subsequent command. Slots 1 through 3 are available, with slot 1 as the default. The USB enumeration ID identifies a physical controller. The slot identifies its service session. `sudo btctl -a 2 stats` reports retries, command latency and the longest scheduling delay. A generation identifies each lease across all buses, even if two buses use the same slot number. Every service pass collects completions for all active leases and waits until the earliest deadline.
+The [driver](../corgos/user/servers/src/bin/xhcid/bluetooth.rs) permits three simultaneous Bluetooth leases per xHCI host, with at most one lease per USB slot. `bluetoothd` maintains three independent sessions. Choose a slot with `btctl -a 2 attach VID PID ID`. Use the same slot on every subsequent command. Slots 1 through 3 are available, with slot 1 as the default. The USB enumeration ID identifies a physical controller. The slot identifies its service session. `btctl -a 2 stats` reports retries, command latency and the longest scheduling delay. A generation identifies each lease across all buses, even if two buses use the same slot number. Every service pass collects completions for all active leases and waits until the earliest deadline.
 
 Each lease uses three transfer rings and one private DMA page. The host passes one regular shared page per transfer. The driver copies one complete outbound command or ACL packet, or returns one inbound fragment with its kind and byte count. USB carries no H4 prefix. Reassembly and HCI command credits belong to the host.
 

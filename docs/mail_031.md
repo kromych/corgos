@@ -1,16 +1,16 @@
-# PawPost for the terminal and desktop in CorgOS 0.3.1
+# PawPost for the terminal and desktop in CorgOS 0.3.0
 
 **Proposed release plan.** A user should be able to sign in to a public mail server, find a message, save an attachment, reply with another file and confirm receipt from either interface. Start with mailbox.org and a manual IMAP/SMTP profile. Exercise the same path with iCloud and eligible Gmail accounts. Record each provider and sign-in method tested. This plan expands the [earlier desktop mail estimate](cloud_and_desktop_mail.md#desktop-mail).
 
 ## Delivery status
 
-Start PawPost from the desktop menu, with `desktop --pawpost` or with `pawpost tui`. The `mail` and `desktop --mail` aliases preserve existing scripts. The [user guide](mail.md) describes the implemented clients and the exact scope of the public server checks. This document keeps the original plan for comparison.
+Start PawPost from the desktop menu, with `desktop --pawpost` or with `pawpost tui`. The `mail` and `desktop --mail` aliases preserve existing scripts. The [user guide](mail.md) describes the implemented clients. This document keeps the original plan for comparison.
 
 Both interfaces now use the same interactive model, verified transport and file operations. A fresh worker inherits a request and returns bounded display data over one pipe. Cancelling an operation stops the worker. The one-shot text commands retain their original implementation.
 
 The first release uses bounded whole-message fetches. Saving rechecks the mailbox identity and selected bytes before publication. Sending verifies the file against its original digest. Drafts live in memory for the session. Partial IMAP fetches, streaming MIME, reopening saved drafts, cleanup after abrupt power loss, OAuth and Proton Bridge are follow-up work. The test fixture verifies authenticated transfers. The public endpoint tests stop before sign-in.
 
-## Starting point before 0.3.1
+## Original command-line client
 
 The [mail command](../corgos/user/apps/src/bin/pawpost.rs) is a one-shot CLI. Keep `mail list`, `mail read` and `mail send`, their prompts and exit status. The [manual](../data/man/man1/pawpost.1) describes the current limits. These were the only mail interfaces at the start of this work.
 
@@ -88,3 +88,11 @@ These estimates are engineer-weeks for someone familiar with CorgOS. The TUI and
 **Disposable guests.** Add `tools/test_mail.py` using the [temporary TLS fixture](../tools/fixture_tls.py) and isolated IMAP and SMTP servers with no relay or external delivery. Only the temporary CA certificate enters the test guest. In x86-64 and AArch64 guests, send from the TUI, read and save in Mail, then reply with a different file from Mail and save in the TUI. Compare lengths and SHA-256 digests independently. Exercise narrow screens, desktop scaling, keyboard and mouse input, slow responses, interrupted transfers, session switches, clean worker exit and terminal restoration. Verify file ownership, modes, no overwrite, no secret-bearing dumps and no fixture trust in release images.
 
 **Authorized provider checks.** Keep real accounts outside CI and images. With explicit permission for the account, recipient and send, use designated test mailboxes and harmless generated files. Confirm submission and independent arrival, unchanged read flags, both directions of attachment transfer, rejection after revocation and successful sign-out. Record provider, sign-in method, architecture, build, sizes, hashes and outcome without identifiers or content. Require a real round trip before advertising a provider as working. If live access is unavailable, publish only the offline result and list the unverified routes.
+
+## Reproduce the checks
+
+Run `python3 -Bu tools/test_mail.py` for both disposable guest architectures. The fixture uses a private test CA and a local IMAP and SMTP server. The test submits only to the fixture. It checks incoming binary data, exclusive saving, reply handling, implicit TLS, required STARTTLS, rejection, interrupted acknowledgement and cancellation. The x86-64 test also drives the graphical client with a virtual USB keyboard.
+
+An optional `cargo test -p corgos_net --test mail_interop -- --ignored --nocapture` checks the three public profiles' documented greetings and TLS handshakes. It neither signs in nor sends messages.
+
+The TLS checks reached all six public endpoints, including the SMTP upgrade for iCloud. Authenticated delivery with provider accounts remains unverified. The local fixture verified terminal attachment round trips on x86-64 and AArch64 and the graphical workflow on x86-64.

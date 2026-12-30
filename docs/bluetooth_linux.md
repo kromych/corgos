@@ -11,6 +11,34 @@ On 29 December 2026 the Dell XPS 9370 and GPD MicroPC paired over Bluetooth LE i
 
 The [Bluetooth controller error table](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/architecture%2C-mixing%2C-and-conventions/controller-error-codes.html) identifies `0x3d` as a message integrity check failure and `0x08` as a connection timeout. The recordings do not establish the cause. Each trial removed its test bond. These were fresh pairings, so reconnecting with a retained bond remains a separate check.
 
+## Sony WH-1000XM4 on the Dell
+
+The integrated Qualcomm adapter on the XPS 13 9370 paired with the WH-1000XM4 under Fedora. BlueZ and PipeWire handled the radio and profile switches throughout. The tests used the same paired headset for playback and capture, with fallback to other devices disabled.
+
+| Source | Result |
+| --- | --- |
+| Fedora player | The listener heard 12 seconds of **Corgi Meadow** over A2DP at 48 kHz stereo. |
+| CorgOS Bark in a KVM guest | Bark decoded **Midnight Microkernel**. The virtual HDA output sent 720,000 stereo frames to Fedora in 15 seconds. The listener heard some choppiness despite zero guest mixer underruns. |
+| Fedora hands-free mode | Both streams ran together using mSBC at 16 kHz mono. The listener reported clear playback. The microphone level rose during a 10-second check with no clipped samples. Only level statistics were retained. Capture stopped and the A2DP stereo route returned. |
+
+The microphone check measured levels, not speech intelligibility at the far end of a call. PipeWire exposed a resampled 48 kHz source. The Bluetooth voice link still ran at 16 kHz.
+
+To isolate the stereo issue, play a synthetic 997 Hz tone into QEMU's file backend without a physical output device. Check signal continuity in 10 ms windows, then measure when the host receives each block. In two 15-second runs the interior windows showed no missing signal or phase jump above 0.1 radians. Delivery to the bridge varied by up to 31 ms between reads. A simulated 120 ms buffer absorbed the timing variation after filtering. Repeat on the headset before attributing the choppiness to the bridge.
+
+For future trials, resolve both nodes from the paired device and controller path each time the profile changes. The Sony source used a colon-separated address and the sink used underscores. Reject monitors, ambiguous matches and fallback devices. Open the mic only after consent, limit the capture time, discard raw samples and restore the previous profile on every exit.
+
+## Optional SSH access in test images
+
+Standard builds allow playback from a local login and reserve Bluetooth control and volume changes for the foreground job at the unlocked console. The following creates an opt-in lab build for an isolated machine. The SSH client still has to authenticate as root.
+
+```sh
+python3 run.py -a x86_64 --build-only --test-ssh-media
+python3 tools/test_ssh_login.py -a x86_64 --test-ssh-media
+python3 tools/build_live_media.py -a x86_64 --skip-build --test-ssh-media
+```
+
+The lab flag permits SSH root to play audio, change volume and operate Bluetooth controllers. It grants no microphone, camera, display or wireless input authorization. Enabling a keyboard or mouse still requires the local text console. The process server announces `CORGOS_TEST_SSH_MEDIA_ENABLED` on boot. Keep these images out of distribution. Rebuild without the flag and rerun the SSH test before packaging normal images. Reusing a server built with the wrong setting fails the image check.
+
 ## Map the radios on every boot
 
 | Host and kernel | Linux index during the trial | USB path | Controller | Observation |

@@ -2,20 +2,22 @@
 
 ## Software validation for 0.3.0
 
-The Low Energy central and peripheral roles run in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. Only host root can control it. No controller is claimed and no scan starts at boot.
+The Low Energy central and peripheral roles run in `bluetoothd`. The host has a private [USB transport](bluetooth_usb.md) and starts detached. No controller is claimed and no scan starts at boot.
 
-Run the first two checks from a CorgOS console and inspect the initial status.
+Sign in with your regular account at the active, unlocked CorgOS console. Run `btctl` and `lsbth -v` in the foreground without `sudo`. Keep all three standard streams connected to the console. Background jobs, redirected commands, tmux and SSH cannot control Bluetooth on a standard build. Plain `lsbth` reads the USB inventory, and `btctl selftest` runs locally without contacting the daemon.
+
+Run both software checks and inspect the initial status.
 
 ```sh
 btctl selftest
-sudo btctl daemon-selftest
-sudo btctl status
-sudo btctl controllers
+btctl daemon-selftest
+btctl status
+btctl controllers
 ```
 
 The last command lists compatible USB HCI controllers, including built-in USB radios and standard dongles. It reads the active USB configuration already recorded by the driver. It does not send an HCI command, reset a controller or start a scan. An empty list is normal in the software-only guests. See [USB controller selection](bluetooth_usb.md#selecting-a-controller) for the device IDs and attachment rules.
 
-The two tests use a software controller. The second goes through the production control endpoint. On a development host, run the same tests on both QEMU architectures and check USB rings separately.
+The second test goes through the production control endpoint. On a development host, run the tests on both QEMU architectures and check USB rings separately. The guest test covers foreground access, redirected and background requests, and cleanup after a failed input grant. See the [remote hardware matrix](bluetooth_pairing.md#concurrent-lab-checks) for the test-only `--test-ssh-media` build option.
 
 ```sh
 cargo test --release --frozen -p corgos_bluetooth
@@ -31,7 +33,7 @@ The [firmware files](../vendor/Readme.md#usb-bluetooth-firmware) are packaged fo
 
 ## Release criteria for 0.3.0
 
-The release qualifies the LE host, firmware, USB transport and desktop input. Keep the release open until the following tests pass on the candidate build.
+The Bluetooth requirements cover the LE host, firmware, USB transport, desktop input and [Bluetooth audio](bluetooth_calls.md#validation-gates). Keep the release open until the following tests pass on the candidate build.
 
 - Run the [specification checks and bounded models](bluetooth_usb.md#specification-and-model-coverage) and both guest architectures. Record the commit, controller revision and observed failure for every retest. Use the [Linux comparison](bluetooth_linux.md) to distinguish reproducible controller behavior from host errors.
 - Repeat the [six-radio trial](bluetooth_usb.md#first-six-radio-trial) on the Dell and X1. Identify the three controllers on each machine before mapping the 15 pairs. Exercise both roles, cold and warm initialization, scan, stop, compare, encrypted read, reconnect and detach. Require a confirmed operational version from the X1 Intel controller. Retest the Barrot trailing byte and the separate extended scan failure independently. Use an x86-64-v2 build on the GPD for additional coverage.
@@ -40,7 +42,7 @@ The release qualifies the LE host, firmware, USB transport and desktop input. Ke
 
 ## Roadmap
 
-**0.3.1** combines [PawPost](https://github.com/kromych/corgos/pull/89) for desktop and terminal mail with [Bark stereo playback and Howl microphone recording](bluetooth_calls.md) over Bluetooth. Mail already has a separate implementation on the main branch. Its acceptance test sends, receives, saves and replies with binary attachments in both interfaces. Keep provider greeting checks separate from authenticated account tests.
+[0.3.0](https://github.com/kromych/corgos/milestone/2) includes internal disk installation, Intel 8265 Wi-Fi on both boot slots and [PawPost](https://github.com/kromych/corgos/pull/89) for desktop and terminal mail alongside [Bark stereo playback and Howl microphone recording](bluetooth_calls.md) over Bluetooth. Mail already has a separate implementation on the main branch. Its acceptance test sends, receives, saves and replies with binary attachments in both interfaces. Keep provider greeting checks separate from authenticated account tests.
 
 Qualify Snout video calls after headset playback and recording work independently. Keep native AirDrop as a separate feasibility decision. Two CorgOS machines can transfer files over a shared LAN without Bluetooth.
 
@@ -63,11 +65,11 @@ Estimates are incremental engineer-weeks for one engineer familiar with CorgOS. 
 | 1. Inventory and host library trial | 1–2 | Record interfaces, alternate settings, endpoints and HCI version on both laptops. Replay standard controller events on both CPU architectures. Evaluate [TrouBLE](https://github.com/embassy-rs/trouble) and its HCI interfaces for an offline, bounded build, pairing support, license and integration with the CorgOS event loop. Decide to adopt or re-estimate before building a stack. |
 | 2. USB transport and discovery | 2–4 | Reset and read controller capabilities. Observe a known LE peripheral during a user-initiated, time-limited scan. Stop the scan, unplug and reconnect without blocking storage, networking or the existing keyboard. |
 | 3. Connections and pairing | 4–6 | Support one LE central connection, L2CAP, ATT/GATT discovery, notifications, safe pairing and explicit bond removal. Test a known battery service, cancellation, wrong code, timeouts, reconnect and forget. |
-| 4. Mouse, keyboard and desktop | 3–5 | Support [HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile/) report maps, notifications, modifiers and key release. Pair from the desktop, type in a console and move the pointer. Disconnect while holding a modifier and confirm no stuck key or button. |
+| 4. Mouse, keyboard and desktop | 3–5 | Support [HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile/) report maps, notifications, modifiers and key release. Authorize input at the physical text console, then type and move the pointer on the desktop. Disconnect while holding a modifier and confirm no stuck key or button. |
 | 5. Classic host | 3–5 | Establish BR/EDR links, dynamic L2CAP and SDP. Share this work between the two profiles. |
 | 6. Bark | 3–5 | Stream mixed stereo audio over A2DP with SBC. Verify pause, mute, clock drift and removal. |
 | 7. Howl and shared audio routing | 8–14 | Establish HFP audio outside a call. Record private WAV and MP3 notes with explicit console approval. Qualify switching and teardown on a named headset. |
-| 8. Follow-ups | Re-estimate after 0.3.1 | Verify a two-way Snout call with camera and headset. Allow 2–4 additional weeks for wideband mSBC. |
+| 8. Follow-ups | Re-estimate after 0.3.0 | Verify a two-way Snout call with camera and headset. Allow 2–4 additional weeks for wideband mSBC. |
 
 Steps 5–7 sum to the [audio estimate](bluetooth_calls.md#work-sequence-and-estimates). Budget **1–4 additional weeks per controller family** if a documented, redistributable firmware loader is required. Pause that hardware target if the required material is unavailable. Defer LE Audio, multipoint, file transfer profiles and pre-login wireless input until after the first supported devices.
 

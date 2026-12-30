@@ -347,7 +347,7 @@ On v0.2.5 the X1 called the 9370 over the same Ethernet and Wi-Fi path. Both end
 
 ## Further work
 
-The [Bluetooth audio plan](bluetooth_calls.md) starts with Bark playback and Howl recording in 0.3.1. A verified Snout Matrix call with simultaneous headset playback, microphone input and camera follows those tests. Current physical microphone capture requires HDA.
+The [Bluetooth audio plan](bluetooth_calls.md) starts with Bark playback and Howl recording in 0.3.0. A verified Snout Matrix call with simultaneous headset playback, microphone input and camera follows those tests. Current physical microphone capture requires HDA.
 
 Direct LAN calls have separate video and full-duplex voice modes over TCP. Use verified Matrix calls for simultaneous voice and video.
 
