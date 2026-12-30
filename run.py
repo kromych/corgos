@@ -649,8 +649,11 @@ def stage_manpages(rootfs: Path) -> None:
     if not man_src.exists():
         return
     man_dst = rootfs / "usr" / "share" / "man"
-    man_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(man_src, man_dst, dirs_exist_ok=True)
+    shutil.copytree(man_src, man_dst)
+    # copytree preserves the checkout's modes, even for a private build.
+    man_dst.chmod(0o755)
+    for path in man_dst.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
 
 
 def stage_music(rootfs: Path, *, live: bool) -> None:
