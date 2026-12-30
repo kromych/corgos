@@ -51,6 +51,9 @@ pub const CORGOS_ROOT_LABEL: &str = "CorgOS-Root";
 /// Minimum required root partition size in bytes (64 MiB).
 pub const MIN_INSTALL_ROOT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Never commit a GPT entry or erase a partition larger than the formatter supports.
+pub const MAX_INSTALL_ROOT_BYTES: u64 = crate::mkfs::MAX_EXT2_BYTES;
+
 /// Inclusive physical 512-byte LBA bounds of a validated GPT partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GptPartitionBounds {
@@ -482,6 +485,14 @@ impl GptTable {
     }
 }
 
+/// Explicit 1-based selection. Gap numbers follow every entry returned by
+/// `find_free_gaps(2048)`, including those too small to install into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallRoot {
+    Partition(usize),
+    Gap(usize),
+}
+
 /// How the installer will place the CorgOS root filesystem on the target GPT disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootInstallTarget {
@@ -512,8 +523,17 @@ pub enum InstallPlanError {
     InvalidEspPartition(usize),
     InvalidRootPartition(usize),
     RootPartitionWrongType(usize),
+    RootTooLarge {
+        size_bytes: u64,
+    },
     RootPartitionTooSmall {
         part_num: usize,
+        size_bytes: u64,
+        required_bytes: u64,
+    },
+    InvalidGap(usize),
+    GapTooSmall {
+        gap_num: usize,
         size_bytes: u64,
         required_bytes: u64,
     },
@@ -532,10 +552,31 @@ pub enum InstallPlanError {
 /// - Otherwise selects the largest unallocated GPT free gap `>= min_root_bytes` (1 MiB aligned)
 ///   and reserves a new unused GPT slot. If insufficient free space exists, returns
 ///   `Err(InstallPlanError::InsufficientUnallocatedSpace)` instead of shrinking existing partitions.
+/// - Rejects both partitions and gaps larger than `MAX_INSTALL_ROOT_BYTES`.
 pub fn plan_uefi_install(
     table: &GptTable,
     esp_part_num: Option<usize>,
     root_part_num: Option<usize>,
+    min_root_bytes: u64,
+) -> Result<UefiInstallPlan, InstallPlanError> {
+    plan_install(table, esp_part_num, root_part_num.map(InstallRoot::Partition), min_root_bytes)
+}
+
+/// Plan only the requested target. An invalid or undersized selection must
+/// never fall back to another partition or a larger gap.
+pub fn plan_uefi_install_at(
+    table: &GptTable,
+    esp_part_num: Option<usize>,
+    root: InstallRoot,
+    min_root_bytes: u64,
+) -> Result<UefiInstallPlan, InstallPlanError> {
+    plan_install(table, esp_part_num, Some(root), min_root_bytes)
+}
+
+fn plan_install(
+    table: &GptTable,
+    esp_part_num: Option<usize>,
+    selection: Option<InstallRoot>,
     min_root_bytes: u64,
 ) -> Result<UefiInstallPlan, InstallPlanError> {
     let esp = match esp_part_num {
@@ -551,7 +592,7 @@ pub fn plan_uefi_install(
             .ok_or(InstallPlanError::NoEfiSystemPartition)?,
     };
 
-    let root = if let Some(n) = root_part_num {
+    let root = if let Some(InstallRoot::Partition(n)) = selection {
         if n == esp.part_num {
             return Err(InstallPlanError::InvalidRootPartition(n));
         }
@@ -562,6 +603,9 @@ pub fn plan_uefi_install(
             .ok_or(InstallPlanError::InvalidRootPartition(n))?;
         if !part.is_linux_or_corgos() {
             return Err(InstallPlanError::RootPartitionWrongType(n));
+        }
+        if part.size_bytes() > MAX_INSTALL_ROOT_BYTES {
+            return Err(InstallPlanError::RootTooLarge { size_bytes: part.size_bytes() });
         }
         if part.size_bytes() < min_root_bytes {
             return Err(InstallPlanError::RootPartitionTooSmall {
@@ -576,28 +620,40 @@ pub fn plan_uefi_install(
         }
     } else {
         let gaps = table.find_free_gaps(2048);
-        let best = gaps
-            .iter()
-            .copied()
-            .max_by_key(|g| g.size_bytes());
-        let largest = best.map_or(0, |g| g.size_bytes());
-        let Some(gap) = best.filter(|g| g.size_bytes() >= min_root_bytes) else {
-            return Err(InstallPlanError::InsufficientUnallocatedSpace {
-                largest_gap_bytes: largest,
-                required_bytes: min_root_bytes,
-            });
+        let gap = if let Some(InstallRoot::Gap(n)) = selection {
+            n.checked_sub(1)
+                .and_then(|i| gaps.get(i))
+                .ok_or(InstallPlanError::InvalidGap(n))?
+        } else {
+            gaps.iter().max_by_key(|g| g.size_bytes()).ok_or(
+                InstallPlanError::InsufficientUnallocatedSpace {
+                    largest_gap_bytes: 0,
+                    required_bytes: min_root_bytes,
+                },
+            )?
         };
-        let slot = table
-            .first_free_slot()
-            .ok_or(InstallPlanError::NoFreeGptSlot)?;
-        // Align ending LBA down to a whole 4 KiB ext2 block boundary (8 sectors) so mkfs uses clean blocks.
+        // Check the entire selected gap before rounding to whole 4 KiB blocks.
+        if gap.size_bytes() > MAX_INSTALL_ROOT_BYTES {
+            return Err(InstallPlanError::RootTooLarge { size_bytes: gap.size_bytes() });
+        }
         let sectors = gap.sector_count() & !7u64;
-        if sectors.saturating_mul(512) < min_root_bytes {
+        let size_bytes = sectors.saturating_mul(512);
+        if sectors == 0 || size_bytes < min_root_bytes {
+            if let Some(InstallRoot::Gap(gap_num)) = selection {
+                return Err(InstallPlanError::GapTooSmall {
+                    gap_num,
+                    size_bytes,
+                    required_bytes: min_root_bytes,
+                });
+            }
             return Err(InstallPlanError::InsufficientUnallocatedSpace {
-                largest_gap_bytes: sectors.saturating_mul(512),
+                largest_gap_bytes: size_bytes,
                 required_bytes: min_root_bytes,
             });
         }
+        let slot = table
+            .first_free_slot()
+            .ok_or(InstallPlanError::NoFreeGptSlot)?;
         RootInstallTarget::CreateInUnallocatedSpace {
             part_num: slot,
             bounds: GptPartitionBounds {
@@ -793,6 +849,63 @@ mod tests {
         let hcrc = crc32_ieee(&hdr[0..92]);
         hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
         (hdr, entries)
+    }
+
+    #[test]
+    fn live_install_window_is_pinned_and_bounded_by_both_gpt_copies() {
+        use crate::install_window::{parse_node, InstallWindow, PREVIEW};
+        const SECTORS: u64 = 800_000;
+        let (hdr, entries) = make_synthetic_gpt(SECTORS, &[
+            (1, EFI_SYSTEM_PART_GUID, 2048, 4095, "ESP"),
+            (2, LINUX_FS_TYPE_GUID, 4096, 204799, "System"),
+        ]);
+        let table = parse_gpt_table(&hdr, &entries).unwrap();
+        let update = encode_add_gpt_partition(
+            &table, 3, [3; 16], [3; 16],
+            GptPartitionBounds { first_lba: 409600, last_lba: 450559, sector_count: 40960 },
+            "Data", SECTORS,
+        ).unwrap();
+        let read = |lba, dst: &mut [u8]| {
+            match lba {
+                1 => dst.copy_from_slice(&update.primary_hdr),
+                l if l == SECTORS - 1 => dst.copy_from_slice(&update.backup_hdr),
+                l if l == 2 || l == SECTORS - 33 => dst.copy_from_slice(&update.entries),
+                _ => return false,
+            }
+            true
+        };
+        let mut window = InstallWindow::default();
+        for bad in ["sda-", "sdb", "sda-e1-p0", "sda-e1-g-1", "nvme0n1-e0-g1", "sda-e1-p2-g1"] {
+            assert!(parse_node(&format!("/dev/install-{bad}")).is_none());
+        }
+        let (_, preview) = parse_node("/dev/install-sda").unwrap();
+        assert_eq!(window.open(preview, 1, SECTORS, read), Some(PREVIEW));
+        assert!(!window.permits(PREVIEW, true, 2048, 1));
+        let (_, part) = parse_node("/dev/install-sda-e1-p2").unwrap();
+        let (_, gap) = parse_node("/dev/install-nvme0n1-e1-g1").unwrap();
+        for corrupt in [1, 2, SECTORS - 33, SECTORS - 1] {
+            assert!(window.open(part, 2, SECTORS, |lba, dst| {
+                let ok = read(lba, dst);
+                if lba == corrupt { dst[0] ^= 1; }
+                ok
+            }).is_none());
+        }
+        let writer = window.open(part, 3, SECTORS, read).unwrap();
+        assert!(window.permits(writer, true, 2048, 2048));
+        assert!(window.permits(writer, true, 4096, 200704));
+        for (start, count) in [(1, 1), (2, 32), (4095, 2), (204799, 2), (409600, 1), (4096, u64::MAX)] {
+            assert!(!window.permits(writer, true, start, count));
+        }
+        let new = window.open(gap, 4, SECTORS, read).unwrap();
+        assert!(!window.active(writer));
+        assert!(!window.permits(writer, true, 4096, 1));
+        assert!(window.permits(new, true, 204800, 204800));
+        for (start, count) in [(1, 1), (2, 32), (SECTORS - 33, 32), (SECTORS - 1, 1)] {
+            assert!(window.permits(new, true, start, count));
+        }
+        for (start, count) in [(0, 1), (2, 33), (4096, 1), (409599, 2), (450560, 1), (SECTORS - 1, 2)] {
+            assert!(!window.permits(new, true, start, count));
+        }
     }
 
     #[test]
@@ -1171,6 +1284,100 @@ afc2e70e0000000022000000000000008ec2e70e0000000080e95f583b7eb040aa2ad5914bfacc74
         let stored = read_u32_le(&bh, 16);
         bh[16..20].fill(0);
         assert_eq!(crc32_ieee(&bh[0..92]), stored);
+    }
+
+    #[test]
+    fn explicit_gap_uses_disk_order_without_filtering_or_fallback() {
+        const MIB: u64 = 2048;
+        let (hdr, entries) = make_synthetic_gpt(
+            512 * MIB,
+            &[
+                (1, EFI_SYSTEM_PART_GUID, MIB, 49 * MIB - 1, "ESP"),
+                (8, LINUX_FS_TYPE_GUID, 51 * MIB, 99 * MIB + 10, "Keep"),
+                (3, [0x4d; 16], 164 * MIB + 5, 199 * MIB - 1, "Other"),
+            ],
+        );
+        let table = parse_gpt_table(&hdr, &entries).unwrap();
+        let select = |root| plan_uefi_install_at(&table, Some(1), root, MIN_INSTALL_ROOT_BYTES);
+        // The small first gap still occupies number 1. The start of gap 2
+        // rounds up to a MiB and its last five sectors cannot form a block.
+        assert_eq!(
+            select(InstallRoot::Gap(1)),
+            Err(InstallPlanError::GapTooSmall {
+                gap_num: 1,
+                size_bytes: 2 * 1024 * 1024,
+                required_bytes: MIN_INSTALL_ROOT_BYTES,
+            })
+        );
+        assert_eq!(
+            select(InstallRoot::Gap(2)).unwrap().root,
+            RootInstallTarget::CreateInUnallocatedSpace {
+                part_num: 2,
+                bounds: GptPartitionBounds {
+                    first_lba: 100 * MIB,
+                    last_lba: 164 * MIB - 1,
+                    sector_count: 64 * MIB,
+                },
+            }
+        );
+        assert_eq!(
+            select(InstallRoot::Gap(3)),
+            plan_uefi_install(&table, None, None, MIN_INSTALL_ROOT_BYTES)
+        );
+        for n in [0, 4, usize::MAX] {
+            assert_eq!(select(InstallRoot::Gap(n)), Err(InstallPlanError::InvalidGap(n)));
+        }
+        assert_eq!(select(InstallRoot::Partition(1)), Err(InstallPlanError::InvalidRootPartition(1)));
+        assert_eq!(select(InstallRoot::Partition(3)), Err(InstallPlanError::RootPartitionWrongType(3)));
+    }
+
+    #[test]
+    fn install_root_limit_applies_to_partitions_and_gaps_before_rounding() {
+        // Only the GPT is materialized. A 2 TiB root has 2^32 512-byte sectors.
+        const START: u64 = 49 * 2048;
+        const MAX_SECTORS: u64 = 1 << 32;
+        let esp = (1, EFI_SYSTEM_PART_GUID, 2048, START - 1, "ESP");
+        for sectors in [MAX_SECTORS, MAX_SECTORS + 1, MAX_SECTORS + 8] {
+            let disk_sectors = START + sectors + 33;
+            let part = (2, LINUX_FS_TYPE_GUID, START, START + sectors - 1, "Root");
+            let (hdr, entries) = make_synthetic_gpt(disk_sectors, &[esp, part]);
+            let used = parse_gpt_table(&hdr, &entries).unwrap();
+            let (hdr, entries) = make_synthetic_gpt(disk_sectors, &[esp]);
+            let free = parse_gpt_table(&hdr, &entries).unwrap();
+            for result in [
+                plan_uefi_install_at(&used, None, InstallRoot::Partition(2), MIN_INSTALL_ROOT_BYTES),
+                plan_uefi_install_at(&free, None, InstallRoot::Gap(1), MIN_INSTALL_ROOT_BYTES),
+                plan_uefi_install(&free, None, None, MIN_INSTALL_ROOT_BYTES),
+            ] {
+                if sectors == MAX_SECTORS {
+                    let bounds = match result.unwrap().root {
+                        RootInstallTarget::UseExistingPartition { bounds, .. }
+                        | RootInstallTarget::CreateInUnallocatedSpace { bounds, .. } => bounds,
+                    };
+                    assert_eq!(bounds.sector_count, MAX_SECTORS);
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(InstallPlanError::RootTooLarge { size_bytes: sectors * 512 })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_gap_requires_a_free_gpt_entry() {
+        let mut parts = vec![(1, EFI_SYSTEM_PART_GUID, 2048, 49 * 2048 - 1, "ESP")];
+        for n in 2..=128 {
+            let first = (47 + n as u64) * 2048;
+            parts.push((n, LINUX_FS_TYPE_GUID, first, first + 2047, "Keep"));
+        }
+        let (hdr, entries) = make_synthetic_gpt(512 * 2048, &parts);
+        let table = parse_gpt_table(&hdr, &entries).unwrap();
+        assert_eq!(
+            plan_uefi_install_at(&table, None, InstallRoot::Gap(1), MIN_INSTALL_ROOT_BYTES),
+            Err(InstallPlanError::NoFreeGptSlot)
+        );
     }
 
     #[test]

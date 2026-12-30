@@ -46,7 +46,11 @@ class Guest:
         )
         if program is not None:
             root = work / "target" / f"rootfs-{arch}"
-            shutil.copy(program, root / "bin" / program.name)
+            # Match the installed user commands even when Cargo ran under
+            # umask 077. Only change the disposable guest's copy.
+            helper = root / "bin" / program.name
+            shutil.copyfile(program, helper)
+            helper.chmod(0o755)
             run.mkext2.build_ext2_image(root, disk, size_mib=64)
         fd = link.fileno()
         cmd = [

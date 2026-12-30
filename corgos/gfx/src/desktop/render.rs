@@ -1096,11 +1096,15 @@ fn render_hotplug_toast(shell: &DesktopShell, pal: &ThemePalette, canvas: &mut C
 }
 
 fn render_devices(shell: &DesktopShell, pal: &ThemePalette, r: Rect, canvas: &mut Canvas<'_>) {
+    super::devices::draw_tabs(shell, pal, r, canvas);
+    if let Some(offset) = shell.bluetooth_offset {
+        return super::devices::draw_bluetooth(shell, pal, r, canvas, offset);
+    }
     let m = &shell.metrics;
     let x = r.x + 12;
     let inner_w = (r.w - 24).max(120);
     let max_chars = ((inner_w - 12) / 8).max(16) as usize;
-    let mut y = r.y + TITLE_BAR_H + 10;
+    let mut y = r.y + TITLE_BAR_H + super::devices::TAB_H + 10;
 
     // 1. USB Devices section.
     let usb_hdr = format!("USB Devices ({})", m.usb_devices.len());

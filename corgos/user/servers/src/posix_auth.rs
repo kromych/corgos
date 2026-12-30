@@ -12,7 +12,7 @@ use crate::posix_state::{ControllingTty, FdKind, PosixState};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_PERF_READER};
+use corgos_abi::cap::{CapId, CAP_PERF_READER};
 use corgos_abi::jail::JailRlimits;
 use corgos_abi::perm::{
     check_chmod_allowed, check_chown_allowed, check_inode_access, check_sticky_delete,
@@ -42,6 +42,7 @@ pub fn host_private(path: &str) -> bool {
         || matches!(path, "/etc/kernel.syms" | "/etc/shadow" | live::MARKER | "/.corgos-boot" | "/.sh_history"
         | "/dev/vda" | "/dev/sda" | "/dev/nvme0n1" | "/dev/ram0")
         || path.starts_with("/dev/usb")
+        || path.starts_with("/dev/install-")
         || path.starts_with("/var/log/corgos-crash.log")
         || path.strip_prefix("/bin/").is_some_and(|name| corgos_abi::perm::ROOT_ONLY_APPS.contains(&name))
         || ["/var/cores", "/etc/syms", "/etc/ssh", "/etc/ssl/private", "/etc/pki/tls/private",
@@ -120,20 +121,12 @@ impl PosixState {
             .is_some_and(|p| p.euid == 0 && p.jail_id == 0)
     }
 
-    /// Root-only grants cannot be passed on by applications or retained
-    /// through fork, a credential drop, or entering a jail.
+    /// Root retains only the performance grant. Even root must use the
+    /// session-checked output relay for sound.
     pub fn sync_client_caps(&self, aspace: CapId, enabled: bool) -> Result<(), i32> {
-        for (src, dst) in [
-            (CAP_PERF_READER, CAP_PERF_READER),
-            (crate::SLOT_AUDIO_EP, CAP_AUDIO_ENDPOINT),
-        ] {
-            let source = if enabled { src } else { CAP_PERF_READER };
-            let result = sys::client_cap(source, aspace, dst, enabled);
-            if (!enabled || dst == CAP_PERF_READER) && result.is_err() {
-                return Err(-EPERM);
-            }
-        }
-        Ok(())
+        sys::client_cap(CAP_PERF_READER, aspace, CAP_PERF_READER, enabled)
+            .map(|_| ())
+            .map_err(|_| -EPERM)
     }
 
     pub fn close_private_fds(&mut self, pid: u32) {
@@ -1127,7 +1120,12 @@ impl PosixState {
         if p.euid == 0 {
             if p.exe_path == "/bin/sshd" {
                 p.origin_uid = target_uid;
+                // sshd selects the authenticated account in its session
+                // child before exec. Neither a PTY nor sudo sets this bit.
+                p.test_ssh_root = crate::posix_state::TEST_SSH_MEDIA
+                    && target_uid == 0 && p.console_session == 0;
             }
+            p.test_ssh_root &= target_uid == 0;
             p.uid = target_uid;
             p.euid = target_uid;
         } else if target_uid == p.uid || target_uid == p.euid {

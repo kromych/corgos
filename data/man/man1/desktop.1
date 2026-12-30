@@ -4,10 +4,10 @@ NAME
     desktop - hardware-accelerated 2D graphical desktop environment
 
 SYNOPSIS
-    desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]
+    desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--bluetooth] [--browser] [--pawpost] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]
 
 DESCRIPTION
-    Run in the foreground of the active local console as its logged-in user or root. The top panel shows your account name in scarlet when running as root. Switching consoles releases the desktop. Screenshots, Bark playback and CPU counters require root. F4 creates /root/screenshot.png if it does not exist. Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, non-interactive command runner, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
+    Run in the foreground of the active local console as its logged-in user or root. The top panel shows your account name in scarlet when running as root. Switching consoles releases the desktop. Bark works from a local login. Screenshots and CPU counters require root. Outside PawPost, F4 saves /root/screenshot.png if the file does not exist. During a Snout preview, F4 stops the camera. Press F4 again to save the screen. Starts the Wayland-style compositor client with resizable windows, scrollable Notes editor, file explorer, non-interactive command runner, Bark MP3 player, live Connected Devices monitor with hotplug notifications, battery indicator (when present), Ctrl++/=/-/0 scaling, CPU/network monitor, copy/paste, and clock.
 
 OPTIONS
     --theme name
@@ -18,10 +18,14 @@ OPTIONS
         Open a JPEG or PNG picture. You can also open one in File Explorer
     --browser
         Open Sniff, the text web browser. Click the address bar or press g to type an HTTPS address.
+    --pawpost, --mail
+        Open the PawPost sign-in window. Use pawpost tui for the terminal client.
     --snout
         Open Snout Camera with the camera off. Press P for a local MJPEG preview, S to save the displayed JPEG in Home with mode 0600 or Esc to stop. Saving, switching windows or reaching 60 seconds stops preview. L opens UNENCRYPTED LAN calling for a trusted peer on the same subnet. Enter the peer IPv4 and port and choose Call or Answer. Both consoles require confirmation.
     Matrix calls
         In Snout Camera press M and enter the homeserver and room ID. F5 cycles through Join, Wait and Ring. The default uses a verified device in ~/matrix. F6 selects unencrypted rooms using ~/matrix.token. Press Enter to continue on the local console. See snout(1) for capture controls.
+    --bluetooth
+        Show local Bluetooth controllers in Connected Devices. The list updates on hotplug without starting a scan
     --calendar
         Show the calendar. Use Left, Right and Home to browse months or return to today
     --bark-demo
@@ -38,4 +42,4 @@ OPTIONS
         Save hardware scanout VRAM PNG to a new file as root
 
 SEE ALSO
-    display(1), screenshot(1), bark(1), sniff(1), snout(1)
+    display(1), screenshot(1), bark(1), sniff(1), pawpost(1), snout(1)

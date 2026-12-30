@@ -1,6 +1,6 @@
 //! One independent mixer input for a console or desktop Bark player.
 use corgos_abi::{
-    cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_SELF_ASPACE},
+    cap::{CapId, CAP_SELF_ASPACE},
     ipc::IpcMsg,
     vm::VmPerms,
 };
@@ -20,7 +20,6 @@ const BYTES: u64 = (PAGES * 4096) as u64;
 const TARGET: u64 = AUDIO_OUTPUT_RATE as u64 * 300 / 1000;
 
 pub struct AudioSink {
-    input: u64,
     cap: CapId,
     va: u64,
     pending: PendingPcm,
@@ -28,10 +27,6 @@ pub struct AudioSink {
 
 impl AudioSink {
     pub fn new() -> Option<Self> {
-        let input = u64::from(libposix::getpid());
-        if input == 0 {
-            return None;
-        }
         let (cap, _) = sys::frame_alloc(PAGES).ok()?;
         let va = heap::reserve_va_range(BYTES);
         let perms = VmPerms::READ | VmPerms::WRITE | VmPerms::SHARED;
@@ -41,7 +36,6 @@ impl AudioSink {
             return None;
         }
         Some(Self {
-            input,
             cap,
             va,
             pending: PendingPcm::default(),
@@ -51,10 +45,10 @@ impl AudioSink {
     fn request(&self, tag: u64, value: u64) -> Option<[u64; 6]> {
         let req = IpcMsg {
             tag,
-            words: [value, 0, 0, 0, 0, self.input],
+            words: [value, 0, 0, 0, 0, 0],
             ..IpcMsg::default()
         };
-        Some(sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?.words)
+        Some(libposix::audio_output(req).ok()?.words)
     }
 
     pub fn query_info(&self) -> Option<AudioInfo> {
@@ -79,14 +73,15 @@ impl AudioSink {
 
     /// Submit at most one chunk per poll so playback never waits for space
     /// in the UI thread. A query cannot reserve the last free mixer slot.
-    pub fn pump(&mut self, decoder: &mut Mp3StreamDecoder) -> Feed {
+    pub fn pump(&mut self, decoder: &mut Mp3StreamDecoder) -> Result<Feed, &'static str> {
         let Some([queued, free, ..]) = self.request(AUDIO_OP_GET_QUEUED, 0) else {
-            return Feed::Wait;
+            return Err("audio unavailable or session not authorized");
         };
         if queued >= TARGET || free == 0 {
-            return Feed::Wait;
+            return Ok(Feed::Wait);
         }
-        self.pending.pump(
+        let mut result = Ok(());
+        let progress = self.pending.pump(
             |pcm| decoder.decode_chunk(pcm, 16_384),
             |pcm, rate, channels| {
                 // SAFETY: new mapped BYTES >= pcm.len() writable bytes. The
@@ -96,21 +91,25 @@ impl AudioSink {
                 }
                 let mut req = IpcMsg {
                     tag: AUDIO_OP_WRITE_PCM,
-                    words: [
-                        pcm.len() as u64,
-                        rate as u64,
-                        channels as u64,
-                        0,
-                        0,
-                        self.input,
-                    ],
+                    words: [pcm.len() as u64, rate as u64, channels as u64, 0, 0, 0],
                     cap_count: 1,
                     ..IpcMsg::default()
                 };
                 req.caps[0] = self.cap;
-                sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).map_or(0, |r| r.words[0] as usize)
+                match libposix::audio_output(req) {
+                    Ok(reply) => reply.words[0] as usize,
+                    Err(e) => {
+                        result = Err(if e == -corgos_abi::posix::EBUSY {
+                            "audio output is in use by a call"
+                        } else {
+                            "audio unavailable or session not authorized"
+                        });
+                        0
+                    }
+                }
             },
-        )
+        );
+        result.map(|()| progress)
     }
 }
 

@@ -7,13 +7,13 @@ SYNOPSIS
     bark [-l | --list] [--play-sec N] [--bench] [file.mp3 | dir ...]
 
 DESCRIPTION
-    Decodes MP3 tracks and sends PCM to audiod. Up to eight independent inputs can play together. Volume and mute affect the whole output. In /proc/audio, active_inputs counts queued streams and mixed_frames counts output frames combining nonzero samples from at least two inputs.
+    Play MP3 tracks from your local login. Music continues when you switch consoles. Change the shared volume from the active console. Over SSH you can list tracks and benchmark the decoder. Up to eight independent inputs can play together. Volume and mute affect the whole output. In /proc/audio, active_inputs counts queued streams and mixed_frames counts output frames combining nonzero samples from at least two inputs.
 
 OPTIONS
     -l, --list
         List available tracks without playing
     --play-sec N
-        Play at most N seconds per track
+        Play up to N seconds of the first track (1 to 60)
     --bench
         Decode track without audio output and report throughput
 

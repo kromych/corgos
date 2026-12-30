@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Mix Bark on tty1 with a second Bark player, then DOOM effects on tty2.
 
-Supply a local Freedoom IWAD containing DEMO1. Requires FFmpeg. The VM
-has no NIC or host audio device and the temporary audio is discarded.
+Use --mix-only to test two local user logins, or supply a local Freedoom
+IWAD containing DEMO1 for the additional game check. Requires FFmpeg.
+The VM has no NIC or host audio device. Temporary audio is discarded.
 """
 
 import argparse
@@ -23,7 +24,7 @@ SECOND = 600
 
 
 class MixerGuest(Guest):
-    prompt = b":/# "
+    prompt = b":/home/corgi$ "
 
     def __init__(self, arch, work, wad):
         cfg = run.ARCH_CONFIG[arch]
@@ -38,6 +39,7 @@ class MixerGuest(Guest):
                 f"sine=frequency={hz}:sample_rate={RATE}:duration={seconds}",
                 "-af", "volume=3", "-b:a", "192k", root / name,
             ], check=True)
+            (root / name).chmod(0o644)
         run.mkext2.build_ext2_image(root, disk, size_mib=128)
         cmd = [
             f"qemu-system-{arch}", "-nodefaults", "-no-reboot", "-machine", cfg["machine"],
@@ -63,13 +65,16 @@ class MixerGuest(Guest):
             self.proc.stdin.write(b"\x1b2")
             self.proc.stdin.flush()
         self.expect(f"tty{number} login: ".encode(), 100)
-        self.send("root")
+        self.send("corgi")
         self.expect(b"Password: ")
-        self.send("corgos")
+        self.send("")
         self.expect(self.prompt)
+        self.send("id")
+        if b"uid=1000(corgi)" not in self.expect(self.prompt):
+            raise RuntimeError(f"tty{number} not logged in as corgi")
 
     def audio(self):
-        self.send("cat /proc/audio")
+        self.send("sudo cat /proc/audio")
         output = self.expect(self.prompt)
         print(output.decode(errors="replace").strip(), flush=True)
         if b"driver: intel_hda" not in output:
@@ -97,8 +102,12 @@ def exercise(guest, name, frames):
     if pair[b"active_inputs"] != 1 or pair[b"mixed_frames"] < RATE:
         raise RuntimeError("expected two Bark inputs followed by Bark alone")
     print(f"Bark + Bark: {pair[b'mixed_frames'] / RATE:.3f} s", flush=True)
+    if pair[b"underruns"] != before[b"underruns"]:
+        raise RuntimeError("playback drained during the second track")
+    if name is None:
+        return None
     game_start = guest.wav.stat().st_size
-    guest.send(f"aynid --bench {frames} -classic -nomusic -iwad /usr/share/doom/{name} -playdemo demo1")
+    guest.send(f"sudo aynid --bench {frames} -classic -nomusic -iwad /usr/share/doom/{name} -playdemo demo1")
     output = guest.expect(guest.prompt, 80)
     print(output[-670:].decode(errors="replace"), flush=True)
     if b"[aynid] bench complete" not in output or not re.search(rb"audio: chunks=[1-9]\d* hw=true", output):
@@ -142,7 +151,7 @@ def analyze(path, game_start):
         mono = pcm[::2]
         signal = power(mono, first)
         residual = sum(x * x for x in mono) / n - signal
-        other = power(mono, second) if offset < game_start else None
+        other = power(mono, second) if game_start is None or offset < game_start else None
         rows.append((math.sqrt(signal), math.sqrt(max(0, residual)), other))
     steady = sorted(x for x, y, _ in rows if x > 2 and y < 0.05 * x)
     if not steady:
@@ -154,6 +163,8 @@ def analyze(path, game_start):
     print(f"HDA output: tone RMS {level:.2f}, {pair} windows with both Bark tones", flush=True)
     if pair < 50:
         raise RuntimeError("expected at least a second of both Bark tones together")
+    if game_start is None:
+        return
     # A few edge windows can have transient energy when playback starts.
     overlap = sum(0.6 * level < x < 1.4 * level and y > 0.15 * level
                   for x, y, other in rows if other is None)
@@ -164,16 +175,18 @@ def analyze(path, game_start):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wad", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--wad", type=Path)
+    mode.add_argument("--mix-only", action="store_true")
     parser.add_argument("-a", "--arch", choices=run.ARCH_CONFIG, default="x86_64")
     parser.add_argument("--frames", type=int, default=450)
     args = parser.parse_args()
-    if not args.wad.is_file() or not re.fullmatch(r"[A-Za-z0-9_-]+\.[wW][aA][dD]", args.wad.name):
+    if args.wad and (not args.wad.is_file() or not re.fullmatch(r"[A-Za-z0-9_-]+\.[wW][aA][dD]", args.wad.name)):
         parser.error("provide a local IWAD with a simple filename")
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="bark-doom-") as folder:
         guest = MixerGuest(args.arch, Path(folder), args.wad)
         try:
-            game_start = exercise(guest, args.wad.name, args.frames)
+            game_start = exercise(guest, args.wad.name if args.wad else None, args.frames)
         finally:
             guest.stop()
         analyze(guest.wav, game_start)

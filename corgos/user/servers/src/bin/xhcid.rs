@@ -9,6 +9,7 @@
 //!   over `SLOT_SVC_EP` for `/dev/usb0`, `lsblk`, `iostat`, and `dd`)
 //! - Up to two concurrent USB Ethernet NICs (CDC-ECM, CDC-NCM, Realtek RTL8152/8153)
 //!   bridged to `netd` over `SLOT_NIC0_*` (`usb0`) and `SLOT_NIC1_*` (`usb1`)
+//! - Up to three explicitly attached Bluetooth HCI functions per xHCI controller
 //!
 //! Limitations: manages up to two PCIe xHCI controllers, binds up to eight USB Mass
 //! Storage devices and two USB Ethernet NICs, and caps each block IPC at 512 KiB.
@@ -19,6 +20,12 @@
 
 extern crate alloc;
 
+#[path = "xhcid/bluetooth.rs"]
+mod bluetooth;
+#[path = "xhcid/bt_boot.rs"]
+mod bt_boot;
+#[path = "xhcid/bt_io.rs"]
+mod bt_io;
 #[path = "xhcid/cameras.rs"]
 mod cameras;
 #[path = "xhcid/capture.rs"]
@@ -234,6 +241,10 @@ struct UsbDeviceRecord {
     class_name: &'static str,
     label: String,
     camera: Option<capture::Camera>,
+    bt_ports: Option<corgos_usb::bt_hci::Ports>,
+    bt_id: u64,
+    bt_static: u64,
+    bt_reattach: bluetooth::Reattach,
 }
 
 struct XhciHost {
@@ -262,6 +273,7 @@ struct XhciHost {
     active_hids: Vec<ActiveHid>,
     devices: Vec<UsbDeviceRecord>,
     capture: Option<capture::Job>,
+    bluetooth: Vec<bluetooth::Link>,
 }
 
 impl XhciHost {
@@ -886,12 +898,14 @@ impl XhciHost {
         if self.capture.as_ref().is_some_and(|job| job.slot == slot_id) {
             self.capture = None;
         }
+        bluetooth::retire(self, slot_id);
         let pa = self.hc.submit_disable_slot(slot_id);
         if !events::completed(slot_id, self.wait_cmd(pa, 500)) {
             uprintln!("[xhcid] Disable Slot {slot_id} failed, retaining slot DMA");
             return false;
         }
         self.control_pages.disabled(slot_id, &mut self.arena);
+        bluetooth::disabled(self, slot_id);
         self.hc.reclaim_slot_dma(slot_id, &mut self.arena);
         // Discard stale completions before slot-ID reuse.
         self.pending.retain(|ev| {
@@ -939,7 +953,9 @@ impl XhciHost {
         buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<usize, i32> {
-        if self.capture.as_ref().is_some_and(|job| job.owns_ep0(slot_id)) {
+        if self.capture.as_ref().is_some_and(|job| job.owns_ep0(slot_id))
+            || self.bluetooth.iter().any(|link| link.owns_ep0(slot_id))
+        {
             return Err(-EBUSY);
         }
         // submit_control programs the setup packet's wLength into the Data TRB.
@@ -1430,6 +1446,7 @@ impl XhciHost {
     ) {
         self.online = false;
         self.capture = None;
+        self.bluetooth.clear();
         self.root_port_done = [false; 32];
         self.pending.clear();
         self.devices.clear();
@@ -2308,6 +2325,10 @@ fn enumerate_device_tree(
         class_name,
         label: label.clone(),
         camera,
+        bt_ports: None,
+        bt_id: 0,
+        bt_static: 0,
+        bt_reattach: bluetooth::Reattach::Fresh,
     });
     uprintln!(
         "[xhcid] Bus {} port {} slot {}: ID {:04x}:{:04x} [{}] {} ({})",
@@ -2337,10 +2358,16 @@ fn enumerate_device_tree(
             slot_id,
             cfg.config_value
         );
-    } else if let Some(camera) = host.devices.last_mut().and_then(|d| d.camera.as_mut()) {
-        // Do not reconfigure endpoints belonging to a composite storage, hub or NIC device.
-        camera.enabled = cfg.config_value != 0 && classify_usb_hub(&dev_desc, &cfg).is_none()
+    } else if let Some(device) = host.devices.last_mut() {
+        let available = cfg.config_value != 0 && classify_usb_hub(&dev_desc, &cfg).is_none()
             && classify_usb_msc(&cfg).is_none() && classify_usb_nic(&dev_desc, &cfg).is_none();
+        if let Some(camera) = device.camera.as_mut() {
+            camera.enabled = available;
+        } else if available {
+            // Passive inventory only. Never switch configurations or alternates.
+            device.bt_ports = raw_config.as_deref().and_then(|raw|
+                corgos_usb::bt_hci::classify(&dev_desc, raw, topo.speed));
+        }
     }
 
     if let Some(hub_match) = classify_usb_hub(&dev_desc, &cfg) {
@@ -3306,6 +3333,7 @@ fn init_host_from_resources(
         active_hids: Vec::new(),
         devices: Vec::new(),
         capture: None,
+        bluetooth: Vec::new(),
     };
 
     // Verify two consecutive hardware MSI/IRQ edges before powering on root ports so
@@ -3740,20 +3768,25 @@ fn handle_blk_ipc(
 pub extern "C" fn _start(arg0: u64) -> ! {
     let cfg = read_boot_config(arg0);
     let _ = sys::thread_set_affinity(cfg.target_cpu);
+    let has_bt = cfg.hw_present & corgos_abi::bt_usb::PRESENT != 0;
+    let mut bt_generation = 0;
 
     if cfg.hw_present == 0 || cfg.bar_phys == 0 {
         signal_daemon_ready();
         loop {
-            let mut wi = [EventWaitItem {
-                cap: SLOT_SVC_EP,
+            let mut wi = [SLOT_SVC_EP, corgos_abi::bt_usb::SLOT].map(|cap| EventWaitItem {
+                cap,
                 kind: 1,
-                user_data: 1,
-                triggered_badge: 0,
-            }];
-            let _ = sys::event_wait(&mut wi, 0);
+                ..EventWaitItem::default()
+            });
+            let _ = sys::event_wait(&mut wi[..1 + usize::from(has_bt)], 0);
+            if has_bt && wi[1].triggered_badge != 0 {
+                // An empty inventory and ENODEV need no scratch mapping.
+                bluetooth::dispatch(&mut [], 0, &mut bt_generation);
+            }
             if let Ok((msg, reply_cap)) = sys::ipc_try_recv(SLOT_SVC_EP) {
-                if msg.cap_count > 0 {
-                    let _ = sys::cap_delete(msg.caps[0]);
+                for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
                 }
                 let mut rep = IpcMsg::default();
                 rep.words[0] = if msg.tag == PosixOp::BlkInfo as u64
@@ -3941,6 +3974,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         };
         wait_count += 1;
 
+        let bt_slot = wait_count;
+        if has_bt {
+            wait_items[bt_slot] = EventWaitItem {
+                cap: corgos_abi::bt_usb::SLOT,
+                kind: 1,
+                ..EventWaitItem::default()
+            };
+            wait_count += 1;
+        }
         let mut irq_slots = [usize::MAX; MAX_HOSTS];
         for (hi, h) in hosts.iter().enumerate().take(MAX_HOSTS) {
             if !h.online {
@@ -3984,9 +4026,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
         let camera_in = capture::advance(&mut hosts);
         let retry_at = tbt_hp.as_ref().and_then(|hp| hp.retry_at);
+        let bt_in = bluetooth::advance(&mut hosts);
         let follow_up = hosts.iter().any(|h| h.online && h.hotplug_follow_up);
         let retry_in = retry_at.map(|at| at.saturating_sub(sys::clock_ns()));
-        let timeout = events::wait_timeout(camera_in.into_iter().chain(retry_in).min(), follow_up);
+        let timeout = events::wait_timeout(camera_in.into_iter().chain(retry_in).chain(bt_in).min(), follow_up);
         let _ = sys::event_wait(&mut wait_items[..wait_count], timeout);
 
         if (hp_slot < wait_count && wait_items[hp_slot].triggered_badge != 0)
@@ -4008,6 +4051,11 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 }
                 break;
             }
+        }
+        // One Bluetooth request per pass, even if the input endpoint stays busy.
+        if has_bt && wait_items[bt_slot].triggered_badge != 0
+            && bluetooth::dispatch(&mut hosts, scratch_va, &mut bt_generation) {
+            service_usb_hotplug(&mut hosts, &mut tbt_hp, &mut msc_devs, &mut nic_pool);
         }
         if wait_items[0].triggered_badge != 0 {
             let batch = (wait_items[0].triggered_badge as usize).clamp(1, 8);

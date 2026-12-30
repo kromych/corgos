@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise real CorgOS Mail against disposable TLS servers on loopback."""
+"""Exercise real CorgOS PawPost against disposable TLS servers on loopback."""
 import argparse
 from email import policy
 from email.message import EmailMessage
@@ -68,25 +68,25 @@ class Console:
         port = s.starttls_port if upgrade else s.smtp_port
         security = "\x15STARTTLS" if upgrade else ""
         self.send(f"{s.user}\t{SERVER}:{s.imap_port}\t{SERVER}:{port}\t{security}\t\t\t{s.password}\r")
-        self.expect(b"CorgOS Mail   Inbox")
+        self.expect(b"CorgOS PawPost   Inbox")
 
     def attach(self):
         self.send(b"\x01")
-        self.expect(b"CorgOS Mail   Attach file")
+        self.expect(b"CorgOS PawPost   Attach file")
         self.send("\x15" + PATH + "\r")
         self.expect(b"File attached")
 
     def confirm(self):
         before = len(self.server.messages)
         self.send(b"\x13")
-        self.expect(b"CorgOS Mail   Review message")
+        self.expect(b"CorgOS PawPost   Review message")
         self.expect(b"roundtrip.bin")
         assert len(self.server.messages) == before
         self.send("y")
 
     def save(self):
         self.send("s")
-        self.expect(b"CorgOS Mail   Save attachment")
+        self.expect(b"CorgOS PawPost   Save attachment")
         self.send("\x15" + PATH + "\r")
 
     def exercise(self, graphics):
@@ -96,12 +96,15 @@ class Console:
         self.expect(b"Password: ")
         self.send("\n")
         self.expect(PROMPT)
-        self.send("mail tui\n")
-        self.expect(b"CorgOS Mail   Sign in")
+        self.send("mail --help\n")
+        self.expect(b"Usage: pawpost")
+        self.expect(PROMPT)
+        self.send("pawpost tui\n")
+        self.expect(b"CorgOS PawPost   Sign in")
         self.sign_in(False)
         self.expect(b"Blue envelope")
         self.send("\r")
-        self.expect(b"CorgOS Mail   Read message")
+        self.expect(b"CorgOS PawPost   Read message")
         self.expect(b"sample.bin")
         self.expect(b"Fixture body")
         self.save()
@@ -109,17 +112,17 @@ class Console:
         self.save()
         self.expect(b"File already exists")
         self.send(b"\x1b")
-        self.expect(b"CorgOS Mail   Read message")
+        self.expect(b"CorgOS PawPost   Read message")
         self.send("r")
         self.expect(b"reply@example.test")
         self.send("Answer")
         self.attach()
         # A pasted confirmation cannot approve a review the user has yet to see.
         self.send(b"\x13y")
-        self.expect(b"CorgOS Mail   Review message")
+        self.expect(b"CorgOS PawPost   Review message")
         self.expect(b"roundtrip.bin")
         self.send("n")
-        self.expect(b"CorgOS Mail   Compose")
+        self.expect(b"CorgOS PawPost   Compose")
         assert len(s.messages) == 1
         self.confirm()
         self.expect(b"Message accepted for delivery")
@@ -137,10 +140,10 @@ class Console:
         self.send("r")
         self.expect(b"Re: Blue envelope")
         self.send("l")
-        self.expect(b"CorgOS Mail   Sign in")
+        self.expect(b"CorgOS PawPost   Sign in")
         self.sign_in(True)
         self.send("c")
-        self.expect(b"CorgOS Mail   Compose")
+        self.expect(b"CorgOS PawPost   Compose")
         self.send("other@example.test\tSecond message\t.Body")
         self.attach()
         s.reject = True
@@ -156,9 +159,9 @@ class Console:
         assert second.get_body().get_content().strip() == ".Body"
         assert next(second.iter_attachments()).get_payload(decode=True) == BINARY
         self.send(b"\x1b")
-        self.expect(b"CorgOS Mail   Discard draft?")
+        self.expect(b"CorgOS PawPost   Discard draft?")
         self.send("y")
-        self.expect(b"CorgOS Mail   Inbox")
+        self.expect(b"CorgOS PawPost   Inbox")
         s.lose_reply = False
         s.slow_seconds = 20
         self.send("r")
@@ -170,14 +173,25 @@ class Console:
         assert len(s.messages) == 3 and not s.errors, s.errors
         print("PASS required STARTTLS, rejection, uncertain delivery, no automatic retry, cancellation", flush=True)
         if graphics:
-            self.send("desktop --mail --smoke --frames 2\n")
-            result = self.expect(PROMPT)
-            assert b"[desktop-smoke] Mail sign-in ready" in result and b"[desktop-smoke] PASS" in result, result[-350:]
-            print("PASS desktop Mail window and compositor", flush=True)
+            mail = b"[desktop-smoke] PawPost sign-in ready"
+            bluetooth = b"[desktop-smoke] Bluetooth tab open"
+            bark = b"[desktop-smoke] Bark PCM submitted"
+            for flags, expected in (
+                ("--mail", (mail,)),
+                ("--bark-demo", (bark,)),
+                ("--bluetooth", (bluetooth,)),
+                ("--bluetooth --pawpost", (bluetooth, mail)),
+            ):
+                self.send(f"desktop {flags} --smoke --frames 2\n")
+                result = self.expect(PROMPT)
+                assert b"[desktop-smoke] PASS" in result, (flags, result[-350:])
+                for marker in (bluetooth, mail, bark):
+                    assert (marker in result) == (marker in expected), (flags, marker, result[-350:])
+                print(f"PASS desktop {flags} and compositor", flush=True)
 
 
 def desktop_round_trip(console, qmp, screenshots, work):
-    """Drive the ordinary Mail window with a virtual USB keyboard."""
+    """Drive the ordinary PawPost window with a virtual USB keyboard."""
     server = console.server
     server.slow_seconds = 0
     before = len(server.messages)
@@ -193,7 +207,7 @@ def desktop_round_trip(console, qmp, screenshots, work):
                 "format": "png",
             })
             if "error" in result:
-                raise RuntimeError("QEMU failed to capture the Mail window")
+                raise RuntimeError("QEMU failed to capture the PawPost window")
 
     def toolbar():
         # Compare the first command on this fixed 1280x800 guest with the
@@ -227,7 +241,7 @@ def desktop_round_trip(console, qmp, screenshots, work):
             time.sleep(.2)
         time.sleep(2.5)
 
-    console.send("desktop --mail\n")
+    console.send("desktop --pawpost\n")
     time.sleep(4)
     type_text(f"{server.user}\t{SERVER}:{server.imap_port}\t{SERVER}:{server.smtp_port}\t\t\t\t")
     type_text(server.password)
@@ -280,7 +294,7 @@ def desktop_round_trip(console, qmp, screenshots, work):
     assert attachment.get_filename() == "sample.bin"
     assert attachment.get_payload(decode=True) == BINARY
     assert not server.errors, server.errors
-    print("PASS graphical Mail sign-in, save, attach, review and send via USB keyboard", flush=True)
+    print("PASS graphical PawPost sign-in, save, attach, review and send via USB keyboard", flush=True)
 
 
 def main():
@@ -323,7 +337,7 @@ def main():
                             desktop_round_trip(console, qmp, args.screenshots, work)
                     finally:
                         proc.kill()
-            print(f"PASS {arch} Mail", flush=True)
+            print(f"PASS {arch} PawPost", flush=True)
 
 
 if __name__ == "__main__":

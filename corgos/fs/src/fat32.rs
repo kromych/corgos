@@ -877,6 +877,26 @@ impl<D: BlockDevice> Fat32Fs<D> {
         self.create_entry(parent_cl, name, ATTR_ARCHIVE, 0, 0)
     }
 
+    fn replacement_target(&mut self, path: &str) -> Result<Option<DirEntryRef>, i32> {
+        match self.resolve_path(path) {
+            Ok(Some(e)) if e.attr & ATTR_DIRECTORY != 0 => Err(-EISDIR),
+            Ok(Some(e)) if e.attr & ATTR_READ_ONLY != 0 => Err(-EACCES),
+            Ok(Some(e)) => {
+                self.file_chain(&e)?;
+                Ok(Some(e))
+            }
+            Err(e) if e == -ENOENT => Ok(None),
+            Err(e) => Err(e),
+            Ok(None) => Err(-EINVAL),
+        }
+    }
+
+    /// Check an existing file and its full cluster chain without writing.
+    /// Missing paths are allowed so an installer can create parent directories later.
+    pub fn check_replace_target(&mut self, path: &str) -> Result<(), i32> {
+        self.replacement_target(path).map(|_| ())
+    }
+
     /// Install a whole file without truncating the live copy. Flush the new
     /// chain and contents before publishing the SFN, then flush that pointer
     /// before recycling the old clusters. A cut may leak unreferenced clusters
@@ -884,17 +904,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
     pub fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
         let size = u32::try_from(data.len()).map_err(|_| -ENOSPC)?;
         let (parent, name) = self.resolve_parent(path)?;
-        let old = match self.resolve_path(path) {
-            Ok(Some(e)) if e.attr & ATTR_DIRECTORY != 0 => return Err(-EISDIR),
-            Ok(Some(e)) if e.attr & ATTR_READ_ONLY != 0 => return Err(-EACCES),
-            Ok(Some(e)) => {
-                self.file_chain(&e)?;
-                Some(e)
-            }
-            Err(e) if e == -ENOENT => None,
-            Err(e) => return Err(e),
-            Ok(None) => return Err(-EINVAL),
-        };
+        let old = self.replacement_target(path)?;
         let n = data.len().div_ceil(self.bpb.cluster_bytes);
         let chain = self.alloc_clusters(n, false)?;
         let first = chain.first().copied().unwrap_or(0);
@@ -1595,6 +1605,25 @@ mod tests {
     }
 
     #[test]
+    fn esp_replacement_preflight_is_read_only_and_allows_missing_parents() {
+        use crate::trace_disk::Disk;
+        let disk = build_test_fat32(|n| Disk::new(n as u64));
+        let mut fs = Fat32Fs::mount(disk).unwrap();
+        fs.mkdir("/EFI").unwrap();
+        fs.replace_file("/EFI/loader.efi", &[9; 1025]).unwrap();
+        fs.create_entry(fs.bpb.root_cluster, "locked", ATTR_READ_ONLY, 0, 0)
+            .unwrap();
+        let events = fs.device().events.borrow().len();
+        assert_eq!(fs.check_replace_target("/EFI/loader.efi"), Ok(()));
+        assert_eq!(fs.check_replace_target("/EFI/new.efi"), Ok(()));
+        assert_eq!(fs.check_replace_target("/EFI/CORGOS/corgos"), Ok(()));
+        assert_eq!(fs.check_replace_target("/EFI"), Err(-EISDIR));
+        assert_eq!(fs.check_replace_target("/locked"), Err(-EACCES));
+        assert_eq!(fs.check_replace_target("/locked/child"), Err(-ENOTDIR));
+        assert_eq!(fs.device().events.borrow().len(), events);
+    }
+
+    #[test]
     fn corruption_fat_markers_and_truncated_table_are_rejected() {
         use crate::trace_disk::Disk;
         let disk = build_test_fat32(|n| Disk::new(n as u64));
@@ -1608,6 +1637,10 @@ mod tests {
             let mut damaged = Fat32Fs::mount(fs.device().clone()).unwrap();
             damaged.write_fat_entry(second, next).unwrap();
             let mut reopened = Fat32Fs::mount(damaged.dev).unwrap();
+            let events = reopened.device().events.borrow().len();
+            assert_eq!(reopened.stat_path("/data").unwrap().st_size, 1025);
+            assert_eq!(reopened.check_replace_target("/data"), Err(-EIO));
+            assert_eq!(reopened.device().events.borrow().len(), events);
             let mut buf = [7; 1025];
             assert_eq!(reopened.read_file("/data", 0, &mut buf), Err(-EIO));
             assert_eq!(buf, [7; 1025]);

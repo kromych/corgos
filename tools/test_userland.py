@@ -270,7 +270,7 @@ def exercise(work: Path, ps2: bool) -> None:
     text = (work / "console.log").read_text(errors="replace")
     checks = [
         "work: detached", "Saved /terminal.png", "February 2024", "CorgOS news", "Atom post", "Local news", "X sample", "Matrix sample",
-        "usage: irc", "Usage: mail", "1920x1080", "▀", "[desktop-smoke] PASS",
+        "usage: irc", "Usage: pawpost", "1920x1080", "▀", "[desktop-smoke] PASS",
     ]
     missing = [tag for tag in checks if tag not in text]
     if text.count("@ada:example.org (1)") != 2 or "  @bob:example.org (" in text:
@@ -297,7 +297,7 @@ def exercise(work: Path, ps2: bool) -> None:
         print("\n".join(line[:160] for line in text.splitlines()[-60:]))
         print(uart[-850:])
         raise SystemExit(f"Guest returned {returncode}, missing {missing}")
-    print("Offline feeds, Matrix, IRC/mail help, calendar, image viewer and desktop passed")
+    print("Offline feeds, Matrix, IRC/PawPost help, calendar, image viewer and desktop passed")
 
 
 def main() -> None:

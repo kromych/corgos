@@ -16,6 +16,17 @@ pub mod text_file;
 
 use corgos_net::pki::{is_ca_bundle_mode_safe, TrustStore};
 
+/// System binaries must be regular files. Replace a compatibility command
+/// with its canonical program, retaining the caller's arguments and PID.
+pub fn exec_alias(arg0: u64, program: &str) -> ! {
+    let args = libposix::read_args(arg0);
+    let mut argv = alloc::vec![program];
+    argv.extend(args.iter().skip(1).map(|arg| arg.as_str()));
+    let rc = libposix::execve(&alloc::format!("/bin/{program}"), &argv);
+    libposix::pprintln!("cannot start {program} (error {rc})");
+    libposix::exit(126)
+}
+
 /// Resolve a display name and home by effective UID, including after sudo.
 pub fn account_home(uid: u32) -> (alloc::string::String, alloc::string::String) {
     use corgos_elf_posix::auth::{find_user_by_uid, parse_passwd};

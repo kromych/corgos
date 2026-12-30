@@ -9,7 +9,7 @@ mod speaker;
 
 use alloc::vec;
 use corgos_abi::{cap::CAP_AUDIO_ENDPOINT, ipc::IpcMsg, posix::*};
-use corgos_audio::protocol::AUDIO_OP_GET_INFO;
+use corgos_audio::protocol::{AUDIO_OP_GET_INFO, AUDIO_OP_PROC_INFO, AUDIO_OP_WRITE_PCM};
 use corgos_rtc::opus::{Decoder, MAX_FRAMES};
 use libcorgo::sys;
 use libposix::{self as posix, pprintln, AudioStream};
@@ -76,6 +76,10 @@ fn test() -> Result<(), i32> {
         ..IpcMsg::default()
     };
     check!(sys::ipc_call_timeout(CAP_AUDIO_ENDPOINT, &req, 20_000_000).is_err());
+    check!(posix::audio_output(req).is_ok());
+    for tag in [AUDIO_OP_PROC_INFO, AUDIO_OP_WRITE_PCM, PosixOp::Microphone as u64] {
+        check!(posix::audio_output(IpcMsg { tag, ..req }).err() == Some(-EINVAL));
+    }
     // Two impulses, as in the host decoder test.
     let packet = [
         72, 131, 157, 125, 199, 162, 150, 126, 136, 189, 117, 178, 166, 15, 150, 231, 32,

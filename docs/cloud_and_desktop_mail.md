@@ -1,8 +1,8 @@
 # Cloud storage and desktop mail on CorgOS
 
-**Proposed work, December 2026.** Start with a desktop inbox for mailbox.org and a OneDrive file copy. Both need a way to run network operations without blocking input or painting. The mail client can reuse existing protocols, and Microsoft supports sign-in on a separate device.
+[PawPost](pawpost_testing.md#delivery-status) provides desktop and terminal mail in the 0.3.0 candidate. Cloud file access remains a proposal. Start with explicit OneDrive copies from the desktop file explorer.
 
-Each range assumes one engineer familiar with CorgOS, test accounts, both supported CPU architectures and a working provider registration. Ranges cover implementation, error handling, documentation and tests. Provider review, account approval and waiting for external decisions are outside the estimates. The two tracks can ship independently.
+The cloud estimates assume one engineer familiar with CorgOS, test accounts, both supported CPU architectures and a working provider registration. They cover implementation, error handling, documentation and tests. Provider review, account approval and waiting for external decisions are outside the estimates.
 
 ## Cloud files
 
@@ -23,26 +23,16 @@ Two issues affect the schedule.
 
 ## Desktop mail
 
-The [current command](../corgos/user/apps/src/bin/mail.rs) lists recent inbox messages, reads by UID and submits text mail. Its [protocol client](../corgos/user/apps/src/bin/mail/protocol.rs) implements implicit TLS on IMAP 993 and SMTP 465 with IMAP LOGIN and SMTP AUTH PLAIN. Its [MIME support](../corgos/user/apps/src/bin/mail/text.rs) is text-oriented. These are useful foundations. Live provider interoperability still needs verification.
+PawPost supports one account per session, manual refresh, reading, composing, replies and binary attachments. The interactive clients share a [worker](../corgos/user/apps/src/mail.rs) and [protocol and MIME code](../corgos/net/src/mail.rs). They support manual server settings and presets for mailbox.org, iCloud Mail and eligible Gmail accounts. The iCloud preset requires SMTP STARTTLS.
 
-| Work | Additional effort | What it includes |
-| --- | ---: | --- |
-| Desktop inbox, reader, reply and compose | 3–5 weeks | Share the console code, run network work in a separate process, support manual refresh, draft recovery, errors and cancellation. Start with one account at a time and text bodies. |
-| mailbox.org | 1–3 days | The [published ports](https://kb.mailbox.org/en/private/e-mail/e-mail-configuration/) match the command. Add a preset, verify login and test sending and receiving. Accounts using two factors need an [application password](https://kb.mailbox.org/en/private/security-and-privacy/application-passwords-for-external-programs/). |
-| iCloud Mail | 1–2 weeks | [Apple's settings](https://support.apple.com/en-us/102525) call for IMAP 993, an app-specific password and SMTP 587. Implement mandatory STARTTLS, certificate verification and a fresh EHLO before authentication. |
-| Gmail | 2–4 weeks | [IMAP and SMTP](https://developers.google.com/workspace/gmail/imap/imap-smtp) support the existing ports. Implement [OAuth and XOAUTH2](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol), token renewal, revocation and policy checks. A narrower trial with an [eligible app password](https://support.google.com/accounts/answer/185833) could take 1–3 days. |
-| Proton Mail | 3–5 days for feasibility | [Proton Mail Bridge](https://proton.me/mail/bridge) provides local IMAP and SMTP for paid accounts on supported platforms. CorgOS lacks a native Bridge distribution. First verify whether a supported Bridge environment can work with the client. A native port needs separate investigation. |
-
-Allow **roughly 7–12 weeks** for the text desktop client plus mailbox.org, iCloud Mail and Gmail if sign-in is resolved. Reuse Google account handling across mail and Drive, with separate consent for each service. Add **4–8 weeks** for multiple folders, attachments, background refresh, offline search and local caching. HTML rendering and remote content need a separate privacy and rendering design.
+The [validation record](pawpost_testing.md#reproduce-the-checks) separates local authenticated transfers from the six public endpoint handshakes. Test each preset with an authorized account before claiming provider interoperability. Google OAuth and XOAUTH2, Proton Mail Bridge feasibility, offline search and persistent mail storage remain separate work. Keep consent for Gmail and Drive independent.
 
 ## Delivery order and acceptance tests
 
-Each milestone uses the estimates above. The feasibility checks for Apple file access and Proton are independent. Run them early, before promising either provider.
+Run the feasibility checks for iCloud Drive and Proton Mail Bridge independently.
 
-1. **Shared desktop worker.** Use the [Matrix worker](../corgos/user/apps/src/bin/matrix/worker.rs) as a starting point. Give each job a request ID, account, bounded payload, cancellation and terminal status. Keep credentials out of command lines, logs, history and UI messages. Run the worker as the signed-in user. A blocked DNS or TLS request must leave the desktop responsive. Closing the window cancels the job, and a late reply cannot update a newly opened account.
-2. **Mail with mailbox.org.** Extract the protocol and MIME code for use by both front ends. Preserve the CLI. Handle IMAP mailbox identity and UID validity across reconnects. Show a clear error for messages above the current 256 KiB limit. Test inbox, read, reply and compose against disposable IMAP and SMTP fixtures, then send to and receive from a test account. If the connection fails after submission and delivery is uncertain, keep the draft and ask before resending.
-3. **OneDrive copies.** Complete device sign-in, list a paginated folder and transfer files in both directions. Write downloads to a private temporary file on the destination filesystem, verify size and available content checks, then publish without overwriting an existing name. Bind resume state to account, remote object and revision. Test interruption, quota exhaustion, changed remote content, duplicate names, cancellation, expired grants and logout.
-4. **Other providers.** Implement iCloud Mail and Dropbox independently. For Google, validate the supported browser handoff and minimum scopes with a test registration first. If only selected files are accessible, label the view accordingly. Test that disconnecting Gmail leaves an independently authorized Drive account usable. Verify each service with its own test account before advertising support.
-5. **Decide on background work.** Start sync or offline mail only after explicit copies and manual refresh survive restarts, the user can remove local account state, and conflicts have a documented recovery path. Keep live RAM-only sessions ephemeral. On disk, require an explicit decision to remember an account and a suitable private credential store.
+1. **OneDrive copies.** Complete device sign-in, list a paginated folder and transfer files in both directions. Write downloads to a private temporary file on the destination filesystem, verify size and available content checks, then publish without overwriting an existing name. Bind resume state to account, remote object and revision. Test interruption, quota exhaustion, changed remote content, duplicate names, cancellation, expired grants and logout.
+2. **Other providers.** Test Dropbox sign-in, folder cursors and resumable uploads. For Google, validate the supported browser handoff and minimum scopes with a test registration first. If only selected files are accessible, label the view accordingly. Test that disconnecting Gmail leaves an independently authorized Drive account usable. Verify each service with its own test account before advertising support.
+3. **Decide on background work.** Start sync or offline mail only after explicit copies and manual refresh survive restarts, the user can remove local account state, and conflicts have a documented recovery path. Keep live RAM-only sessions ephemeral. On disk, require an explicit decision to remember an account and a suitable private credential store.
 
 Run the protocol fixtures on the host and the desktop flows in both x86-64 and ARM64 guests. Keep live accounts and service credentials out of automated test images. Check interrupted transfers and a full destination on disposable disks. A passing fixture alone does not establish provider compatibility.

@@ -2,7 +2,7 @@
 //!
 //! Decodes MPEG-1/2/2.5 Layer III audio files in `#![no_std]` Rust via
 //! `corgos_audio::mp3` (`sori-mp3-dec`), reads ID3v1/ID3v2 metadata, and
-//! streams 16-bit stereo PCM to `audiod` (`CAP_AUDIO_ENDPOINT`).
+//! streams 16-bit stereo PCM through the session output relay.
 //!
 //! Usage:
 //!   bark                       Open interactive TUI for `/usr/share/music`
@@ -302,6 +302,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         match args[i].as_str() {
             "-h" | "--help" => {
                 pprintln!("Usage: bark [options] [file.mp3 | dir ...]");
+                pprintln!("  Play music from a logged-in local console.");
                 pprintln!("  --list            List tracks in /usr/share/music (or given dir)");
                 pprintln!("  --bench           Decode track end-to-end and report decode speed");
                 pprintln!("  --play-sec <N>    Play N seconds of audio non-interactively");
@@ -383,6 +384,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         pprintln!("bark: failed to allocate PCM shared memory");
         posix::exit(1);
     };
+    let Some(info) = sink.query_info() else {
+        pprintln!("bark: audio unavailable or session not authorized");
+        posix::exit(1);
+    };
 
     if let Some(secs) = play_secs {
         let t = &tracks[0];
@@ -390,7 +395,6 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             pprintln!("bark: failed to open {}", t.path);
             posix::exit(1);
         };
-        let info = sink.query_info().unwrap_or_default();
         pprintln!(
             "[bark] Playing '{}' ({}) for {}s (vol={}%{})",
             t.meta.title,
@@ -403,9 +407,13 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let mut sent = false;
         while sys::clock_ns() < end_ns {
             match sink.pump(&mut dec) {
-                Feed::Sent => sent = true,
-                Feed::Wait => posix::nanosleep(25_000_000),
-                Feed::End => break,
+                Ok(Feed::Sent) => sent = true,
+                Ok(Feed::Wait) => posix::nanosleep(25_000_000),
+                Ok(Feed::End) => break,
+                Err(reason) => {
+                    pprintln!("bark: {reason}");
+                    posix::exit(1);
+                }
             }
         }
         if !sent {
@@ -437,7 +445,15 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     'session: loop {
         if playing {
             if let Some(ref mut d) = dec {
-                if matches!(sink.pump(d), Feed::End) {
+                let progress = match sink.pump(d) {
+                    Ok(progress) => progress,
+                    Err(reason) => {
+                        term.close();
+                        pprintln!("bark: {reason}");
+                        posix::exit(1);
+                    }
+                };
+                if progress == Feed::End {
                     if repeat {
                         d.seek_ms(0);
                     } else {

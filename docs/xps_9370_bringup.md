@@ -2,6 +2,12 @@
 
 For current deployments, follow the [dual-boot update and recovery procedure](bare_metal_update.md). Measurements below describe the revisions tested at the time.
 
+## Bluetooth reference trial
+
+The [Fedora pairing and tracing guide](bluetooth_linux.md) records the Dell and GPD tests on 29 December 2026. The Dell booted its default Fedora entry without changing the boot order. The internal Qualcomm radio stayed soft-blocked with its saved pairing intact. The two external radios paired with each other. The UB500 also paired with the GPD in both roles.
+
+The Barrot on the external hub changed USB device numbers twice during background scanning. Check the physical port after a timeout, even if the HCI index is unchanged. Compare the USB interrupt length with the HCI event length before investigating the next command. A 33-byte transfer delivered a 32-byte advertising report on this machine.
+
 ## Target Hardware Summary
 
 - **Platform**: Dell XPS 13 9370 (`192.168.1.32` in Fedora, Dell BIOS 1.21.0, AMI Aptio V EFI v2.4, Secure Boot disabled).
@@ -51,7 +57,7 @@ On the physical SN730, seven scatter runs on v0.2.4 (one queue) had a median of 
 
 These releases differ in both the VFS batch size and the driver. The individual scatter times overlapped and one `stresstest --disk16 2048` run went from 371 to 471 ms. The counters confirm queue use. The timings do not establish a general throughput gain.
 
-During [two parallel Linux clones and revision switches](corgit.md#two-full-linux-histories), `io_waves` rose from 3,137 to 2,961,267 while `io_dual_waves` stayed at 896. This workload never used SQ2. Check the request sizes reaching the driver before attributing checkout time to the number of queues.
+During [two parallel Linux clones and revision switches](corgit_development.md#two-full-linux-histories), `io_waves` rose from 3,137 to 2,961,267 while `io_dual_waves` stayed at 896. This workload never used SQ2. Check the request sizes reaching the driver before attributing checkout time to the number of queues.
 
 ## Root Cause and Fix: Linux Mount `"structure needs cleaning"` (`EUCLEAN`)
 
@@ -113,7 +119,7 @@ Peer host on LAN: `xps-8930.local` (`192.168.1.42`, GbE). Hardware baselines mea
 
 ### Parallel SCP on channel 153
 
-With six uploads and six downloads of 3072 KiB each, the median aggregate rate over three runs was 378.73 Mbit/s on `2954c62` and 382.85 Mbit/s on `75554be`. Each run verified all 36 MiB. The ranges overlapped. A 997 Hz stack sample on the updated build attributed 25% of busy samples to `sshd`, 24% to `posixd`, 24% to `netd` and 13% to `ath10kd`. See the [SCP procedure](stress_scp.md) and the [two-way video measurements](snout.md#measure-two-machines-on-a-lan).
+With six uploads and six downloads of 3072 KiB each, the median aggregate rate over three runs was 378.73 Mbit/s on `2954c62` and 382.85 Mbit/s on `75554be`. Each run verified all 36 MiB. The ranges overlapped. A 997 Hz stack sample on the updated build attributed 25% of busy samples to `sshd`, 24% to `posixd`, 24% to `netd` and 13% to `ath10kd`. See the [SCP procedure](stress_scp.md) and the [two-way video measurements](snout_testing.md#measure-two-machines-on-a-lan).
 
 ### Choosing a band on the QCA6174
 

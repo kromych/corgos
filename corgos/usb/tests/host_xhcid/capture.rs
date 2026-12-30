@@ -5,8 +5,7 @@
 mod capture;
 #[path = "efm32.rs"]
 mod efm32;
-#[path = "../../../user/servers/src/bin/xhcid/events.rs"]
-mod events;
+use super::events;
 
 use super::{alloc_aligned_dma_backing, make_arena, MockXhciMmio, Trb, UsbSetupPacket};
 use corgos_abi::ipc::IpcMsg;

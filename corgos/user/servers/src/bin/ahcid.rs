@@ -5,8 +5,8 @@
 //! IPC protocol on `SLOT_SVC_EP` so `vfsd` mounts Ext2/3/4 without driver-specific paths.
 //!
 //! Startup checks drive geometry, the complete primary GPT and the configured root
-//! partition. Every service request uses checked partition-relative LBAs. Without
-//! a unique root selection the driver refuses disk I/O with `-ENODEV`.
+//! partition. Ordinary requests use checked partition-relative LBAs. On Live
+//! boots, the installer may also open a driver-checked plan on a single disk.
 //!
 //! One non-NCQ command is active at a time. Additional clients wait on the IPC
 //! endpoint. The driver sleeps for interrupts with a deadline while a command
@@ -26,6 +26,7 @@ use corgos_abi::ipc::{EventWaitItem, IpcMsg};
 use corgos_abi::posix::{PosixOp, BLK_INFO_PARTITION, EIO, ENODEV, ENOSYS};
 use corgos_abi::vm::VmPerms;
 use corgos_fs::gpt::{read_disk_table, GptPartitionBounds, InternalDrive};
+use corgos_fs::install_window::{InstallWindow, PREVIEW};
 use corgos_servers::{
     read_boot_config, signal_daemon_ready, SLOT_HW_IRQ, SLOT_HW_REG, SLOT_SVC_EP,
 };
@@ -450,7 +451,7 @@ impl AhciPort {
     }
 }
 
-fn discover_root(port: &mut AhciPort, guid: [u8; 16]) -> Option<GptPartitionBounds> {
+fn identify_sectors(port: &mut AhciPort) -> Option<u64> {
     let mut id = [0u8; SECTOR_SIZE];
     if !port.boot_read(None, &mut id) {
         uprintln!("[ahcid] IDENTIFY DEVICE failed on port {}", port.port);
@@ -471,6 +472,10 @@ fn discover_root(port: &mut AhciPort, guid: [u8; 16]) -> Option<GptPartitionBoun
     if word(83) & (1 << 13) != 0 {
         port.flush_opcode = ATA_CMD_FLUSH_CACHE_EXT;
     }
+    Some(sectors)
+}
+
+fn discover_root(port: &mut AhciPort, sectors: u64, guid: [u8; 16]) -> Option<GptPartitionBounds> {
     let mut read = |lba: u64, dst: &mut [u8]| {
         lba.checked_add((dst.len() / SECTOR_SIZE) as u64).is_some_and(|end| end <= sectors)
             && port.boot_read(Some(lba), dst)
@@ -550,6 +555,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
 
     let mut port_opt: Option<AhciPort> = None;
     let mut bounds_opt: Option<GptPartitionBounds> = None;
+    let live = cfg.hw_present & corgos_servers::STORAGE_LIVE != 0;
+    let mut installer = InstallWindow::default();
+    let mut disk_sectors = 0;
 
     if cfg.hw_present != 0 {
         let bar_pages = cfg.bar_size.max(4096).div_ceil(4096);
@@ -562,21 +570,26 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 let Some(mut p) = AhciPort::init_port(hba_va, port_idx, irq_notif, cfg.target_cpu) else {
                     continue;
                 };
-                let Some(b) = discover_root(&mut p, guid) else { continue };
-                if bounds_opt.is_some() {
-                    uprintln!("[ahcid] Ambiguous root selection across SATA ports");
+                let Some(sectors) = identify_sectors(&mut p) else { continue };
+                let bounds = discover_root(&mut p, sectors, guid);
+                if !live && bounds.is_none() { continue; }
+                if port_opt.is_some() {
+                    uprintln!("[ahcid] Ambiguous disk selection across SATA ports");
                     bounds_opt = None;
                     port_opt = None;
                     break;
                 }
-                bounds_opt = Some(b);
+                disk_sectors = sectors;
+                bounds_opt = bounds;
                 port_opt = Some(p);
             }
         }
-        if let (Some(port), Some(b)) = (&port_opt, bounds_opt) {
+        if let Some(port) = &port_opt {
             // Probing later ports temporarily masks HBA-wide interrupts.
             port.hba_w32(HBA_GHC, port.hba_r32(HBA_GHC) | GHC_AE | GHC_IE);
             let _ = sys::irq_ack(SLOT_HW_IRQ);
+        }
+        if let (Some(port), Some(b)) = (&port_opt, bounds_opt) {
             uprintln!(
                 "[ahcid] SATA port {} root partition on CPU {} (irq={}, LBA {}..={}, {} MiB, read/write)",
                 port.port,
@@ -586,6 +599,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 b.last_lba,
                 (b.sector_count * 512) >> 20
             );
+        } else if live && port_opt.is_some() {
+            uprintln!("[ahcid] SATA disk available to Live installer only");
         } else {
             uprintln!("[ahcid] No unique root partition, refusing disk I/O");
         }
@@ -597,8 +612,33 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     loop {
         let Ok((msg, reply_cap)) = sys::ipc_recv(SLOT_SVC_EP) else { continue };
         let mut reply = IpcMsg::default();
-        let selected = port_opt.as_mut().filter(|p| !p.offline).zip(bounds_opt);
-        if msg.tag == PosixOp::BlkInfo as u64 {
+        let port = port_opt.as_mut().filter(|p| !p.offline);
+        let info = msg.tag == PosixOp::BlkInfo as u64;
+        let flush = msg.tag == PosixOp::BlkFlush as u64;
+        let id = if info || flush { msg.words[0] } else { msg.words[2] };
+        if id & PREVIEW != 0 {
+            let result = port.filter(|_| live).ok_or(-ENODEV).and_then(|p| {
+                if info {
+                    reply.tag = installer.open(id, sys::clock_ns(), disk_sectors, |lba, dst| {
+                        p.boot_read(Some(lba), dst)
+                    }).ok_or(-ENODEV)?;
+                    reply.words[1] = SECTOR_SIZE as u64 | (2 << 32);
+                    return Ok(disk_sectors);
+                }
+                let write = msg.tag == PosixOp::BlkWrite as u64;
+                if !installer.permits(id, write, msg.words[0], msg.words[1]) {
+                    return Err(-ENODEV);
+                }
+                let disk = GptPartitionBounds {
+                    first_lba: 0,
+                    last_lba: disk_sectors - 1,
+                    sector_count: disk_sectors,
+                };
+                serve_request(p, disk, &msg, scratch_va, &mut stats)
+            });
+            reply.words[0] = result.unwrap_or_else(|e| (e as i64) as u64);
+        } else if info {
+            let selected = port.zip(bounds_opt);
             reply.words[0] = selected.as_ref().map_or(0, |(_, b)| b.sector_count);
             reply.words[1] = (SECTOR_SIZE as u64) | (2u64 << 32)
                 | if selected.is_some() { BLK_INFO_PARTITION } else { 0 };
@@ -607,7 +647,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             reply.words[4] = stats.sectors_read;
             reply.words[5] = stats.sectors_written;
         } else {
-            reply.words[0] = selected.ok_or(-ENODEV)
+            reply.words[0] = port.zip(bounds_opt).ok_or(-ENODEV)
                 .and_then(|(port, bounds)| serve_request(port, bounds, &msg, scratch_va, &mut stats))
                 .unwrap_or_else(|e| (e as i64) as u64);
         }

@@ -30,7 +30,7 @@ and Python packages. No container images are involved.
 Use a fresh directory. The tested host was Apple silicon with Rust, Go, uv,
 lsof and the CorgOS QEMU build environment. Place a trusted
 [LiveKit server 1.14.1](https://github.com/livekit/livekit/releases/tag/v1.14.1)
-at `target/rtc-local/bin/livekit-server` as for the [SFU test](../../docs/snout.md).
+at `target/rtc-local/bin/livekit-server` as for the [SFU test](../../docs/snout_testing.md#test-livekit-video-on-the-host).
 Run these commands at the repository root. Cargo builds from a temporary
 working directory to avoid inheriting the OS workspace's offline registry.
 

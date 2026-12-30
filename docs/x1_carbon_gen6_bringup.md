@@ -2,9 +2,15 @@
 
 The tested Lenovo 20KG0022US runs Windows on the internal NVMe drive. Leave the firmware boot order alone. Use F12 to select the UEFI USB device if Windows Boot Manager comes first. On this unit USB HDD already precedes Windows Boot Manager. With the stick connected, a reboot starts CorgOS again. The [Fedora and GRUB procedure](bare_metal_update.md) applies to the other test machines.
 
+## Bluetooth diagnostics
+
+For the [Linux comparison](bluetooth_linux.md), select a separate Linux live USB with F12. The existing CorgOS RAM stick and Windows entry provide no Linux boot target. Keep wired networking and both dongles available. The integrated Intel `8087:0a2b` needs its own cold-start trace. Check the secure download result and boot notification in the Intel driver before relying on HCI monitor output. The GPD's legacy `.bseq` patch does not exercise that path.
+
 ## Live boot and recovery
 
 The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. A fresh image contains one GPT partition with the EFI loader, kernel and compressed Live root. An older release stick refreshed with just the RAM image’s EFI partition retains its original second partition. The RAM boot leaves that filesystem unused. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.
+
+The 0.3.0 trial on the Samsung stick used a single slot. Its 48 MiB EFI partition fits the compressed 52 MiB RAM root and kernel, but lacks space for a second full payload. Keep a separate recovery image. The trial booted with Ethernet, Intel 8265 Wi-Fi and three Bluetooth controllers visible. The Windows volume stayed unmounted.
 
 Build an x86-64-v3 image in a separate output directory. Keep the image, its SHA-256 file and the payload directory printed by the builder together.
 
@@ -93,7 +99,7 @@ bark --list
 
 * **Battery.** Build `d39e98a` reported no battery. On `b757842`, `acpi battery` and `/proc/battery` agreed on AC power and charging at 79% and 12,467 mV. Later samples reached 82% and 12,554 mV. It checks the controller, ports, bank selector and field layout before selecting the BAT0 telemetry bank. Compare percent, voltage and charging state with AC connected and disconnected. An unavailable sample includes a reason. The capacity units can vary, so the desktop uses the remaining-to-full ratio.
 * **Audio.** On B, `bark --list` found all four tracks in the image. Each `bark --bench` completed in 24–31 ms without playback. Listen at low volume to check the speaker and headphone routes.
-* **Networking.** Keep the RTL8153 attached for recovery. The 8265 [firmware startup test](#intel-wireless-ac-8265) stops after listening. The experimental [station trial](#station-trial) supplies an interface to `netd` after WPA2 authorization.
+* **Networking.** Keep the RTL8153 attached for recovery. The 8265 [firmware startup test](#intel-wireless-ac-8265) stops after listening. The [station driver](#station-trial) supplies an interface to `netd` after WPA2 authorization.
 * **Card reader.** On B the `0bda:0328` reader again timed out after 1,002 ms during SCSI initialization. This does not establish whether a card was present. Log the failing SCSI command and transfer phase, then compare cold boots with and without a card. The separate Norelsys device reported no media.
 * **Display and USB.** Try a 30 Hz external screen, switch back to the integrated panel, and check the console on another VT. Reconnect the external hub with network traffic active. Compare `free -v` and the display and USB reports before and after. Preserve the Intel port settling period and the dock's AUX retry behavior. Repeated unrelated interrupts must leave a due timer armed.
 
@@ -110,7 +116,7 @@ python3 tools/build_live_media.py -a x86_64 --out-dir target/iwl-media \
 (cd target/iwl-media/ram && shasum -a 256 -c corgos-ab-x86_64.img.sha256)
 ```
 
-The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Normal boots leave the 8265 unbound. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`.
+The builder adds `iwl8265_probe = true` only to B's `live.ini`. It includes the firmware and license in the new root, leaving A's payload unchanged. Slot A uses station mode. After a trial check `uname -a`, `dmesg | grep 8265`, `cat /proc/daemons`, `free -v` and `ip route`.
 
 The probe follows Intel's [two-stage startup](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/intel/iwlwifi/mvm/fw.c). Look for `INIT ALIVE`, the NVM summary and the number of calibration blocks. After a confirmed stop with PCI DMA disabled, the driver loads the runtime image on fresh rings. Look for `RUNTIME ALIVE`, `paging enabled`, `PHY configured` and a second confirmed stop. An unconfirmed stop keeps DMA pages pinned until reboot. If a stage fails, record the stage, opcode and section.
 
@@ -124,7 +130,7 @@ On `49a21ad`, the driver used the verified hardware address when the optional ov
 
 ### Station trial
 
-Keep the RTL8153 connected for recovery. Replace `--iwl8265-probe` with `--iwl8265-station` in the build command above to select the experimental station in RAM slot B. A remains unchanged. The two modes are mutually exclusive. A normal boot leaves the adapter unbound.
+Both A and B enable the 8265 station by default on x86-64 media with network firmware. This also applies to the standard ISO, USB and installed system. A reused recovery payload must already contain the driver and firmware. Keep the RTL8153 attached while checking Wi-Fi. Use `--iwl8265-probe` only for a diagnostic boot of B. It replaces station mode for that slot.
 
 After boot, use `sudo nano /etc/wifi.conf` on the RAM root. Give the `[iwl8265]` section an `ssid` and a `psk` as described in `man 5 wifi.conf`. Keep the file root-owned with mode `0600`. Never include it in the USB image. The driver waits for a valid WPA2-Personal profile before starting DMA and checks again every three seconds. It reads the profile again on reconnect.
 

@@ -1,0 +1,27 @@
+PAWPOST(1)                   CorgOS Manual                   PAWPOST(1)
+
+NAME
+    pawpost - open the interactive inbox or send and read mail over TLS
+
+SYNOPSIS
+    pawpost tui | pawpost list HOST[:PORT] USER [COUNT] | pawpost read HOST[:PORT] USER UID | pawpost send HOST[:PORT] USER FROM TO SUBJECT FILE
+
+DESCRIPTION
+    Use pawpost tui or desktop --pawpost for attachments. Enter an email address, verified IMAP and SMTP hosts, and an app password. IMAP uses implicit TLS on 993. SMTP uses implicit TLS on 465 or required STARTTLS on 587. Supply host:port to change ports. A trusted certificate and valid clock are required. Sign-in lasts for this session. In the inbox use Enter to open, r to refresh, c to compose and l to sign out. In a message use r to reply, Tab to select a file and s to save it to a new path. Esc cancels or goes back.
+
+OPTIONS
+    tui
+        Use a terminal at least 48 columns wide and 14 rows high. Ctrl+P or F2 at sign-in cycles manual, mailbox.org, Gmail and iCloud settings. Use app passwords when permitted. No OAuth or direct Proton login
+    compose
+        Tab changes fields. Ctrl+A (F2) attaches a regular file, Ctrl+N (F4) selects the next file and Ctrl+R (F3) removes it. Ctrl+S (F5) reviews the address and files. Press y to send. Check delivery before retrying an uncertain submission
+    limits
+        Interactive mail allows 256 KiB text, eight outgoing files, 10 MiB of attachments and 16 MiB encoded messages. Files are never opened automatically
+    list
+        Show the newest 1..50 messages in INBOX, default 10
+    read
+        Fetch text by IMAP UID without marking it seen. The one-shot commands use implicit TLS and limit raw messages to 256 KiB
+    send
+        Submit a UTF-8 file up to 256 KiB to one recipient. Quote multi-word subjects
+
+SEE ALSO
+    date(1), desktop(1), nano(1)

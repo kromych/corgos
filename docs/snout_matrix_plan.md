@@ -87,7 +87,7 @@ The shipping build is offline.
 
 ## Reproduce the checks
 
-The [Snout guide](snout.md#test-native-matrix-video-and-voice) lists the
+The [Snout testing guide](snout_testing.md#test-native-matrix-video-and-voice) lists the
 guest setup and optional media fixtures. The repository gate runs offline.
 The following additional checks use disposable guests and local services.
 
@@ -141,11 +141,11 @@ transfer page and ends the call.
 
 The XPS 13 9370 and ThinkPad X1 Carbon Gen 6 passed standalone synthetic
 frame checks as `corgi` on v0.2.6. These runs used a temporary executable
-without replacing the OS or opening capture devices. Before a live trial,
-verify a recovery boot, the space in both EFI slots and the installed root.
-The larger binaries need a 52 MiB root on new Live images. Keep the
-existing recovery slot intact. See the [9370](xps_9370_bringup.md) and
-[X1](x1_carbon_gen6_bringup.md) bring-up notes.
+without replacing the OS or opening capture devices. For a live trial,
+verify the [Dell’s installed root and Fedora recovery path](bare_metal_update.md).
+The [X1 RAM USB](x1_carbon_gen6_bringup.md#live-boot-and-recovery) boots a
+52 MiB root from a compressed image. Confirm the available recovery
+media before relying on an alternate boot slot.
 
 On each machine verify two local calls, camera light and release,
 microphone input with a headset, audio drift, USB Ethernet and Wi-Fi.

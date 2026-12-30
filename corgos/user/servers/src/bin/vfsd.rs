@@ -37,6 +37,7 @@ use corgos_abi::perm::CHOWN_NO_CHANGE;
 use corgos_abi::posix::*;
 use corgos_abi::vm::VmPerms;
 use corgos_elf_posix::stack_symbols::{private_map_size, StackSymbols};
+use corgos_fs::install_window::{parse_node, PREVIEW};
 use corgos_fs::iso9660::{self, IsoSource, IsoVolumeInfo};
 use corgos_fs::{BlockDevice, CachedBlockDev, BLOCK_SIZE, MAX_BATCH_BLOCKS};
 use corgos_servers::ext2::{
@@ -415,7 +416,7 @@ struct VfsState {
 
 #[derive(Clone, Copy)]
 struct BlkDevInfo {
-    // Hot-pluggable disks return a fresh ID for each attachment in the BlkInfo tag.
+    // BlkInfo tags pin USB attachments and Live installer write plans.
     device_id: u64,
     sectors: u64,
     sec_sz: u32,
@@ -447,6 +448,13 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
         return None;
     }
     let backend = ((rep.words[1] >> 32) & 0xFF) as u32;
+    let install = dev_idx as u64 & PREVIEW != 0;
+    if install && (sec_sz != 512 || rep.tag & PREVIEW == 0
+        || !matches!((ep, backend), (SLOT_BLK_EP, 2) | (SLOT_NVME_EP, 3))
+        || (rep.tag == PREVIEW) != (dev_idx as u64 == PREVIEW))
+    {
+        return None;
+    }
     // USB and NVMe both report transport ID 3. Only the internal drivers
     // return a preselected partition. USB reports an entire attachment.
     let partition = ep != SLOT_USB_BLK_EP && matches!(backend, 2 | 3)
@@ -457,12 +465,12 @@ fn query_blk_ep_idx(ep: CapId, dev_idx: usize) -> Option<BlkDevInfo> {
         _ => true,
     };
     Some(BlkDevInfo {
-        device_id: if ep == SLOT_USB_BLK_EP { rep.tag } else { dev_idx as u64 },
+        device_id: if ep == SLOT_USB_BLK_EP || install { rep.tag } else { dev_idx as u64 },
         sectors,
         sec_sz,
         backend,
         partition,
-        writable,
+        writable: if install { rep.tag != PREVIEW } else { writable },
         r_ops: rep.words[2],
         w_ops: rep.words[3],
         r_sec: rep.words[4],
@@ -733,6 +741,10 @@ impl VfsState {
     fn raw_blk_ep(&self, path: &str) -> Option<(CapId, usize)> {
         if let Some(idx) = parse_usb_dev_idx(path) {
             Some((SLOT_USB_BLK_EP, idx))
+        } else if let Some((disk, selector)) = parse_node(path) {
+            let ep = if disk == "/dev/sda" { SLOT_BLK_EP } else { SLOT_NVME_EP };
+            (self.root == Some(RootSource::Live) && (ep != SLOT_NVME_EP || self.has_nvme_blk))
+                .then_some((ep, selector as usize))
         } else if path == "/dev/nvme0n1" {
             Some((SLOT_NVME_EP, 0))
         } else {
@@ -745,6 +757,21 @@ impl VfsState {
         // the geometry or attachment ID of a device opened by a later caller.
         if ep == SLOT_USB_BLK_EP {
             return self.query_usb_blk_idx(idx).filter(|i| i.device_id == media_id).ok_or(-ENODEV);
+        }
+        if idx as u64 & PREVIEW != 0 {
+            let disk = if ep == SLOT_BLK_EP { "/dev/sda" } else { "/dev/nvme0n1" };
+            if self.root != Some(RootSource::Live) || self.is_blk_dev_mounted(disk) {
+                return Err(-EBUSY);
+            }
+            if media_id & PREVIEW == 0 || (media_id == PREVIEW) != (idx as u64 == PREVIEW) {
+                return Err(-ENODEV);
+            }
+            // A stat or transfer may inspect geometry but must never re-open
+            // a plan. The driver checks this descriptor's original tag.
+            let mut info = query_blk_ep_idx(ep, PREVIEW as usize).ok_or(-ENODEV)?;
+            info.device_id = media_id;
+            info.writable = media_id != PREVIEW;
+            return Ok(info);
         }
         if ep == SLOT_NVME_EP {
             if self.nvme_blk_info_cache.is_none() {
@@ -1694,6 +1721,17 @@ impl VfsState {
                 st_blocks: b.sectors as i64,
                 ..Default::default()
             })
+        } else if path.starts_with("/dev/install-") {
+            let (ep, selector) = self.raw_blk_ep(path).ok_or(-ENOENT)?;
+            let b = query_blk_ep_idx(ep, PREVIEW as usize).ok_or(-ENOENT)?;
+            Ok(PosixStat {
+                st_mode: S_IFBLK | if selector as u64 == PREVIEW { 0o400 } else { 0o600 },
+                st_nlink: 1,
+                st_size: b.sectors.saturating_mul(b.sec_sz as u64) as i64,
+                st_blksize: b.sec_sz as i64,
+                st_blocks: b.sectors as i64,
+                ..Default::default()
+            })
         } else if path == "/dev/nvme0n1" {
             if let Some(b) = self.query_nvme_blk() {
                 Ok(PosixStat {
@@ -1868,7 +1906,7 @@ impl VfsState {
         // Raw USB operations check the attachment directly in cached_blk_info.
         // Open carries the owner in words[3]. A zero token on subsequent
         // operations is a direct path lookup rather than a mounted descriptor.
-        if file_op && parse_usb_dev_idx(path).is_none() {
+        if file_op && parse_usb_dev_idx(path).is_none() && parse_node(path).is_none() {
             let identity = self.mount_identity(path);
             let token = identity.map_or(0, |m| m.token);
             let stale = !opening && msg.words[3] != 0 && msg.words[3] != token;
@@ -2002,6 +2040,22 @@ impl VfsState {
                         }
                     } else {
                         Err(-ENOENT)
+                    }
+                } else if let Some((disk, selector)) = parse_node(path) {
+                    let expected = if selector == PREVIEW { O_RDONLY } else { O_RDWR };
+                    if flags & O_DIRECTORY != 0 {
+                        Err(-ENOTDIR)
+                    } else if uid != 0 || flags & !O_CLOEXEC != expected {
+                        Err(-EACCES)
+                    } else if self.is_blk_dev_mounted(disk) {
+                        Err(-EBUSY)
+                    } else if let Some(info) = self.raw_blk_ep(path)
+                        .and_then(|(ep, idx)| query_blk_ep_idx(ep, idx))
+                    {
+                        reply.words[1] = info.device_id;
+                        Ok(0)
+                    } else {
+                        Err(-ENODEV)
                     }
                 } else if path == "/dev/nvme0n1" {
                     if let Some(b) = self.query_nvme_blk() {
@@ -3463,7 +3517,7 @@ impl VfsState {
 }
 
 fn select_root(cfg: &corgos_servers::ServerBootConfig) -> Option<(Ext2Fs, RootSource)> {
-    if cfg.hw_present & 16 != 0 {
+    if cfg.hw_present & corgos_servers::STORAGE_LIVE != 0 {
         // A broken Live image must never turn an installation target into /.
         return mount_ramdisk_ext(cfg.bar_phys, cfg.bar_size as usize)
             .map(|fs| (fs, RootSource::Live));

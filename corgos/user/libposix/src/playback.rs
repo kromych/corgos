@@ -2,6 +2,18 @@
 //! capability to audiod, the mixer, hardware controls or audio input.
 use super::*;
 
+/// Output only. The server selects the mixer input from the caller's PID.
+/// No direct audiod capability or microphone operation is exposed here.
+pub fn audio_output(mut req: IpcMsg) -> Result<IpcMsg, i32> {
+    req.words[5] = req.tag;
+    req.tag = PosixOp::AudioOutput as u64;
+    let reply = sys::ipc_call(CAP_POSIX_ENDPOINT, &req).map_err(|_| -EIO)?;
+    if (reply.words[0] as i64) < 0 {
+        return Err(reply.words[0] as i32);
+    }
+    Ok(reply)
+}
+
 const GUARD_NS: u64 = 150_000_000;
 const PAGES: usize = (PLAYBACK_MAX_FRAMES * 4).div_ceil(4096);
 

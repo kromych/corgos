@@ -30,6 +30,7 @@ use corgos_abi::jail::{
 use corgos_abi::perm::{check_bind_port_allowed, check_kill_allowed, AUTH_OP_EXEC_LOG, AUTH_OP_LIMIT_LOG, AUTH_OP_LOGIN_LOG};
 use corgos_abi::posix::*;
 use corgos_servers::posix_auth::pack_owner;
+use corgos_servers::desktop_hid as hid;
 use corgos_servers::posix_state::{
     pick_user_cpu, DeferredIo, FdKind, PendingPipeRead, PendingWaitPid, PosixProc,
     PosixState, SocketMeta, IPC_SHM_MAX, MAX_PROCS, WAKE_NET, WAKE_PIPE,
@@ -182,6 +183,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             let mut child = PosixProc::new_detached(child_pid, pid, parent.cwd.clone());
             child.fork_pending = true;
             child.console_session = parent.console_session;
+            child.test_ssh_root = parent.test_ssh_root;
             child.controlling_tty = parent.controlling_tty;
             child.uid = parent.uid;
             child.gid = parent.gid;
@@ -1714,6 +1716,40 @@ fn udp_op(st: &mut PosixState, pid: u32, mut msg: IpcMsg) -> Result<IpcMsg, i32>
     Ok(reply)
 }
 
+fn bluetooth_control(st: &mut PosixState, pid: u32, msg: &IpcMsg) -> Result<IpcMsg, i32> {
+    st.require_device_control(pid)?;
+    corgos_abi::bt_control::validate(msg)?;
+    // Enabling input always needs a separate local text-console grant,
+    // even when remote device control was enabled for testing.
+    let grant = if msg.words[0] == corgos_abi::bt_control::HID_ON {
+        st.refresh_active_vt()?;
+        let mut arm = IpcMsg { tag: hid::AUTHORIZE, ..IpcMsg::default() };
+        arm.words[0] = u64::from(st.hid_console_login(pid)?);
+        arm.words[1] = u64::from(st.active_vt);
+        arm.words[2] = msg.words[4];
+        let resp = sys::ipc_call_timeout(hid::SLOT, &arm, hid::IPC_NS).map_err(|_| -EIO)?;
+        if resp.words[0] != 0 {
+            return Err(resp.words[0] as i32);
+        }
+        if resp.words[1] == 0 {
+            return Err(-EIO);
+        }
+        Some(resp.words[1])
+    } else {
+        None
+    };
+    let request = IpcMsg { tag: msg.tag, words: msg.words, ..IpcMsg::default() };
+    let response = sys::ipc_call_timeout(corgos_servers::SLOT_BLUETOOTH_EP, &request, 1_500_000_000);
+    if let Some(id) = grant {
+        if !response.as_ref().is_ok_and(|r| r.cap_count == 0 && r.words[0] == 0) {
+            let mut abort = IpcMsg { tag: hid::ABORT, ..IpcMsg::default() };
+            abort.words[0] = id;
+            let _ = sys::ipc_call_timeout(hid::SLOT, &abort, hid::IPC_NS);
+        }
+    }
+    response.map_err(|_| -EIO)
+}
+
 fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
     let pid = msg.badge as u32;
     let shm0 = if msg.cap_count > 0 { msg.caps[0] } else { 0 };
@@ -1727,8 +1763,33 @@ fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
         let _ = sys::ipc_reply(reply_cap, &reply);
         return;
     }
+    if msg.tag == corgos_abi::bt_control::TAG {
+        // No controller capabilities reach clients. Drop any attempted grants
+        // even on a rejected call. Forward only validated scalar arguments.
+        let result = bluetooth_control(st, pid, &msg);
+        for &cap in msg.caps.iter().take(msg.cap_count as usize) {
+            let _ = sys::cap_delete(cap);
+        }
+        let mut reply = IpcMsg::default();
+        match result {
+            Ok(response) if response.cap_count != 0 => {
+                for &cap in response.caps.iter().take(response.cap_count as usize) {
+                    let _ = sys::cap_delete(cap);
+                }
+                reply.words[0] = -EIO as i64 as u64;
+            }
+            Ok(response) => reply.words = response.words,
+            Err(err) => reply.words[0] = err as i64 as u64,
+        }
+        let _ = sys::ipc_reply(reply_cap, &reply);
+        return;
+    }
     if msg.tag == PosixOp::Microphone as u64 {
         st.handle_microphone(pid, &msg, reply_cap);
+        return;
+    }
+    if msg.tag == PosixOp::AudioOutput as u64 {
+        st.handle_audio_output(pid, msg, reply_cap);
         return;
     }
     if msg.tag == PosixOp::AudioStream as u64 {
@@ -1769,6 +1830,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     state.init_hostname();
     state.init_security_layout();
     state.sync_console_lock();
+    if corgos_servers::posix_state::TEST_SSH_MEDIA {
+        uprintln!("[posixd] CORGOS_TEST_SSH_MEDIA_ENABLED: SSH root can play sound and control Bluetooth");
+    }
     uprintln!(
         "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs, host={})",
         cfg.target_cpu,

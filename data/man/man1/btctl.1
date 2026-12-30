@@ -1,0 +1,63 @@
+BTCTL(1)                   CorgOS Manual                   BTCTL(1)
+
+NAME
+    btctl - control a Bluetooth Low Energy adapter and test the host
+
+SYNOPSIS
+    btctl [-a SLOT] selftest | status | stats | controllers | probe VID PID ID | initialize VID PID ID | attach VID PID [ID] | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
+
+DESCRIPTION
+    Run selftest without a radio. Use the active local console in the foreground to control an adapter. List compatible USB controllers before attaching one. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. For two CorgOS devices, advertise on one and connect from the other. Run pair on the advertiser first and then the central. Compare both status displays before confirming on each device. Detaching clears the in-memory bond. Input is disabled by default.
+
+OPTIONS
+    daemon-selftest
+        Run the software controller replay in bluetoothd
+    -a SLOT
+        Select logical radio slot 1 to 3. The default is 1. Use a different slot for each active controller
+    stats
+        Inspect per-radio packets, retries, errors, command latency and service delay
+    controllers
+        List compatible USB controllers by ID, VID:PID, bus, slot and port without initializing a radio
+    probe VID PID ID
+        Read the selected controller revision without loading firmware. Wait for Probe complete in status
+    initialize VID PID ID
+        Check the controller revision, load supported volatile firmware if needed and start HCI. Wait for Ready in status
+    attach VID PID [ID]
+        Initialize one controller by hexadecimal vendor and product IDs. For duplicate adapters, supply the decimal ID from controllers. List again after unplugging
+    scan [SECONDS]
+        Scan for 1 to 60 seconds (default 10)
+    advertise [SECONDS]
+        Accept a connection for 1 to 60 seconds (default 30)
+    pair
+        Start LE Secure Connections Numeric Comparison on the active link
+    confirm NNNNNN
+        Approve only matching six-digit displays
+    reject
+        Decline pairing and require reconnection
+    encrypt
+        Resume encryption from the central after reconnecting a bonded peer
+    input on ADDRESS [public|random]
+        From a physical text console, authorize a matching authenticated HID peer for this login. Start desktop after authorization
+    input off
+        Release wireless keys and buttons, revoke the grant and disconnect
+    forget
+        Delete the current bond and disconnect
+    cancel
+        Cancel discovery, a connection attempt or pairing
+    services [START END]
+        Discover primary services within an inclusive handle range
+    characteristics START END
+        List characteristic declarations
+    descriptors START END
+        List attribute handles and types
+    read HANDLE
+        Read an attribute by decimal or 0x-prefixed handle
+    subscribe VALUE CCCD notify|indicate|off
+        Write the configuration descriptor for this value handle
+    result
+        Display the latest GATT response or notification. Continue discovery from the reported next handle.
+    detach
+        Release an idle controller after stopping scans and disconnecting
+
+SEE ALSO
+    lsusb(8)

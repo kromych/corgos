@@ -261,10 +261,17 @@ fn hid_mods_to_abi(mod_byte: u8) -> u8 {
     m
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HeldKey {
+    usage: u8,
+    code: u16,
+    ascii: u8,
+}
+
 /// Stateful USB HID 8-byte boot keyboard report diffing engine.
 #[derive(Debug, Clone, Default)]
 pub struct HidKbdState {
-    prev_keys: [u8; 6],
+    held: [Option<HeldKey>; 6],
     prev_mods: u8,
     caps_lock: bool,
 }
@@ -272,7 +279,7 @@ pub struct HidKbdState {
 impl HidKbdState {
     pub const fn new() -> Self {
         Self {
-            prev_keys: [0; 6],
+            held: [None; 6],
             prev_mods: 0,
             caps_lock: false,
         }
@@ -289,7 +296,6 @@ impl HidKbdState {
         let mods_raw = report[0];
         let mods = hid_mods_to_abi(mods_raw);
         let shift = (mods & KEY_MOD_SHIFT) != 0;
-        let prev_shift = (self.prev_mods & 0x22) != 0;
         let cur = [
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
@@ -310,26 +316,31 @@ impl HidKbdState {
             }
         }
 
-        // 2. Emit released non-modifier keys.
-        for &old in &self.prev_keys {
-            if old >= 4 && !cur.contains(&old) {
-                if let Some((code, ascii)) = hid_usage_to_key(old, prev_shift, self.caps_lock) {
-                    out.push(InputEvent::key(code, ascii, mods, false));
-                }
+        // Match releases to the original code even after Shift, Caps Lock
+        // or the ordering of the report's six usages has changed.
+        for key in self.held.iter().flatten() {
+            if !cur.contains(&key.usage) {
+                out.push(InputEvent::key(key.code, key.ascii, mods, false));
             }
         }
-        // 3. Emit newly pressed non-modifier keys (updating CapsLock toggle on press).
-        for &k in &cur {
-            if k >= 4 && !self.prev_keys.contains(&k) {
-                if k == 0x39 {
-                    self.caps_lock = !self.caps_lock;
-                }
-                if let Some((code, ascii)) = hid_usage_to_key(k, shift, self.caps_lock) {
-                    out.push(InputEvent::key(code, ascii, mods, true));
-                }
+        let mut held = [None; 6];
+        for (index, &usage) in cur.iter().enumerate() {
+            if usage < 4 || cur[..index].contains(&usage) {
+                continue;
+            }
+            if let Some(&key) = self.held.iter().flatten().find(|k| k.usage == usage) {
+                held[index] = Some(key);
+                continue;
+            }
+            if usage == 0x39 {
+                self.caps_lock = !self.caps_lock;
+            }
+            if let Some((code, ascii)) = hid_usage_to_key(usage, shift, self.caps_lock) {
+                out.push(InputEvent::key(code, ascii, mods, true));
+                held[index] = Some(HeldKey { usage, code, ascii });
             }
         }
-        self.prev_keys = cur;
+        self.held = held;
         self.prev_mods = mods_raw;
     }
 }
@@ -834,6 +845,29 @@ mod tests {
         assert_eq!(rid_evs.len(), 2);
         assert_eq!((rid_evs[0].dx, rid_evs[0].dy, rid_evs[0].flags), (4, -3, MOUSE_BTN_LEFT));
         assert_eq!(rid_evs[1].dy, 1);
+    }
+
+    #[test]
+    fn releases_keep_press_codes_across_modifiers_locks_and_slot_changes() {
+        let mut kbd = HidKbdState::new();
+        let mut events = Vec::new();
+        // Press Shift+A and release Shift while A remains held.
+        kbd.feed_report(&[2, 0, 4, 0, 0, 0, 0, 0], &mut events);
+        kbd.feed_report(&[0, 0, 0, 4, 0, 0, 0, 0], &mut events);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].code, b'A' as u16);
+        events.clear();
+        kbd.feed_report(&[0; 8], &mut events);
+        assert_eq!(events, [InputEvent::key(b'A' as u16, b'A', 0, false)]);
+
+        // Toggle Caps Lock while b is held, then release only b.
+        events.clear();
+        kbd.feed_report(&[0, 0, 5, 0, 0, 0, 0, 0], &mut events);
+        kbd.feed_report(&[0, 0, 0x39, 5, 0, 0, 0, 0], &mut events);
+        assert_eq!(events.len(), 2);
+        events.clear();
+        kbd.feed_report(&[0, 0, 0x39, 0, 0, 0, 0, 0], &mut events);
+        assert_eq!(events, [InputEvent::key(b'b' as u16, b'b', 0, false)]);
     }
 
     #[test]

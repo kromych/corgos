@@ -324,6 +324,12 @@ mod session_lock;
 pub mod camera;
 #[path = "playback.rs"]
 mod playback;
+#[path = "audio_output.rs"]
+mod audio_output;
+pub const TEST_SSH_MEDIA: bool = match option_env!("CORGOS_TEST_SSH_MEDIA") {
+    Some(value) => matches!(value.as_bytes(), b"1"),
+    None => false,
+};
 #[path = "microphone.rs"]
 mod microphone;
 
@@ -341,6 +347,7 @@ pub struct PosixProc {
     /// Authenticated console leader PID, inherited across fork/exec. Zero for
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
+    pub test_ssh_root: bool,
     pub controlling_tty: Option<ControllingTty>,
     pub idle_watch: IdleWatch,
     /// Only the daemon owns a listener. Each shell and its descendants
@@ -426,6 +433,7 @@ impl PosixProc {
             pid,
             ppid,
             console_session: 0,
+            test_ssh_root: false,
             controlling_tty,
             idle_watch: IdleWatch::default(),
             mux: None,
@@ -891,6 +899,9 @@ impl PosixState {
                 }
                 let mut updated = self.sysctl;
                 let (key, action) = updated.set_assignment(arg)?;
+                if matches!(action, SysctlAction::SetAudioVolume(_)) {
+                    self.require_device_control(caller_pid)?;
+                }
                 if key == "hw.console.lock_sec" {
                     self.set_console_lock_timeout(updated.console_lock_sec)?;
                 }
@@ -2223,10 +2234,9 @@ impl PosixState {
         }
     }
 
-    /// Walk from the prompt back to the active login, checking each parent's
-    /// foreground choice. Unlike a display grant, an idle timer is independent
-    /// of user identity and requires all three standard fds on that console.
-    pub fn console_idle_timeout(&self, pid: u32) -> Option<u32> {
+    /// Walk back to the active login, checking each parent's foreground
+    /// choice, controlling terminal and all three standard descriptors.
+    fn foreground_login(&self, pid: u32) -> Option<u32> {
         if self.seat_locked {
             return None;
         }
@@ -2245,12 +2255,25 @@ impl PosixState {
                 return None;
             }
             if current == leader {
-                return Some(self.sysctl.screensaver_sec);
+                return Some(leader);
             }
             foreground = current;
             current = p.ppid;
         }
         None
+    }
+
+    pub fn console_idle_timeout(&self, pid: u32) -> Option<u32> {
+        self.foreground_login(pid)?;
+        Some(self.sysctl.screensaver_sec)
+    }
+
+    /// The compositor must not be able to approve its own input source.
+    pub fn hid_console_login(&self, pid: u32) -> Result<u32, i32> {
+        if pid == 0 || self.display_pid.is_some() {
+            return Err(-EPERM);
+        }
+        self.foreground_login(pid).ok_or(-EPERM)
     }
 
     /// Only the calling process's own pair of live PTY descriptors can
@@ -2923,6 +2946,11 @@ impl PosixState {
     /// A background process from the previous session must not keep reading
     /// the terminal while a new user enters their password.
     fn end_console_session(&mut self, leader: u32) {
+        // This also drops a text-console grant before any desktop was run.
+        use crate::desktop_hid as hid;
+        let mut logout = IpcMsg { tag: hid::LOGOUT, ..IpcMsg::default() };
+        logout.words[0] = u64::from(leader);
+        let _ = sys::ipc_call_timeout(hid::SLOT, &logout, hid::IPC_NS);
         let remaining: Vec<u32> = self.procs.values()
             .filter(|p| p.console_session == leader && !p.exited)
             .map(|p| p.pid)

@@ -15,13 +15,18 @@
 
 extern crate alloc;
 
+pub mod bt_intel;
 pub mod dbc;
 pub mod descriptors;
 pub mod hid;
 pub mod hub;
 pub mod msc_scsi;
 pub mod rtl8152;
+pub mod bt_realtek;
 pub mod usb_net;
 pub mod uvc;
+pub mod bt_qca;
 pub mod xhci;
 pub mod xhci_hcd;
+pub mod bt_firmware;
+pub mod bt_hci;
