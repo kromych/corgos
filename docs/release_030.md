@@ -1,6 +1,6 @@
 # CorgOS 0.3.0 release requirements
 
-Track the candidate in the [v0.3.0 milestone](https://github.com/kromych/corgos/milestone/2). Bluetooth and installation on internal disks are the headline changes. The same release includes Bluetooth Audio for Bark and Howl, PawPost for desktop and terminal mail, and Intel 8265 Wi-Fi in both Live RAM boot slots.
+Track the candidate in the [v0.3.0 milestone](https://github.com/kromych/corgos/milestone/2). Bluetooth and installation on internal disks are the headline changes. The candidate includes PawPost for desktop and terminal mail, Howl recording and Intel 8265 Wi-Fi enabled by default in both Live RAM boot slots. Native Bluetooth playback in Bark and headset recording in Howl remain release requirements.
 
 ## What must pass
 
@@ -10,7 +10,7 @@ Track the candidate in the [v0.3.0 milestone](https://github.com/kromych/corgos/
 | [Concurrent radios](https://github.com/kromych/corgos/issues/88) | Exercise all 15 pairs from the six-radio set and run disjoint pairs simultaneously. Record stalls, timeouts and recovery. Check USB progress and Wi-Fi on both bands. |
 | [Bark playback](https://github.com/kromych/corgos/issues/93) | Demonstrate mixed stereo playback over A2DP with SBC on a physical headset. Check pause, resume, routing, disconnect and resource release. Playback must leave the microphone closed. |
 | [Howl recording](https://github.com/kromych/corgos/issues/94) | Capture the selected headset microphone over HFP with explicit consent. Check WAV and MP3 playback, stop, cancellation, automatic revocation and profile switching. Verify duplex transport before qualifying Snout calls. |
-| [PawPost](https://github.com/kromych/corgos/issues/92) | [Verify](mail_031.md#reproduce-the-checks) both clients against local TLS fixtures. Save, reply and send binary attachments. Test cancellation, conflicts and uncertain delivery. Report authenticated provider tests separately from TLS handshakes. |
+| [PawPost](https://github.com/kromych/corgos/issues/92) | [Verify](pawpost_testing.md#reproduce-the-checks) both clients against local TLS fixtures. Save, reply and send binary attachments. Test cancellation, conflicts and uncertain delivery. Report authenticated provider tests separately from TLS handshakes. |
 | [Installation](https://github.com/kromych/corgos/issues/90) | Exercise AHCI, NVMe, VirtIO and USB. Verify explicit placement, passwords, aborts, loader preservation, both GPT copies, GUID-pinned boot and unrelated partitions. Check the disk list on laptops without changing their contents. |
 | [ThinkPad Wi-Fi](https://github.com/kromych/corgos/issues/91) | Verify both RAM slots, persistent media and the optional diagnostic probe. On the X1, test Ethernet with no profile, then wireless association, reconnect and concurrent traffic. |
 
@@ -43,3 +43,12 @@ python3 tools/test_live_install.py --skip-build
 ```
 
 Repeat the release checks on a single integrated revision. Record the build, controller and firmware versions, and any missing hardware coverage. Merge and tag only after CI and the release requirements pass.
+
+## Laptop checks on 343e303
+
+Both machines booted the x86-64-v3 candidate after [CI passed](https://github.com/kromych/corgos/actions/runs/52656186017). A private source checkout had restricted access to the bundled manuals. The test images use mode `0755` for the four manual directories and `0644` for the 105 pages. The executables and file contents matched the original build.
+
+- **Dell XPS 13 9370.** The [existing installation](bare_metal_update.md) passed a full 32 GiB readback and a timed trial. The offline check verified both build jails, home directories, account settings and the separate rollback partition. The second boot passed with the trial timer removed and Fedora still first in the normal boot order.
+- **ThinkPad X1 Carbon Gen 6.** The [single-slot USB](x1_carbon_gen6_bringup.md#live-boot-and-recovery) passed full EFI partition readback. The partition tables and second partition matched their originals. Ethernet and Wi-Fi came up after reboot. All 105 manual pages had the expected permissions.
+
+These checks exercised updates to existing media. Fresh installation and partition placement have separate QEMU tests. Both laptops listed three Bluetooth controllers and enforced the console access rules. See the [radio test results](bluetooth_plan.md#candidate-results) for the pairing coverage.

@@ -1,6 +1,6 @@
 # Bluetooth audio for Bark, Howl and Snout
 
-**Release target 0.3.0.** Qualify the [0.3.0 host and USB transport](bluetooth_plan.md#release-criteria-for-030) first. The audio goals are stereo playback in Bark and private voice notes in Howl. These are planned features. The current physical audio path is HDA.
+**0.3.0 qualification.** The guest tests exercise Bark mixing, Howl recording and [Snout duplex calls](snout_matrix_plan.md#implementation-and-evidence) over HDA. Native headset playback and recording are [release requirements](release_030.md#what-must-pass).
 
 The [WH-1000XM4 trial](bluetooth_linux.md#sony-wh-1000xm4-on-the-dell) used Fedora for the Bluetooth link. In software, the [SDP client](../corgos/bluetooth/src/sdp.rs) resolves Audio Sink and Hands-Free services. A [two-channel test](../corgos/bluetooth/src/classic/tests/stream.rs) negotiates AVDTP, sends an encoded SBC frame over a separate media channel and closes both channels. To check the encoder against an independent decoder, install FFmpeg and run the following from the repository root.
 
@@ -9,13 +9,13 @@ cargo test --frozen -p corgos_bluetooth --lib
 cargo test --frozen -p corgos_bluetooth --test sbc_interop -- --ignored --nocapture
 ```
 
-The decoder check uses synthetic input at 44.1 and 48 kHz in mono, stereo and joint stereo. Measure delay, gain and correlation per channel. These tests leave the physical radio and microphone closed. Native Classic link setup, routing, voice transport and physical headset qualification remain open.
+The decoder check uses synthetic input at 44.1 and 48 kHz in mono, stereo and joint stereo. Measure delay, gain and correlation per channel. These tests leave the physical radio and microphone closed. The [Hands-Free Audio Gateway](../corgos/bluetooth/src/hfp.rs) also has software tests for narrowband CVSD control. Native Classic link setup, RFCOMM, routing, synchronous voice transport and physical headset qualification remain open.
 
 ## Which profile comes first?
 
-1. **Bark playback.** Build the shared Classic host (BR/EDR) and an [A2DP Source with SBC](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html) (§§4.2.1, 4.3). Discover the Audio Sink with SDP. Negotiate capabilities, codec parameters and media MTU over AVDTP. Pace timestamped packets over L2CAP, bound queue age and handle suspend, resume, close and abort. The mixer supplies one stereo stream for the selected headphones, including audio from other applications. Playback alone must leave capture closed.
-2. **Howl recording.** Implement the [Hands-Free Profile 1.10](https://www.bluetooth.com/specifications/specs/hands-free-profile-1-10/) Audio Gateway role. The headset takes the Hands-Free role. Section 4.11, page 43, permits a synchronous audio connection outside a phone call. Test that capability on each headset. Keep the call indicators truthful. Use this path for microphone input and send silence in the reverse direction for a voice note. There is no extra microphone profile to pair.
-3. **Snout calls follow both.** Reuse the voice path for simultaneous speech and playback. Keep the existing Matrix signaling and Opus codec. Validate a camera and headset together before claiming support for video calls. Direct LAN voice can help isolate duplex issues. The direct LAN video test is separate.
+1. **Bark playback.** Connect the shared Classic link (BR/EDR) to the [A2DP Source with SBC](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html) (§§4.2.1, 4.3). Discover the Audio Sink with SDP. Negotiate capabilities, codec parameters and media MTU over AVDTP. Pace timestamped packets over L2CAP, bound queue age and handle suspend, resume, close and abort. The mixer supplies one stereo stream for the selected headphones, including audio from other applications. Playback alone must leave capture closed.
+2. **Howl recording.** Integrate the [Hands-Free Profile 1.10](https://www.bluetooth.com/specifications/specs/hands-free-profile-1-10/) Audio Gateway role. The headset takes the Hands-Free role. Section 4.11, page 43, permits a synchronous audio connection outside a phone call. Test that capability on each headset. Keep the call indicators truthful. Use this path for microphone input and send silence in the reverse direction for a voice note. There is no extra microphone profile to pair.
+3. **Snout calls follow both.** Reuse the voice path for simultaneous speech and playback. Keep the existing Matrix signaling and Opus codec. Repeat the video call checks with the camera and Bluetooth headset active together. Direct LAN voice can help isolate duplex issues. The direct LAN video test is separate.
 
 Start voice with 8 kHz mono CVSD and a controller delivering signed 16-bit PCM. Resample for the existing 48 kHz WAV and MP3 encoders and show the actual voice bandwidth. Later qualify 16 kHz mono mSBC per controller and headset. Defer LE Audio, multipoint, multi-headset mixing and mobile telephony.
 
@@ -33,32 +33,22 @@ On 29 December we read the Fedora USB descriptors and `btmgmt info` on the [Dell
 
 Recheck the live USB IDs, interface association, endpoint capacities, reported synchronous MTU, controller data path and negotiated link. The Linux flags are leads for testing. The UB500's static random LE address does not change its Classic identity. Keep controllers with duplicate public addresses out of a shared Classic pairing test.
 
-**Hardware needed.** Use a dual-profile Classic headset supporting A2DP/SBC and HFP with a microphone for the first switching trial. Prefer a model that also supports wideband speech. For broader support, repeat with a second vendor and a narrowband peer. Two laptops can run simulated peer tests without a headset.
+**Headset reference.** The WH-1000XM4 switched between stereo and mSBC on Fedora. The microphone check recorded levels only. Repeat switching with the native CorgOS route. For broader support, repeat with a second vendor and a narrowband peer. Two laptops can run simulated peer tests without a headset.
 
 Record the [pairing method](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/architecture%2C-change-history%2C-and-conventions/architecture.html). Many headsets have no display, so a Numeric Comparison fixture alone cannot establish compatibility. If the device only offers Just Works, label the pairing unauthenticated and require an explicit local decision before accepting that audio device. Never silently downgrade the pairing method or grant input or microphone access as a side effect.
 
-## Work sequence and estimates
+## Integration checks
 
-These are incremental engineer-weeks for one developer familiar with CorgOS. They assume a stable controller, existing offline builds, one available headset and reusable codec code. The first two implementation tracks can run in parallel. Re-estimate after measuring one working Linux headset and the first simultaneous USB camera and audio run.
-
-| Work | Weeks | Exit test |
-| --- | ---: | --- |
-| Linux reference and fixtures | 1–2 | Record a headset model, negotiated codec, voice setting, packet cadence, USB alternate and teardown. Produce a deterministic headset simulator. |
-| Classic host | 3–5 | Bring up BR/EDR connection and authenticated device selection, pairing, dynamic L2CAP channels, SDP and RFCOMM. Reject wrong peers and recover from link loss. Keep LE tests green. |
-| Stereo playback | 3–5 | Verify mixed output, media pacing, suspension and bounded recovery with an independent A2DP sink. |
-| USB voice transport | 2–4 | Sustain scheduled synchronous transfers in both directions with a camera active. Preserve controller events, ACL data and sibling devices during mode changes. |
-| HFP control | 2–3 | Negotiate a service connection and a narrowband audio link outside a call. Reject peer-initiated capture without local consent. |
-| Audio routing and Howl | 2–3 | Record and replay WAV and MP3 notes, switch profiles, revoke input and test stale completions. |
-| Hardware validation | 1–2 | Complete playback, recording, switching, load and fault tests on a named headset and controller. |
-
-Allow **14–24 engineer-weeks** through the first qualified playback and recording paths, counting Classic once. This replaces the earlier call-first estimate. Re-estimate Snout after route latency and camera contention are measured. Allow 2–4 additional weeks for mSBC. These estimates exclude new controller firmware, headset procurement and formal profile qualification.
+- **Classic link.** The [L2CAP implementation](../corgos/bluetooth/src/classic.rs) accepts an already authenticated link. Establish the link on the selected radio, reject wrong peers and exercise cancellation and link loss.
+- **Stereo.** Feed the [A2DP source](../corgos/bluetooth/src/a2dp.rs) from the mixer. Measure pacing, suspend, reconnect and teardown with the headset as the sink.
+- **Voice.** Connect the gateway to RFCOMM and schedule synchronous transfers in both directions. Check microphone approval, revocation and camera contention. Repeat the WAV and MP3 checks with the headset selected.
 
 ## Interfaces and failure handling
 
 ### Control and voice transport
 
 - Extend [bluetoothd](../corgos/user/servers/src/bin/bluetoothd.rs) with a Classic session per selected controller. Track the ACL and synchronous connection handles separately. Discover the peer's Hands-Free service and publish the Audio Gateway service. Keep the RFCOMM service connection independent of SCO/eSCO voice. Use bounded parsers, transaction deadlines and a single active call.
-- Implement feature exchange, indicator discovery and reporting (`BRSF`, `CIND`, `CMER`), conditional codec negotiation (`BAC`, `BCS`), call state, answer, release and gain. Only advertise supported features. Headset buttons may signal a request to Snout. They cannot confirm a remote identity, accept a microphone prompt or enable a camera. Document the tested subset before making any broader HFP claim.
+- Verify the gateway's feature exchange, indicator discovery and reporting (`BRSF`, `CIND`, `CMER`) on a real link. Test call state, answer, release and gain. Add codec negotiation (`BAC`, `BCS`) when enabling wideband speech. Only advertise supported features. Headset buttons may signal a request to Snout. They cannot confirm a remote identity, accept a microphone prompt or enable a camera. Document the tested subset before making any broader HFP claim.
 - Extend the [USB interface matcher](../corgos/usb/src/bt_hci.rs) and [xHCI driver](../corgos/usb/src/xhci_hcd.rs) with a matched pair of voice endpoints belonging to the selected Bluetooth function. Preserve the current command, interrupt and bulk interface. Add isochronous OUT and independent rings for both directions. Reuse [camera teardown](../corgos/user/servers/src/bin/xhcid/capture.rs) rules for confirming DMA has stopped before reclaiming buffers.
 - Follow [USB HCI transport](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host-controller-interface/usbtransport-layer-hci-usb--specification.html) and compare [Linux alternate selection](https://github.com/gregkh/linux/blob/v7.3.10/drivers/bluetooth/btusb_main.c#L2473-L2526). For one 16-bit narrowband stream, 3 ms at 8 kHz is 24 samples or 48 bytes. With a three-byte HCI header, three 17-byte transfers fit that example. Verify the actual schedule. Linux starts with alternate 2 for this case. Its transparent wideband path prefers 6 and conditionally uses 3 or 1. Never hard-code one alternate for every device.
 - Queue several USB intervals ahead in `xhcid`. The [current event and ACL pipes](../corgos/user/servers/src/bin/xhcid/bt_io.rs) and millisecond-scale daemon polling need a separate scheduled voice path. Batch completions over a private, generation-bound channel. Keep reserved capacity for events, disconnect and revocation. Stop, cancel, verify endpoint removal and return the voice interface to alternate zero on teardown. Quarantine unconfirmed DMA until safe.
@@ -90,7 +80,7 @@ For **0.3.0**, exercise these paths in both guest architectures, then repeat on 
 - Use Howl directly, through `record` and through `snout --record`. Check WAV and MP3 length, file permissions, cancellation, existing files, microphone indication, sample gaps and final close. Reject input from the wrong peer or an expired generation. No playback samples may enter a voice note.
 - Cycle stereo → voice note → stereo 100 times with a synthetic peer. Inject denied permission, delayed start, unplug, sleep, daemon exit and an obsolete completion at every transition. Verify buffer, capability and lease counts return to baseline. Run a 30-minute playback soak, measuring queue age, stalls and Wi-Fi loss. Keep every physical recording under its individual grant.
 
-For **Snout after 0.3.0**, add the following checks.
+For **Snout with a Bluetooth headset**, repeat the duplex and video tests over the selected radio.
 
 | Stage | Required evidence |
 | --- | --- |

@@ -10,6 +10,8 @@ For the [Linux comparison](bluetooth_linux.md), select a separate Linux live USB
 
 The release USB image keeps its root on the flash drive. For this machine use the RAM USB image. A fresh image contains one GPT partition with the EFI loader, kernel and compressed Live root. An older release stick refreshed with just the RAM image’s EFI partition retains its original second partition. The RAM boot leaves that filesystem unused. The RAM root disappears on reset. The installer and raw storage utilities are still present. Do not run an install, format a disk or mount the Windows volume for writing during bring-up.
 
+The 0.3.0 trial on the Samsung stick used a single slot. Its 48 MiB EFI partition fits the compressed 52 MiB RAM root and kernel, but lacks space for a second full payload. Keep a separate recovery image. The trial booted with Ethernet, Intel 8265 Wi-Fi and three Bluetooth controllers visible. The Windows volume stayed unmounted.
+
 Build an x86-64-v3 image in a separate output directory. Keep the image, its SHA-256 file and the payload directory printed by the builder together.
 
 ```sh

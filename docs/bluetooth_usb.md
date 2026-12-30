@@ -10,7 +10,7 @@ On the desktop, choose **Connected Devices → Bluetooth** or run `desktop --blu
 
 Run `lsbth` for a passive USB inventory with bus, slot, speed, description and physical port.
 
-For more detail, sign in at the active, unlocked console with your regular account. Run `lsbth -v` and `btctl` directly in the foreground without `sudo` or redirection. See [concurrent lab checks](bluetooth_pairing.md#concurrent-lab-checks) for the test-only SSH exception. [Desktop input](bluetooth_pairing.md#desktop-input) always requires a separate local grant for an authenticated peer.
+For more detail, sign in at the active, unlocked console with your regular account. Run `lsbth -v` and `btctl` directly in the foreground without `sudo` or redirection. See [concurrent lab checks](#concurrent-lab-checks) for the test-only SSH exception. [Desktop input](bluetooth_pairing.md#desktop-input) always requires a separate local grant for an authenticated peer.
 
 `lsbth -v` shows compatible controller IDs, known HCI parameters, firmware results and timing counters. A detached slot can retain a previous probe result. Only explicit `btctl` operations read new parameters from the radio. Remove controller addresses before sharing the output.
 
@@ -90,6 +90,22 @@ python3 tools/test_wifi_firmware.py
 The [simulation](../corgos/usb/tests/host_xhcid/bluetooth.rs) runs the driver dispatcher and xHCI rings with synthetic Intel, Qualcomm and generic dongle descriptors, simulated completions and a test clock. It checks mixed and duplicate devices, incompatible interfaces, stale IDs, short and delayed transfers, busy pipes, ring wrap, timeout, failure to release DMA, sibling endpoints and 100 unplug and reattach cycles. The [teardown tests](../corgos/usb/tests/host_xhcid/bluetooth_stop.rs) inject incorrect slots, states, pointers, cycle bits and late completions. The [probe tests](../corgos/usb/tests/host_xhcid/bluetooth_boot.rs) repeat 260 Barrot probes across a ring wrap.
 
 The [three-controller tests](../corgos/usb/tests/host_xhcid/bluetooth_multiple.rs) model the X1 with one bus and the Dell with two. They check simultaneous transfers, unplug and timeout isolation, stale generations and resource limits. See the [hardware trial](#first-six-radio-trial) for observed revisions and open issues. The [vendored firmware](../vendor/Readme.md#usb-bluetooth-firmware) is available offline for that work.
+
+## Concurrent lab checks
+
+The [matrix runner](../tools/test_bluetooth_matrix.py) schedules each of the 15 pairs once across five rounds. Each round uses three simultaneous links. Use isolated machines and idle radio slots. Check the USB IDs and physical routes in the runner against the local inventory.
+
+**SSH control is for dedicated lab builds only.** To run the hardware matrix, build each test image with `--test-ssh-media` using [run.py](../run.py) or [build_live_media.py](../tools/build_live_media.py). This allows an authenticated root SSH session to control Bluetooth and play audio. An ordinary SSH login followed by `sudo` does not qualify. The option never authorizes remote activation of desktop input, the camera or the microphone. The same SSH session can revoke an input grant with `input off`. Leave `--test-ssh-media` off for normal builds.
+
+Provide one executable wrapper per laptop. Each wrapper takes one command string and runs it over a verified SSH connection as root. Disable command logging in the wrappers. Start with `--probe-only`. Use `--authorize-test-pairing` only for the intended lab peers. The runner checks both peer addresses and compares the two six-digit values before confirming.
+
+```sh
+python3 tools/test_bt_matrix_offline.py
+python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --probe-only
+python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --authorize-test-pairing --reads 5
+```
+
+Use `--dell-only ./dell` or `--x1-only ./x1` instead of `--hosts` for the three pairs on one machine. An independent shell checks each machine's uptime and daemons throughout. Investigate heartbeat delays above two seconds, service or scheduling delays above 250 ms, and command waits over one second. These are lab thresholds. Remote timings include SSH and network overhead. A slow radio, a restarted daemon or incomplete cleanup can fail a run even when the data checks pass.
 
 ## First six-radio trial
 

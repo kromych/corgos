@@ -1,28 +1,12 @@
 # Pairing two CorgOS hosts
 
-The LE test uses one central and one peripheral. It supports Secure Connections Numeric Comparison with a public or static random address. Advertising and scanning are off by default. One bond stays in memory per attached controller. A detach, controller fault or reboot erases it.
+Bluetooth Low Energy (LE) pairing uses one central and one peripheral. It supports Secure Connections Numeric Comparison with a public or static random address. Advertising and scanning are off by default. One bond stays in memory per attached controller. A detach, controller fault or reboot erases it.
 
 On each machine, sign in with your regular account at the active, unlocked text console. Run the commands in the foreground without `sudo`, tmux or redirection. Keep device names, addresses and comparison numbers out of shared logs and screenshots.
 
 Use `btctl controllers` on both machines. Choose a compatible controller on each, then run `btctl attach VID PID ID` with its two hexadecimal IDs and decimal enumeration ID. Wait for `btctl status` to show Ready. Listing controllers is passive. Attaching one can reset the radio. To load supported firmware, follow the [USB instructions](bluetooth_usb.md#probing-and-initializing-firmware) and use `initialize` in place of `attach`.
 
-Check the **local** address type in status. The lab's two UB500 adapters report the same factory address. For USB ID `2357:0604` the host now requests a [static random LE address](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/low-energy-controller/link-layer-specification.html) for each physical enumeration. The USB service retains it across lease changes. Unplugging the adapter can change this address. The host leaves the factory value intact.
-
-## Concurrent lab checks
-
-The [matrix runner](../tools/test_bluetooth_matrix.py) schedules each of the 15 pairs once across five rounds. Each round uses three simultaneous links. Use isolated machines and idle radio slots. Check the USB IDs and physical routes in the runner against the local inventory.
-
-**SSH control is for dedicated lab builds only.** To run the hardware matrix, build each test image with `--test-ssh-media` using [run.py](../run.py) or [build_live_media.py](../tools/build_live_media.py). This allows an authenticated root SSH session to control Bluetooth and play audio. An ordinary SSH login followed by `sudo` does not qualify. The option never authorizes remote activation of desktop input, the camera or the microphone. Leave it off for normal builds.
-
-Provide one executable wrapper per laptop. Each wrapper takes one command string and runs it over a verified SSH connection as root. Disable command logging in the wrappers. Start with `--probe-only`. Use `--authorize-test-pairing` only for the intended lab peers. The runner checks both peer addresses and compares the two six-digit values before confirming.
-
-```sh
-python3 tools/test_bt_matrix_offline.py
-python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --probe-only
-python3 tools/test_bluetooth_matrix.py --hosts ./dell ./x1 --authorize-test-pairing --reads 5
-```
-
-Use `--dell-only ./dell` or `--x1-only ./x1` instead of `--hosts` for the three pairs on one machine. An independent shell checks each machine's uptime and daemons throughout. Investigate heartbeat delays above two seconds, service or scheduling delays above 250 ms, and command waits over one second. These are lab thresholds. Remote timings include SSH and network overhead. A slow radio, a restarted daemon or incomplete cleanup can fail a run even when the data checks pass.
+Check the **local** address and type with `btctl status`. Some UB500 adapters (`2357:0604`) share a factory address. CorgOS requests a [static random LE address](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/low-energy-controller/link-layer-specification.html) when you plug in the adapter. Check it again after reconnecting. The factory address stays intact.
 
 ## Connect and compare
 
@@ -36,15 +20,15 @@ Use `btctl disconnect` and repeat the first two steps to reconnect. Run `btctl e
 
 Radio slots and their in-memory bonds are shared across logins. Before handing a machine to another user, run `btctl forget` on each host to erase the bond. Wait for `btctl status` to show `Ready` before releasing the controller with `btctl detach`.
 
-The software-controller replay in `btctl selftest` exercises both host roles, sends fragmented pairing traffic through the ACL path, compares the encryption commands, reconnects and forgets the bond. Controller events are simulated. Physical radio operation and interoperability require separate qualification. This flow does not provision a HID device, exchange identity resolving keys, or enable Classic Bluetooth.
+Run `btctl selftest` to check pairing with a simulated controller. A successful self-test does not confirm a physical link. This pairing procedure uses LE Secure Connections and does not exchange identity resolving keys or enable Classic Bluetooth.
 
 ## Desktop input
 
-An encrypted link alone grants no input access. Use a peer that supports LE Secure Connections with Numeric Comparison and the HID over GATT service. The two-host pairing example above exercises a test service. It does not act as a keyboard.
+An encrypted link alone grants no input access. Use a peer that supports LE Secure Connections with Numeric Comparison and the HID over GATT service.
 
 1. Sign in at the active physical text console. Connect, pair and verify both displays. After reconnecting a bonded peer, resume encryption first.
-2. With the desktop closed, check the slot, address and address type in `btctl -a 1 status`. Run `btctl -a 1 input on ADDRESS public` with that address. Use `random` for a random address. SSH and tmux cannot issue this grant, even on builds with `--test-ssh-media`.
+2. With the desktop closed, check the slot, address and address type in `btctl -a 1 status`. Run `btctl -a 1 input on ADDRESS public` with that address. Use `random` for a random address. SSH and tmux cannot issue this grant.
 3. Wait for `Desktop input enabled` in status. The host discovers the report map and subscribes to eligible reports. Start `desktop` from the same login. Generic GATT results are unavailable on the dedicated input link.
-4. Return to the text console to revoke the grant. If the input link is still active, run `btctl -a 1 input off` to disconnect it. On a [lab build](#concurrent-lab-checks), the authenticated root SSH session can also issue `input off`. A lost connection, console lock or logout releases wireless keys and buttons. Reconnect and grant permission again to resume.
+4. Return to the text console to revoke the grant. If the input link is still active, run `btctl -a 1 input off` to disconnect it. A lost connection, console lock or logout releases wireless keys and buttons. Reconnect and grant permission again to resume.
 
 The broker permits one wireless input source at a time. Wired input remains available. Devices that only offer Just Works or a passkey entry flow cannot complete this pairing procedure. Physical compatibility must be checked separately for each device.

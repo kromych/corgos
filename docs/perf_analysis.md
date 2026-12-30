@@ -1,6 +1,6 @@
-# CorgOS Live Profiler Findings and Performance Optimization Roadmap
+# CorgOS live profiler findings
 
-This document records findings from live two-console stack-backtrace profiling (`perf stacks` and `perf top` on secondary VirtIO-Console `tty1`) while running real workloads on Console 0, along with prioritized optimization opportunities grounded in the observed traces.
+The traces below capture an earlier two-console profiling run. The priorities describe that baseline. The [parallel SCP study](perf_parallel_scp.md) records subsequent changes to shared-memory I/O, queue notification and other hot paths. Reprofile the current build before using the sample percentages to choose work.
 
 ---
 
@@ -116,7 +116,7 @@ perf top 10 --hz 200 --interval 1000
 
 ---
 
-## 3. Identified Bottlenecks and Optimization Roadmap
+## 3. Bottlenecks and proposed optimizations at the time of profiling
 
 ### Priority 1: Cross-CPU IPC Wakeup IPI Overhead (`~35%` of busy time)
 
@@ -161,9 +161,7 @@ perf top 10 --hz 200 --interval 1000
 ### Priority 6: Per-Frame VirtIO MMIO Doorbell Writes in `netd` (`38.4%` of `scp -O` busy samples)
 
 - **Symptom**: `libcorgo::virtio::VirtQueue::submit_chain` called from `netd::flush_tx_frames` and `netd::drain_rx_ring` accounted for `38.4%` of busy samples during 8 MiB `scp -O` transfers.
-- **Root cause**: `VirtQueue::submit_chain` writes the VirtIO queue-notify MMIO doorbell on every single Ethernet frame (~1500 B MTU, roughly 5,600 MMIO VM-exits per 8 MiB transfer) instead of batching descriptor ring updates and notifying once per burst.
-- **Target files**: `corgos/user/libcorgo/src/virtio.rs`, `corgos/user/servers/src/bin/netd.rs`.
-- **Optimization**: Split `submit_chain` into `enqueue_chain` + `notify()`, ringing the MMIO doorbell once after `flush_tx_frames` / `drain_rx_ring` finishes draining a burst. Pair with `tmpfs` pre-allocation/capacity growth in `vfsd` to eliminate repeated `realloc` copies observed during SFTP `/tmp` writes.
+- The profiled build rang the VirtIO queue doorbell once per Ethernet frame. The current [queue API](../corgos/user/libcorgo/src/virtio.rs) separates submission from `kick()`, and [netd](../corgos/user/servers/src/bin/netd.rs) batches notifications. Repeat the original transfer before attributing a new slowdown to doorbell writes.
 
 ---
 
