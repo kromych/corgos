@@ -62,10 +62,20 @@ def exercise(arch: str, program: Path):
                     if b"already exists" not in guest.expect(guest.prompt):
                         raise RuntimeError("did not reject existing file before prompt")
                 print(f"{command} {filename} passed", flush=True)
+            guest.send("bark --list note.mp3")
+            if b"kbps) note.mp3" not in guest.expect(guest.prompt):
+                raise RuntimeError("unprivileged Bark track listing failed")
+            guest.send("bark --play-sec 1 note.mp3")
+            playback = guest.expect(guest.prompt, 10)
+            if not re.search(rb"\[bark\] Done: .*played_frames=[1-9]\d*", playback):
+                raise RuntimeError(f"local account could not play its own MP3: {playback[-350:]!r}")
+            time.sleep(0.5)
+            closed()
+            print("ordinary login played Howl MP3 with the microphone closed", flush=True)
             # Two actual Bark processes decode the synthetic recording into
             # separate queues. The host mixer tests also check non-zero sums.
             for _ in range(2):
-                guest.send("sudo bark --play-sec 3 note.mp3 &")
+                guest.send("bark --play-sec 3 note.mp3 &")
                 guest.expect(guest.prompt)
             time.sleep(0.15)
             guest.send("sudo cat /proc/audio")

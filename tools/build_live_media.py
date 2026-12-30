@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build UEFI-bootable CorgOS Live ISO and GPT USB Flash images using stdlib Python.
 
-Outputs into `target/media/` (or `--out-dir`):
+Output defaults to `target/media/`. Lab builds with `--test-ssh-media` use
+`target/media-test-ssh/`. Override either location with `--out-dir`.
 1. `corgos-live-<arch>.iso` (+ `.sha256`): ISO 9660 + Rock Ridge + El Torito UEFI (`0xEF`)
    image carrying a FAT32 ESP with `BOOTX64.EFI`/`BOOTAA64.EFI`, the upper-half kernel,
    and a gzip-compressed external `initrd.tar.gz` (with an embedded read/write ext2
@@ -505,8 +506,8 @@ def write_sha256(path: Path) -> str:
     return digest
 
 
-def check_release(arch: str, x86_v2: bool, rev: str) -> None:
-    manifest, content = corgos_run.release_manifest(arch, x86_v2, rev)
+def check_release(arch: str, x86_v2: bool, rev: str, test_ssh_media: bool = False) -> None:
+    manifest, content = corgos_run.release_manifest(arch, x86_v2, rev, test_ssh_media)
     if not manifest.is_file() or manifest.read_text(encoding="ascii") != content:
         raise ValueError("Live inputs are stale or mixed. Rebuild without --skip-build.")
 
@@ -525,7 +526,7 @@ def slot_manifest(target: str, rev: str, kernel: bytes, initrd: bytes) -> dict:
     }
 
 
-def read_slot(directory: Path, target: str) -> tuple[str, bytes, bytes]:
+def read_slot(directory: Path, target: str, *, test_ssh_media: bool = False) -> tuple[str, bytes, bytes]:
     manifest = json.loads((directory / "slot.json").read_text(encoding="ascii"))
     rev = manifest["revision"]
     kernel = (directory / "corgos").read_bytes()
@@ -533,10 +534,13 @@ def read_slot(directory: Path, target: str) -> tuple[str, bytes, bytes]:
     if manifest != slot_manifest(target, rev, kernel, initrd):
         raise ValueError("RAM USB recovery payload, CPU target or boot ABI mismatch")
     with tarfile.open(fileobj=io.BytesIO(initrd), mode="r:gz") as archive:
-        for name in ("init", "live_rootfs.img"):
+        for name in ("init", "live_rootfs.img", "posixd"):
             entries = [entry for entry in archive if entry.name == name]
             if len(entries) != 1 or not entries[0].isfile() or not entries[0].size:
                 raise ValueError(f"Invalid RAM USB recovery archive member {name}")
+            if name == "posixd":
+                with archive.extractfile(entries[0]) as server:
+                    corgos_run.check_ssh_media(server.read(), test_ssh_media)
     return rev, kernel, initrd
 
 
@@ -559,6 +563,7 @@ def build_ram_usb(
     out: Path, target: str, efi_dst: str, loader: bytes, rev: str, kernel: bytes,
     initrd: bytes, esp_mib: int, recovery_slot: Path | None, log_device: str = "fb",
     *, include_wifi: bool = True, iwl8265_probe: bool = False, iwl8265_station: bool = False,
+    test_ssh_media: bool = False,
 ) -> Path:
     """Default to A unless the operator presses B or requests this specific trial once."""
     normal_wifi, trial_wifi = iwl8265_ini(
@@ -571,6 +576,7 @@ def build_ram_usb(
     manifest = slot_manifest(target, rev, kernel, initrd)
     slots = [trial]
     if recovery_slot is not None:
+        # Recovery A must remain a standard build even when testing a lab B.
         slots.insert(0, read_slot(recovery_slot, target))
     for label, (version, elf, archive) in zip("AB", slots):
         base = f"EFI/CORGOS/{label}"
@@ -591,7 +597,7 @@ def build_ram_usb(
     directory = out / f"{target}-{rev}-{digest}"
     out.mkdir(parents=True, exist_ok=True)
     if directory.exists():
-        if read_slot(directory, target) != trial:
+        if read_slot(directory, target, test_ssh_media=test_ssh_media) != trial:
             raise ValueError("Refusing to overwrite a different RAM USB payload")
     else:
         with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -628,16 +634,19 @@ def build_media(
     include_wifi: bool = True,
     iwl8265_probe: bool = False,
     iwl8265_station: bool = False,
+    test_ssh_media: bool = False,
 ) -> tuple[Path, Path]:
     with_wifi = arch == "x86_64" and include_wifi
     normal_wifi, _ = iwl8265_ini(
         arch, include_wifi, recovery_slot, iwl8265_probe, iwl8265_station,
     )
     if not skip_build:
-        corgos_run.build_arch(arch, release=True, debug_pt_protect=False, x86_v2=x86_v2)
+        corgos_run.build_arch(
+            arch, release=True, debug_pt_protect=False, x86_v2=x86_v2, test_ssh_media=test_ssh_media,
+        )
 
     rev = corgos_run.get_git_rev()
-    check_release(arch, x86_v2, rev)
+    check_release(arch, x86_v2, rev, test_ssh_media)
 
     cfg = corgos_run.ARCH_CONFIG[arch]
     user_dir = ROOT / "target" / cfg["user_target"] / "release"
@@ -765,6 +774,7 @@ def build_media(
                 out_dir / "ram", suffix, efi_dst, boot_efi_bytes, rev, kernel_bytes,
                 iso_initrd_gz, esp_mib, recovery_slot, cfg["log_device"] if rc_cmd is not None else "fb",
                 include_wifi=include_wifi, iwl8265_probe=iwl8265_probe, iwl8265_station=iwl8265_station,
+                test_ssh_media=test_ssh_media,
             )
         return out_iso, out_usb
 
@@ -773,7 +783,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build UEFI-bootable CorgOS Live ISO and USB flash image")
     ap.add_argument("-a", "--arch", choices=["x86_64", "aarch64"], default="x86_64")
     ap.add_argument("--x86-v2", action="store_true", help="Build x86-64-v2 variant (no AVX/AVX2)")
-    ap.add_argument("--out-dir", type=Path, default=ROOT / "target" / "media")
+    ap.add_argument("--out-dir", type=Path, help="Defaults to target/media or target/media-test-ssh for lab builds")
+    ap.add_argument("--test-ssh-media", action="store_true", help=corgos_run.TEST_SSH_MEDIA_HELP)
     ap.add_argument("--no-network-firmware", "--no-wifi-firmware", dest="no_wifi_firmware",
                     action="store_true", help="Omit /lib/firmware. Embedded x86-64 Bluetooth firmware and notices remain.")
     ap.add_argument("--iwl8265-probe", action="store_true", help="Use the 8265 probe instead of station mode in RAM trial B only")
@@ -788,7 +799,7 @@ def main() -> int:
 
     build_media(
         arch=args.arch,
-        out_dir=args.out_dir,
+        out_dir=args.out_dir or ROOT / "target" / ("media-test-ssh" if args.test_ssh_media else "media"),
         x86_v2=args.x86_v2,
         skip_build=args.skip_build,
         rootfs_mib=args.rootfs_mib,
@@ -799,6 +810,7 @@ def main() -> int:
         include_wifi=not args.no_wifi_firmware,
         iwl8265_probe=args.iwl8265_probe,
         iwl8265_station=args.iwl8265_station,
+        test_ssh_media=args.test_ssh_media,
     )
     return 0
 

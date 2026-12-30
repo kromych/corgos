@@ -7,7 +7,7 @@ SYNOPSIS
     btctl [-a SLOT] selftest | status | stats | controllers | probe VID PID ID | initialize VID PID ID | attach VID PID [ID] | scan [SECONDS] | devices | connect ADDRESS [public|random] | disconnect | detach
 
 DESCRIPTION
-    Run selftest without a radio. All service requests require host root. List compatible USB controllers before attaching one. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. For two CorgOS devices, advertise on one and connect from the other. Run pair on the advertiser first and then the central. Compare both status displays before confirming on each device. Detaching clears the in-memory bond. Input is disabled by default.
+    Run selftest without a radio. Use the active local console in the foreground to control an adapter. List compatible USB controllers before attaching one. Run status until Ready, then start a timed scan and inspect devices. Use a colon-separated address and its listed type to connect. GATT operations complete asynchronously. For two CorgOS devices, advertise on one and connect from the other. Run pair on the advertiser first and then the central. Compare both status displays before confirming on each device. Detaching clears the in-memory bond. Input is disabled by default.
 
 OPTIONS
     daemon-selftest

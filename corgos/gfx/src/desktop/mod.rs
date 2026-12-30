@@ -6,6 +6,7 @@
 
 mod browser;
 mod mail;
+mod devices;
 pub mod snout;
 pub mod render;
 pub mod theme;
@@ -652,6 +653,9 @@ pub struct DesktopShell {
     pub terminal: TerminalState,
     pub bark: BarkUiState,
     pub metrics: DesktopMetrics,
+    // None selects the overview. Bluetooth keeps a row offset, never a
+    // controller identity or a copy of the live USB inventory.
+    bluetooth_offset: Option<usize>,
     pub clipboard: ClipboardView,
     pub pointer_x: i32,
     pub pointer_y: i32,
@@ -729,8 +733,6 @@ impl DesktopShell {
         let mon_h = ((avail_h * 52) / 100).clamp(180, 420);
         let term_y = TOP_BAR_H + pad + mon_h + pad;
         let term_h = (h - term_y - pad).clamp(160, 340);
-        let dev_w = 460.min(w - pad * 2);
-        let dev_h = 340.min(avail_h);
         let bark_w = 460.min(w - pad * 2);
         let bark_h = 360.min(avail_h);
 
@@ -768,12 +770,7 @@ impl DesktopShell {
             WindowFrame {
                 kind: WindowKind::Devices,
                 title: String::from("Connected Devices"),
-                rect: Rect::new(
-                    (w - dev_w - pad).max(pad),
-                    TOP_BAR_H + pad + 24,
-                    dev_w,
-                    dev_h,
-                ),
+                rect: devices::window_rect(w, avail_h, pad),
                 open: false,
             },
             WindowFrame {
@@ -867,6 +864,7 @@ impl DesktopShell {
             terminal: TerminalState::new(),
             bark: BarkUiState::new(),
             metrics,
+            bluetooth_offset: None,
             clipboard: ClipboardView::default(),
             pointer_x: w / 2,
             pointer_y: h / 2,
@@ -890,11 +888,25 @@ impl DesktopShell {
         self.username = username;
         self.can_manage_system = is_root;
         self.metrics.cpu_available = is_root;
-        self.metrics.audio_available = is_root;
+        // Only a successful audio query enables playback for this session.
+        self.set_audio(None);
         if !is_root {
             self.textpad.path = join_path(&self.explorer.home, "notes.txt");
         }
         self.mark_top_bar_dirty();
+    }
+
+    pub fn set_audio(&mut self, level: Option<(u32, bool)>) {
+        let (vol, muted) = level.unwrap_or_default();
+        let available = level.is_some();
+        let m = &mut self.metrics;
+        if (m.audio_available, m.audio_vol_pct, m.audio_muted) != (available, vol.min(100), muted) {
+            m.audio_available = available;
+            m.audio_vol_pct = vol.min(100);
+            m.audio_muted = muted;
+            self.mark_window_dirty(WindowKind::BarkPlayer);
+            self.mark_top_bar_dirty();
+        }
     }
 
     fn start_item_enabled(&self, kind: StartItemKind) -> bool {
@@ -971,6 +983,7 @@ impl DesktopShell {
 
     /// Refresh the top bar and visible windows that display live telemetry or the date.
     pub fn mark_telemetry_dirty(&mut self) {
+        self.clamp_bluetooth();
         self.mark_top_bar_dirty();
         for kind in [WindowKind::SystemMonitor, WindowKind::Devices, WindowKind::Calendar] {
             if let Some(r) = self
@@ -1037,8 +1050,6 @@ impl DesktopShell {
         let mon_h = ((avail_h * 52) / 100).clamp(180, 420);
         let term_y = TOP_BAR_H + pad + mon_h + pad;
         let term_h = (h - term_y - pad).clamp(160, 340);
-        let dev_w = 460.min(w - pad * 2);
-        let dev_h = 340.min(avail_h);
         let bark_w = 460.min(w - pad * 2);
         let bark_h = 360.min(avail_h);
 
@@ -1047,12 +1058,7 @@ impl DesktopShell {
                 WindowKind::Calendar => calendar_rect(w, avail_h, pad),
                 WindowKind::Picture | WindowKind::Browser | WindowKind::Mail => picture_rect(w, avail_h, pad),
                 WindowKind::Snout => snout::window_rect(w, avail_h, pad),
-                WindowKind::Devices => Rect::new(
-                    (w - dev_w - pad).max(pad),
-                    TOP_BAR_H + pad + 24,
-                    dev_w,
-                    dev_h,
-                ),
+                WindowKind::Devices => devices::window_rect(w, avail_h, pad),
                 WindowKind::BarkPlayer => Rect::new(
                     (pad + 48).min((w - bark_w - pad).max(pad)),
                     TOP_BAR_H + pad + 28,
@@ -1195,6 +1201,9 @@ impl DesktopShell {
         if kind == WindowKind::Mail && !self.close_mail() {
             self.mark_window_dirty(kind);
             return;
+        }
+        if kind == WindowKind::Devices {
+            self.bluetooth_offset = None;
         }
         if kind == WindowKind::Snout {
             self.snout = snout::Snout::default();
@@ -1368,6 +1377,9 @@ impl DesktopShell {
                     .or_else(|| self.focused_window());
                 match target_kind {
                     Some(WindowKind::Mail) => self.mail_wheel(ev.dy),
+                    Some(WindowKind::Devices) if ev.dy != 0 => {
+                        self.devices_key(if ev.dy > 0 { KEY_UP } else { KEY_DOWN });
+                    }
                     Some(WindowKind::Browser) => {
                         self.browser.scroll(-3 * ev.dy.signum() as isize);
                         self.mark_window_dirty(WindowKind::Browser);
@@ -1546,13 +1558,14 @@ impl DesktopShell {
             WindowKind::Browser => self.browser_click(rect, x, y),
             WindowKind::Snout => self.snout_click(rect, x, y, now_ms, actions),
             WindowKind::BarkPlayer => self.click_bark(rect, x, y, actions),
+            WindowKind::Devices => self.devices_click(rect, x, y),
             WindowKind::Calendar => {
                 let dy = y - rect.y - TITLE_BAR_H;
                 if (6..34).contains(&dy) {
                     self.change_month(if x < rect.x + 42 { -1 } else if x >= rect.x2() - 42 { 1 } else { 0 });
                 }
             }
-            WindowKind::SystemMonitor | WindowKind::Devices | WindowKind::Picture => {}
+            WindowKind::SystemMonitor | WindowKind::Picture => {}
         }
     }
 
@@ -1869,6 +1882,7 @@ impl DesktopShell {
 
         match self.focused_window() {
             Some(WindowKind::Mail) => self.mail_key(ev, actions),
+            Some(WindowKind::Devices) => self.devices_key(ev.code),
             Some(WindowKind::Browser) => self.browser_key(ev),
             Some(WindowKind::Snout) => self.snout_key(ev, now_ms, actions),
             Some(WindowKind::Calendar) => match ev.code {
@@ -2542,6 +2556,26 @@ mod tests {
         assert!(actions.is_empty());
         sh.activate_start_item(StartItemKind::ExitToConsole, &mut actions);
         assert_eq!(actions, [DesktopAction::ExitToConsole]);
+    }
+
+    #[test]
+    fn ordinary_session_can_play_and_adjust_audio_without_system_controls() {
+        let mut sh = DesktopShell::new(960, 540);
+        sh.set_session("/home/riley".into(), "riley".into(), false);
+        sh.focus_or_open(WindowKind::BarkPlayer);
+        sh.set_audio(Some((15, false)));
+        assert_eq!(sh.metrics.audio_vol_pct, 15);
+        assert!(!sh.metrics.cpu_available);
+        assert!(!sh.start_item_enabled(StartItemKind::SwitchDisplay));
+        assert!(!sh.start_item_enabled(StartItemKind::Reboot));
+        let key = |byte: u8| InputEvent::key(u16::from(byte), byte, 0, true);
+        assert_eq!(sh.handle_input(key(b' '), 1), [DesktopAction::BarkTogglePlay]);
+        assert_eq!(sh.handle_input(key(b'm'), 2), [DesktopAction::AudioToggleMute]);
+        let click = InputEvent::mouse_move((AUDIO_PILL_X + 8) as i16, 12, MOUSE_BTN_LEFT);
+        assert_eq!(sh.handle_input(click, 3), [DesktopAction::AudioVolumeDelta(-5)]);
+        sh.set_audio(None);
+        assert!(sh.handle_input(key(b' '), 4).is_empty());
+        assert!(sh.handle_input(key(b'+'), 5).is_empty());
     }
 
     #[test]

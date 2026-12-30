@@ -23,10 +23,11 @@ sys.path.insert(0, str(ROOT))
 import run  # noqa: E402
 
 
-def guest_command(arch: str, accel: bool, work: Path, port: int, public_key: str) -> list[str]:
+def guest_command(arch: str, accel: bool, work: Path, port: int, public_key: str,
+                  *, test_ssh_media: bool = False) -> list[str]:
     cfg = run.ARCH_CONFIG[arch]
     esp, ovmf, disk = run.assemble_images(
-        arch, True, False, output_dir=work, console_log=True,
+        arch, True, False, output_dir=work, console_log=True, test_ssh_media=test_ssh_media,
         rc_cmd=f"echo '{public_key}' > /etc/ssh/authorized_keys",
     )
     acceleration = ["-accel", "hvf" if sys.platform == "darwin" else "kvm"] if accel else []
@@ -90,7 +91,7 @@ def console_host_key(proc: subprocess.Popen, work: Path) -> str:
     return key[1].decode("ascii")
 
 
-def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
+def exercise(work: Path, port: int, identity: Path, host_key: str, *, test_ssh_media: bool = False) -> None:
     known = work / "known_hosts"
     known.write_text(f"[127.0.0.1]:{port} {host_key}\n", encoding="ascii")
     ssh = [
@@ -149,6 +150,22 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     )
     if b"permission denied" not in policies or b"denied" not in policies.splitlines():
         raise RuntimeError(f"unexpected remote display control: {policies[-300:]!r}")
+    # Hardware automation uses SSH exec without a PTY. Opening the console
+    # as stdin must not substitute for a login on standard images.
+    for command, success, refusal in (
+        ("volume < /dev/console", b"Audio: driver=", b"session not authorized"),
+        ("sysctl -w hw.audio.volume=10", b"hw.audio.volume", b"permission denied"),
+        ("btctl status", b"Detached", b"requires the active local console"),
+        ("bark --play-sec 1", b"[bark] Done:", b"session not authorized"),
+    ):
+        output = subprocess.check_output(
+            [*ssh, "-T", "root@127.0.0.1", command + " || echo media-denied"],
+            stdin=subprocess.DEVNULL, timeout=30,
+        )
+        expected = success if test_ssh_media else refusal
+        if expected not in output or (b"media-denied" in output) == test_ssh_media:
+            raise RuntimeError(f"unexpected SSH exec access for {command}: {output[-240:]!r}")
+    print("SSH exec media policy passed")
     raw = bytes(range(256)) * 37
     if subprocess.check_output([*ssh, "-T", "root@127.0.0.1", "less"], input=raw, timeout=30) != raw:
         raise RuntimeError("non-interactive pager changed input bytes")
@@ -187,7 +204,7 @@ def exercise(work: Path, port: int, identity: Path, host_key: str) -> None:
     if version != struct.pack(">IBI", 5, 2, 3):
         raise RuntimeError(f"unexpected SFTP version reply: {version[:80]!r}")
     print("SFTP returned a clean binary version reply")
-    exercise_session(ssh)
+    exercise_session(ssh, test_ssh_media=test_ssh_media)
 
 
 @contextlib.contextmanager
@@ -202,7 +219,7 @@ def local_terminal():
         os.close(master)
 
 
-def exercise_session(ssh: list[str]) -> None:
+def exercise_session(ssh: list[str], *, test_ssh_media: bool = False) -> None:
     """Exercise terminal apps and piped pagers, then recover tmux after transport loss."""
     for resume in (False, True):
         with local_terminal() as (master, slave), subprocess.Popen(
@@ -287,6 +304,37 @@ def exercise_session(ssh: list[str]) -> None:
                 expect(b"\nredraw-shell-ok", timeout=5)
                 expect(b"corgos:/root# ", timeout=5)
                 print(f"SSH {command.split()[0].decode()} updated in place, resized and restored the shell")
+
+            def check_media() -> None:
+                def check(command: bytes, expected: bytes, *, denied: bool = False) -> None:
+                    marker = b"media-refused" if denied else b"media-ok"
+                    send(command + (b" || echo " if denied else b" && echo ") + marker + b"\n")
+                    output = expect(b"corgos:/root# ", 15)
+                    if expected not in output or b"\n" + marker not in output:
+                        raise RuntimeError(f"unexpected SSH result for {command!r}: {output[-300:]!r}")
+                    if b"\x1b[?25l" in output or b"\x1b[2J" in output:
+                        raise RuntimeError(f"{command!r} unexpectedly entered a terminal UI")
+
+                track = b"/usr/share/music/01_corgi_meadow.mp3"
+                check(b"bark --list", track)
+                check(b"howl --seconds 1 ssh.wav",
+                      b"microphone access declined or unavailable on this console", denied=True)
+                check(b"stat ssh.wav", b"err=-2", denied=True)
+                # No radio in this VM. HID must fail the local seat check before
+                # reaching the controller, including in an SSH media lab build.
+                check(b"btctl input on 01:02:03:04:05:06 public",
+                      b"input requires the active local console in the foreground", denied=True)
+                if test_ssh_media:
+                    check(b"volume", b"Audio: driver=")
+                    check(b"btctl status", b"Detached")
+                    check_redraw(b"bark " + track, b"BARK", b"Playlist:",
+                                 b"[q] Quit", [(b"r", b"REPEAT"), (b" ", b"PAUSED")])
+                    print("SSH lab media controls passed, microphone and HID input refused")
+                else:
+                    check(b"bark " + track, b"bark: audio unavailable or session not authorized", denied=True)
+                    check(b"volume", b"volume: audio unavailable or session not authorized", denied=True)
+                    check(b"btctl status", b"requires the active local console in the foreground", denied=True)
+                    print("SSH listed music. Playback, volume, Bluetooth, microphone and HID input refused")
 
             def check_btop() -> None:
                 send(b"btop --ascii -u 5000 --private --interface eth0\n")
@@ -419,8 +467,7 @@ def exercise_session(ssh: list[str]) -> None:
                         expect(b"\ngfx-refused", timeout=5)
                         expect(b"corgos:/root# ", timeout=5)
                     print("SSH graphics commands refused screen access and returned to the shell")
-                    check_redraw(b"bark /usr/share/music/01_corgi_meadow.mp3", b"BARK", b"Playlist:",
-                                 b"[q] Quit", [(b"r", b"REPEAT"), (b" ", b"PAUSED")])
+                    check_media()
                     check_redraw(b"tetris --seed 7", b"CorgOS Tetris", b"HOLD",
                                  b"Quit: Q", [(b"d", b"[]"), (b"p", b"PAUSED")])
                     # The large board spans several 4 KiB terminal writes.
@@ -519,6 +566,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--accel", action="store_true")
+    parser.add_argument("--test-ssh-media", action="store_true", help=run.TEST_SSH_MEDIA_HELP)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="corgos-ssh-") as tmp:
         work = Path(tmp)
@@ -530,11 +578,11 @@ def main() -> None:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        cmd = guest_command(args.arch, args.accel, work, port, public_key)
+        cmd = guest_command(args.arch, args.accel, work, port, public_key, test_ssh_media=args.test_ssh_media)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 host_key = console_host_key(proc, work)
-                exercise(work, port, identity, host_key)
+                exercise(work, port, identity, host_key, test_ssh_media=args.test_ssh_media)
             except Exception:
                 uart = work / "uart.log"
                 if uart.exists():

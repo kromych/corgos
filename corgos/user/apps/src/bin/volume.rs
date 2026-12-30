@@ -12,7 +12,7 @@
 extern crate alloc;
 
 use alloc::vec;
-use corgos_abi::cap::{CAP_AUDIO_ENDPOINT, CAP_SELF_ASPACE};
+use corgos_abi::cap::CAP_SELF_ASPACE;
 use corgos_abi::ipc::IpcMsg;
 use corgos_abi::vm::VmPerms;
 use corgos_audio::protocol::*;
@@ -24,7 +24,7 @@ fn query_info() -> Option<AudioInfo> {
         tag: AUDIO_OP_GET_INFO,
         ..IpcMsg::default()
     };
-    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    let rep = posix::audio_output(req).ok()?;
     Some(AudioInfo::unpack_words(rep.words))
 }
 
@@ -34,7 +34,7 @@ fn set_volume(pct: u32) -> Option<(u32, bool)> {
         ..IpcMsg::default()
     };
     req.words[0] = pct.min(100) as u64;
-    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    let rep = posix::audio_output(req).ok()?;
     Some((rep.words[0] as u32, rep.words[1] != 0))
 }
 
@@ -43,8 +43,8 @@ fn adjust_volume(delta: i32) -> Option<(u32, bool)> {
         tag: AUDIO_OP_ADJUST_VOLUME,
         ..IpcMsg::default()
     };
-    req.words[0] = (delta as i64) as u64;
-    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    req.words[0] = (delta.clamp(-100, 100) as i64) as u64;
+    let rep = posix::audio_output(req).ok()?;
     Some((rep.words[0] as u32, rep.words[1] != 0))
 }
 
@@ -54,15 +54,11 @@ fn set_mute(op: u64) -> Option<(u32, bool)> {
         ..IpcMsg::default()
     };
     req.words[0] = op;
-    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    let rep = posix::audio_output(req).ok()?;
     Some((rep.words[0] as u32, rep.words[1] != 0))
 }
 
 fn play_test_beep() -> bool {
-    let input = u64::from(posix::getpid());
-    if input == 0 {
-        return false;
-    }
     // Generate 250 ms of a gentle 440 Hz triangle wave @ 22,050 Hz stereo (5,512 frames = 22,048 bytes).
     let rate = 22_050u32;
     let frames = 5_512usize;
@@ -118,7 +114,6 @@ fn play_test_beep() -> bool {
 
     let mut req = IpcMsg {
         tag: AUDIO_OP_WRITE_PCM,
-        words: [0, 0, 0, 0, 0, input],
         ..IpcMsg::default()
     };
     req.words[0] = byte_len as u64;
@@ -126,7 +121,7 @@ fn play_test_beep() -> bool {
     req.words[2] = 2;
     req.caps[0] = shm_cap;
     req.cap_count = 1;
-    let sent = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+    let sent = posix::audio_output(req)
         .is_ok_and(|r| r.words[0] == byte_len as u64);
     let _ = sys::vm_unmap(CAP_SELF_ASPACE, va, pages as u64);
     let _ = sys::cap_delete(shm_cap);
@@ -139,7 +134,10 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     let args = posix::read_args(arg0);
     if let Some(arg) = args.get(1) {
         if arg == "beep" {
-            let info = query_info().unwrap_or_default();
+            let Some(info) = query_info() else {
+                pprintln!("volume: audio unavailable or session not authorized");
+                posix::exit(1);
+            };
             pprintln!(
                 "Playing 440 Hz chime (hw={}, volume={}%)",
                 info.hw_present,
@@ -173,7 +171,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
                 posix::exit(0);
             } else {
-                pprintln!("volume: audiod unavailable");
+                pprintln!("volume: audio unavailable or session not authorized");
                 posix::exit(1);
             }
         }
@@ -186,7 +184,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                     );
                     posix::exit(0);
                 } else {
-                    pprintln!("volume: audiod unavailable");
+                    pprintln!("volume: audio unavailable or session not authorized");
                     posix::exit(1);
                 }
             }
@@ -199,7 +197,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
                 );
                 posix::exit(0);
             } else {
-                pprintln!("volume: audiod unavailable");
+                pprintln!("volume: audio unavailable or session not authorized");
                 posix::exit(1);
             }
         }
@@ -224,7 +222,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             );
         }
         None => {
-            pprintln!("volume: audiod unavailable");
+            pprintln!("volume: audio unavailable or session not authorized");
             posix::exit(1);
         }
     }

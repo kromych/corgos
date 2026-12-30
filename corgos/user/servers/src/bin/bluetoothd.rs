@@ -1,4 +1,4 @@
-//! LE controller service. The process server forwards host-root requests.
+//! LE controller service. The process server forwards session-authorized requests.
 //! USB remains untouched until an explicit VID/PID attach.
 #![no_std]
 #![no_main]

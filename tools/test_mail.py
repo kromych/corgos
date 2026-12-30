@@ -173,10 +173,21 @@ class Console:
         assert len(s.messages) == 3 and not s.errors, s.errors
         print("PASS required STARTTLS, rejection, uncertain delivery, no automatic retry, cancellation", flush=True)
         if graphics:
-            self.send("desktop --mail --smoke --frames 2\n")
-            result = self.expect(PROMPT)
-            assert b"[desktop-smoke] PawPost sign-in ready" in result and b"[desktop-smoke] PASS" in result, result[-350:]
-            print("PASS desktop PawPost window and compositor", flush=True)
+            mail = b"[desktop-smoke] PawPost sign-in ready"
+            bluetooth = b"[desktop-smoke] Bluetooth tab open"
+            bark = b"[desktop-smoke] Bark PCM submitted"
+            for flags, expected in (
+                ("--mail", (mail,)),
+                ("--bark-demo", (bark,)),
+                ("--bluetooth", (bluetooth,)),
+                ("--bluetooth --pawpost", (bluetooth, mail)),
+            ):
+                self.send(f"desktop {flags} --smoke --frames 2\n")
+                result = self.expect(PROMPT)
+                assert b"[desktop-smoke] PASS" in result, (flags, result[-350:])
+                for marker in (bluetooth, mail, bark):
+                    assert (marker in result) == (marker in expected), (flags, marker, result[-350:])
+                print(f"PASS desktop {flags} and compositor", flush=True)
 
 
 def desktop_round_trip(console, qmp, screenshots, work):

@@ -671,6 +671,8 @@ pub enum PosixOp {
     DisableCore = 135,
     /// Atomic same-directory rename that fails if any entry exists.
     RenameNew = 136,
+    /// Mixer output and volume for a logged-in local session.
+    AudioOutput = 137,
 }
 
 pub const PLAYBACK_OPEN: u64 = 1;

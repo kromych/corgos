@@ -1,4 +1,4 @@
-//! Local Bluetooth control. Only selftest and help bypass the privileged relay.
+//! Local Bluetooth control. Only selftest and help bypass the console relay.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -42,8 +42,8 @@ fn usage() {
     pprintln!("       btctl advertise [1..60 seconds] | pair | confirm NNNNNN | reject");
     pprintln!("       btctl encrypt | forget");
     pprintln!("       btctl input on ADDRESS [public|random] | input off");
-    pprintln!("Allow desktop input only from an authenticated device at the local console.");
-    pprintln!("Host root required. Compare both displays before confirming.");
+    pprintln!("Run in the foreground of the active local console. Compare both displays before confirming.");
+    pprintln!("Enable input from an authenticated device before starting desktop.");
     pprintln!("One in-memory bond per adapter. Detaching or rebooting clears it.");
 }
 
@@ -192,10 +192,13 @@ fn run(args: &[String]) -> i32 {
         }
         Err(e) => {
             let why = match e.saturating_neg() {
-                EPERM | EACCES if msg.words[0] == ctl::HID_ON => {
-                    "input requires local host root and an authenticated matching peer"
+                EPERM if msg.words[0] == ctl::HID_ON => {
+                    "input requires the active local console in the foreground with desktop closed"
                 }
-                EPERM => "host root required",
+                EPERM => "requires the active local console in the foreground",
+                EACCES if msg.words[0] == ctl::HID_ON => {
+                    "input requires an authenticated matching peer"
+                }
                 EACCES => "operation denied or comparison rejected",
                 ENODEV => "no matching adapter or Bluetooth service",
                 EEXIST => {

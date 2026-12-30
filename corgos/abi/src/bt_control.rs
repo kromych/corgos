@@ -1,4 +1,4 @@
-//! Host-root Bluetooth control forwarded by the process server. No client
+//! Session-authorized Bluetooth control forwarded by the process server. No client
 //! capabilities, USB transfers or raw commands are accepted. Queries return
 //! bounded text in 24-byte chunks. A new query invalidates the old cursor.
 use crate::{

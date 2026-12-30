@@ -588,7 +588,7 @@ use camera::capture_frame;
 mod udp;
 pub use udp::UdpSocket;
 mod playback;
-pub use playback::{AudioStatus, AudioStream};
+pub use playback::{audio_output, AudioStatus, AudioStream};
 mod microphone;
 pub use microphone::{MicStatus, Microphone};
 

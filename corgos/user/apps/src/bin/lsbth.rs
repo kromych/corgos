@@ -1,4 +1,4 @@
-//! Passive Bluetooth inventory and optional host-root radio details.
+//! Passive Bluetooth inventory and optional local-console radio details.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -78,12 +78,12 @@ fn run(verbose: bool) -> i32 {
         return 1;
     }
     if verbose {
-        if posix::geteuid() != 0 {
-            pprintln!("lsbth: host root required for -v");
-            return 1;
-        }
         if let Err(e) = details() {
-            pprintln!("lsbth: controller details unavailable ({e})");
+            if e == -corgos_abi::posix::EPERM {
+                pprintln!("lsbth: -v requires the active local console in the foreground ({e})");
+            } else {
+                pprintln!("lsbth: controller details unavailable ({e})");
+            }
             return 1;
         }
     }
@@ -99,7 +99,7 @@ pub extern "C" fn _start(sp: u64) -> ! {
         [opt] if opt == "-v" => run(true),
         options => {
             pprintln!("Usage: lsbth [-v]");
-            pprintln!("List USB Bluetooth devices. Use sudo lsbth -v for known controller parameters and timing.");
+            pprintln!("List USB Bluetooth devices. Use -v at the local console for controller parameters and timing.");
             if matches!(options,[s] if s=="-h" || s=="--help") {
                 0
             } else {

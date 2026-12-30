@@ -183,6 +183,7 @@ fn handle_proc_ops(st: &mut PosixState, pid: u32, msg: IpcMsg, shm0: CapId, repl
             let mut child = PosixProc::new_detached(child_pid, pid, parent.cwd.clone());
             child.fork_pending = true;
             child.console_session = parent.console_session;
+            child.test_ssh_root = parent.test_ssh_root;
             child.controlling_tty = parent.controlling_tty;
             child.uid = parent.uid;
             child.gid = parent.gid;
@@ -1716,12 +1717,10 @@ fn udp_op(st: &mut PosixState, pid: u32, mut msg: IpcMsg) -> Result<IpcMsg, i32>
 }
 
 fn bluetooth_control(st: &mut PosixState, pid: u32, msg: &IpcMsg) -> Result<IpcMsg, i32> {
-    if !st.is_host_root(pid) {
-        return Err(-EPERM);
-    }
+    st.require_device_control(pid)?;
     corgos_abi::bt_control::validate(msg)?;
-    // Only enabling this sink needs physical consent.
-    // Disabling it must remain possible from a remote administrator session.
+    // Enabling input always needs a separate local text-console grant,
+    // even when remote device control was enabled for testing.
     let grant = if msg.words[0] == corgos_abi::bt_control::HID_ON {
         st.refresh_active_vt()?;
         let mut arm = IpcMsg { tag: hid::AUTHORIZE, ..IpcMsg::default() };
@@ -1789,6 +1788,10 @@ fn handle_request(st: &mut PosixState, msg: IpcMsg, reply_cap: CapId) {
         st.handle_microphone(pid, &msg, reply_cap);
         return;
     }
+    if msg.tag == PosixOp::AudioOutput as u64 {
+        st.handle_audio_output(pid, msg, reply_cap);
+        return;
+    }
     if msg.tag == PosixOp::AudioStream as u64 {
         st.handle_playback(pid, &msg, reply_cap);
         return;
@@ -1827,6 +1830,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     state.init_hostname();
     state.init_security_layout();
     state.sync_console_lock();
+    if corgos_servers::posix_state::TEST_SSH_MEDIA {
+        uprintln!("[posixd] CORGOS_TEST_SSH_MEDIA_ENABLED: SSH root can play sound and control Bluetooth");
+    }
     uprintln!(
         "[posixd] POSIX + Foreign Linux ELF64 personality server online on CPU {} ({} CPUs, host={})",
         cfg.target_cpu,

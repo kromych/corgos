@@ -10,37 +10,46 @@ from test_snout import Guest, ROOT, run
 
 
 def check_daemon(guest: Guest):
+    missing = b"no matching adapter or Bluetooth service (-19)"
+    denied = b"requires the active local console in the foreground (-1)"
     for command, expected in (
         ("lsbth --bad", b"Usage: lsbth"),
         ("lsbth", b"no USB Bluetooth devices"),
-        ("lsbth -v", b"host root required"),
+        ("lsbth -v", b"no compatible USB Bluetooth controllers"),
         ("sudo lsbth -v", b"no compatible USB Bluetooth controllers"),
-        ("btctl controllers", b"host root required"),
-        ("btctl status", b"host root required"),
-        ("btctl -a 3 pair", b"host root required"),
+        ("btctl controllers", b"no compatible USB Bluetooth controllers"),
+        ("btctl status", b"Detached"),
+        ("btctl status > bt.out; cat bt.out", denied),
+        ("btctl status & wait", denied),
+        ("lsbth < bt.out", b"no USB Bluetooth devices"),
+        ("lsbth -v < bt.out", denied),
+        ("btctl -a 3 pair", missing),
         ("btctl -a 4 status", b"Usage: btctl"),
         ("btctl confirm 123", b"Usage: btctl"),
         ("btctl input on", b"Usage: btctl"),
         ("btctl input on 01:02:03:04:05:06 other", b"Usage: btctl"),
-        ("btctl input on 01:02:03:04:05:06 public", b"input requires local host root"),
-        ("btctl input off", b"host root required"),
+        ("btctl input on 01:02:03:04:05:06 public < bt.out", b"input requires the active local console"),
+        # A failed local enable must release the pending grant for the next attempt.
+        ("btctl input on 01:02:03:04:05:06 public", missing),
+        ("sudo btctl input on 01:02:03:04:05:06 public", missing),
+        ("btctl input off", missing),
         ("sudo btctl -a 2 status", b"Detached"),
         ("sudo btctl -a 3 stats", b"max_turn_ms=0"),
-        ("sudo btctl -a 3 advertise 1", b"no matching adapter or Bluetooth service (-19)"),
-        ("btctl daemon-selftest", b"host root required"),
+        ("sudo btctl -a 3 advertise 1", missing),
+        ("btctl daemon-selftest", b"bluetoothd selftest passed (software controller)"),
         ("sudo btctl status", b"Detached"),
         ("sudo btctl controllers", b"no compatible USB Bluetooth controllers"),
         ("btctl probe 1234 abcd 0", b"Usage: btctl"),
         ("btctl initialize 1234 abcd", b"Usage: btctl"),
-        ("btctl probe 1234 abcd 42", b"host root required"),
-        ("sudo btctl -a 2 probe 1234 abcd 42", b"no matching adapter or Bluetooth service (-19)"),
-        ("sudo btctl -a 3 initialize 1234 abcd 42", b"no matching adapter or Bluetooth service (-19)"),
+        ("btctl probe 1234 abcd 42", missing),
+        ("sudo btctl -a 2 probe 1234 abcd 42", missing),
+        ("sudo btctl -a 3 initialize 1234 abcd 42", missing),
         ("btctl attach 1234 abcd 0", b"Usage: btctl"),
-        ("btctl attach 1234 abcd 123", b"host root required"),
-        ("sudo btctl attach 1234 abcd 123", b"no matching adapter or Bluetooth service (-19)"),
+        ("btctl attach 1234 abcd 123", missing),
+        ("sudo btctl attach 1234 abcd 123", missing),
         ("sudo btctl daemon-selftest", b"bluetoothd selftest passed (software controller)"),
-        ("sudo btctl attach 8087 0a2b", b"no matching adapter or Bluetooth service (-19)"),
-        ("sudo btctl scan 1", b"no matching adapter or Bluetooth service (-19)"),
+        ("sudo btctl attach 8087 0a2b", missing),
+        ("sudo btctl scan 1", missing),
         ("sudo btctl status", b"Detached"),
     ):
         guest.send(command)
@@ -76,7 +85,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--arch", choices=run.ARCH_CONFIG)
     parser.add_argument("--uefi", type=Path, help="Use another local edk2-uefi checkout")
-    parser.add_argument("--daemon", action="store_true", help="Verify host-root controls and absent hardware")
+    parser.add_argument("--daemon", action="store_true", help="Verify foreground console access and absent hardware")
     args = parser.parse_args()
     for target in ([args.arch] if args.arch else run.ARCH_CONFIG):
         if args.uefi:

@@ -3,7 +3,7 @@
 //! Renders the vendored `#![no_std]` Rust Doom engine directly into a Wayland
 //! `wl_shm` XRGB8888 surface served by `gfxd` (`CAP_GFX_ENDPOINT`), streams
 //! 22,050 Hz 16-bit stereo SFX + OPL/GENMIDI music to `audiod`
-//! (`CAP_AUDIO_ENDPOINT`, defaulting to 10% master volume), and reads keyboard
+//! (session output relay, defaulting to 10% master volume), and reads keyboard
 //! and mouse events from `gfxd` (`WL_OP_POLL_EVENT`).
 //!
 //! Usage:
@@ -30,7 +30,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
-use corgos_abi::cap::{CapId, CAP_AUDIO_ENDPOINT, CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
+use corgos_abi::cap::{CapId, CAP_GFX_ENDPOINT, CAP_SELF_ASPACE};
 use corgos_abi::input::{
     InputEvent, INPUT_DISPLAY_CHANGED, INPUT_KEY, INPUT_MOUSE_MOVE, INPUT_MOUSE_SCROLL, KEY_BS,
     KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2,
@@ -480,7 +480,7 @@ fn release_shm(cap: CapId, va: u64, pages: u64) {
 }
 
 // ============================================================================
-// Intel HDA audio stream bridge (`CAP_AUDIO_ENDPOINT`, 10% boot volume)
+// Intel HDA audio stream bridge (session output relay, 10% boot volume)
 // ============================================================================
 
 #[repr(C)]
@@ -493,7 +493,6 @@ pub struct AudioStream {
 }
 
 struct AudioHost {
-    input: u64,
     ready: bool,
     stream_open: bool,
     rate: u32,
@@ -506,7 +505,6 @@ struct AudioHost {
 }
 
 static AUDIO: SyncCell<AudioHost> = SyncCell::new(AudioHost {
-    input: 0,
     ready: false,
     stream_open: false,
     rate: 22_050,
@@ -523,7 +521,7 @@ fn query_audio_info() -> Option<AudioInfo> {
         tag: AUDIO_OP_GET_INFO,
         ..IpcMsg::default()
     };
-    let rep = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).ok()?;
+    let rep = posix::audio_output(req).ok()?;
     Some(AudioInfo::unpack_words(rep.words))
 }
 
@@ -533,8 +531,7 @@ pub extern "C" fn InitAudioDevice() {
         if a.ready {
             return;
         }
-        let input = u64::from(posix::getpid());
-        if input == 0 || query_audio_info().is_none() {
+        if query_audio_info().is_none() {
             return;
         }
         // Pre-map 2 shared pages (8 KiB) for zero-allocation 1024-frame PCM submissions.
@@ -542,7 +539,6 @@ pub extern "C" fn InitAudioDevice() {
         let Some((cap, va)) = map_shm(pages) else {
             return;
         };
-        a.input = input;
         a.shm_cap = cap;
         a.shm_va = va;
         a.shm_pages = pages as u64;
@@ -616,10 +612,9 @@ pub extern "C" fn rlStreamProcessed(_stream: *const AudioStream) -> i32 {
         let t0 = sys::clock_ns();
         let req = IpcMsg {
             tag: AUDIO_OP_GET_QUEUED,
-            words: [0, 0, 0, 0, 0, a.input],
             ..IpcMsg::default()
         };
-        let ready = sys::ipc_call(CAP_AUDIO_ENDPOINT, &req)
+        let ready = posix::audio_output(req)
             .is_ok_and(|r| r.words[0] < 4800 && r.words[1] != 0);
         a.audio_ns += sys::clock_ns().saturating_sub(t0);
         // Keep ~100 ms (~4800 frames @ 48 kHz) buffered in `audiod` for glitch-free playback.
@@ -654,7 +649,6 @@ pub extern "C" fn rlSubmitStream(
         }
         let mut req = IpcMsg {
             tag: AUDIO_OP_WRITE_PCM,
-            words: [0, 0, 0, 0, 0, a.input],
             ..IpcMsg::default()
         };
         req.words[0] = bytes as u64;
@@ -662,7 +656,7 @@ pub extern "C" fn rlSubmitStream(
         req.words[2] = a.channels as u64;
         req.caps[0] = a.shm_cap;
         req.cap_count = 1;
-        if sys::ipc_call(CAP_AUDIO_ENDPOINT, &req).is_ok_and(|r| r.words[0] == bytes as u64) {
+        if posix::audio_output(req).is_ok_and(|r| r.words[0] == bytes as u64) {
             a.chunks_sent += 1;
         }
         a.audio_ns += sys::clock_ns().saturating_sub(t0);

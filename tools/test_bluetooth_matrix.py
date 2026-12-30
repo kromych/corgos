@@ -4,6 +4,7 @@
 With no arguments print the five rounds offline. For a hardware run supply
 --hosts WRAPPER_A WRAPPER_B and --authorize-test-pairing. Each wrapper accepts
 one command string and runs it as host root through an authenticated channel.
+SSH wrappers require images built explicitly with --test-ssh-media.
 Use only on the isolated test laptops. The harness requires an idle daemon,
 matches each controller by its live USB ID and port, and confirms only matching
 numbers on two mutually verified endpoints. It never logs addresses or numbers.

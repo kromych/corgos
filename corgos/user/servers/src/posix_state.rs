@@ -324,6 +324,12 @@ mod session_lock;
 pub mod camera;
 #[path = "playback.rs"]
 mod playback;
+#[path = "audio_output.rs"]
+mod audio_output;
+pub const TEST_SSH_MEDIA: bool = match option_env!("CORGOS_TEST_SSH_MEDIA") {
+    Some(value) => matches!(value.as_bytes(), b"1"),
+    None => false,
+};
 #[path = "microphone.rs"]
 mod microphone;
 
@@ -341,6 +347,7 @@ pub struct PosixProc {
     /// Authenticated console leader PID, inherited across fork/exec. Zero for
     /// pre-login boot jobs, login prompts and non-console processes.
     pub console_session: u32,
+    pub test_ssh_root: bool,
     pub controlling_tty: Option<ControllingTty>,
     pub idle_watch: IdleWatch,
     /// Only the daemon owns a listener. Each shell and its descendants
@@ -426,6 +433,7 @@ impl PosixProc {
             pid,
             ppid,
             console_session: 0,
+            test_ssh_root: false,
             controlling_tty,
             idle_watch: IdleWatch::default(),
             mux: None,
@@ -891,6 +899,9 @@ impl PosixState {
                 }
                 let mut updated = self.sysctl;
                 let (key, action) = updated.set_assignment(arg)?;
+                if matches!(action, SysctlAction::SetAudioVolume(_)) {
+                    self.require_device_control(caller_pid)?;
+                }
                 if key == "hw.console.lock_sec" {
                     self.set_console_lock_timeout(updated.console_lock_sec)?;
                 }
@@ -2259,7 +2270,7 @@ impl PosixState {
 
     /// The compositor must not be able to approve its own input source.
     pub fn hid_console_login(&self, pid: u32) -> Result<u32, i32> {
-        if pid == 0 || self.display_pid.is_some() || !self.is_host_root(pid) {
+        if pid == 0 || self.display_pid.is_some() {
             return Err(-EPERM);
         }
         self.foreground_login(pid).ok_or(-EPERM)

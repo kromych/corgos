@@ -53,6 +53,8 @@ USER_X64_V2_SYSROOT = ROOT / "target" / "sysroot-user-x64-v2"
 
 NUM_PROC = 4
 MEMORY = "512M"
+TEST_SSH_MEDIA_HELP = "Lab builds only: allow authenticated root SSH playback and Bluetooth control"
+TEST_SSH_MEDIA_MARKER = b"CORGOS_TEST_SSH_MEDIA_ENABLED"
 X86_V2_CPU = "Haswell-v2,-avx,-avx2,-bmi1,-bmi2,-fma,-f16c,-movbe,-abm,-tsc-deadline,-pcid,-invpcid"
 
 SERVERS = [
@@ -230,7 +232,13 @@ def run_cargo(args: list[str], rustflags: str, extra_env: dict[str, str] | None 
     subprocess.run(["cargo", "build", "--frozen", *args], cwd=ROOT, env=env, check=True)
 
 
-def pack_compressed_initrd(arch: str, release: bool) -> Path:
+def check_ssh_media(posixd: bytes, test_ssh_media: bool) -> None:
+    if (TEST_SSH_MEDIA_MARKER in posixd) != test_ssh_media:
+        mode = "with" if test_ssh_media else "without"
+        raise ValueError(f"posixd SSH media policy mismatch. Rebuild {mode} --test-ssh-media.")
+
+
+def pack_compressed_initrd(arch: str, release: bool, test_ssh_media: bool = False) -> Path:
     """Pack userspace microkernel servers into a deterministic USTAR tar and gzip-compress it."""
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
@@ -241,6 +249,8 @@ def pack_compressed_initrd(arch: str, release: bool) -> Path:
         for srv in SERVERS:
             src = user_dir / srv
             data = src.read_bytes()
+            if srv == "posixd":
+                check_ssh_media(data, test_ssh_media)
             ti = tarfile.TarInfo(name=srv)
             ti.size = len(data)
             ti.mode = 0o755
@@ -271,6 +281,7 @@ def build_arch(
     debug_pt_protect: bool = False,
     x86_v2: bool = False,
     kernel_lto: bool = False,
+    test_ssh_media: bool = False,
 ) -> None:
     if kernel_lto and not release:
         raise ValueError("Kernel LTO requires a release build")
@@ -321,6 +332,7 @@ def build_arch(
             "corgos_apps",
         ],
         uflags,
+        extra_env={"CORGOS_TEST_SSH_MEDIA": "1" if test_ssh_media else "0"},
     )
 
     user_dir = ROOT / "target" / ARCH_CONFIG[arch]["user_target"] / ("release" if release else "debug")
@@ -328,7 +340,7 @@ def build_arch(
         check_user_elf(user_dir / binary, arch)
 
     # 3. Pack and gzip-compress initrd.tar so kernel_start links it into `.initrd`
-    initrd_gz = pack_compressed_initrd(arch, release)
+    initrd_gz = pack_compressed_initrd(arch, release, test_ssh_media)
 
     # 4. Upper-half microkernel (preserve frame pointers + DWARF debuginfo + linked compressed `.initrd`)
     k_lds = ROOT / "build" / "kernel.lds"
@@ -377,11 +389,11 @@ def build_arch(
         extra_env=kernel_env,
     )
     if release:
-        manifest, content = release_manifest(arch, use_v2, revision)
+        manifest, content = release_manifest(arch, use_v2, revision, test_ssh_media)
         manifest.write_text(content, encoding="ascii")
 
 
-def release_manifest(arch: str, v2: bool, rev: str) -> tuple[Path, str]:
+def release_manifest(arch: str, v2: bool, rev: str, test_ssh_media: bool = False) -> tuple[Path, str]:
     """Bind the reusable Live inputs to one completed build and CPU target."""
     cfg = ARCH_CONFIG[arch]
     kernel = ROOT / "target" / cfg["kernel_target"] / "release" / "kernel_start"
@@ -393,7 +405,10 @@ def release_manifest(arch: str, v2: bool, rev: str) -> tuple[Path, str]:
         raise ValueError(f"kernel target does not match {cpu}, rebuild the requested architecture")
     rows = [header]
     for path in [kernel, loader, *(users / name for name in (*SERVERS, *APPS))]:
-        rows.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
+        data = path.read_bytes()
+        if path.name == "posixd":
+            check_ssh_media(data, test_ssh_media)
+        rows.append(f"{hashlib.sha256(data).hexdigest()}  {path.name}")
     return kernel.with_name("live-inputs.sha256"), "\n".join(rows) + "\n"
 
 
@@ -696,9 +711,12 @@ def assemble_images(
     console_log: bool = False,
     doom_wad: Path | None = None,
     output_dir: Path | None = None,
+    test_ssh_media: bool = False,
 ) -> tuple[Path, Path, Path]:
     cfg = ARCH_CONFIG[arch]
     mode = "release" if release else "debug"
+    user_dir = ROOT / "target" / cfg["user_target"] / mode
+    check_ssh_media((user_dir / "posixd").read_bytes(), test_ssh_media)
     output = ROOT if output_dir is None else output_dir
     esp = output / "esp"
     ovmf = output / "ovmf"
@@ -727,7 +745,6 @@ def assemble_images(
     )
 
     rev = get_git_rev()
-    user_dir = ROOT / "target" / cfg["user_target"] / mode
     stage_symbols(rootfs, esp / "corgos", user_dir, rev)
     stage_license(rootfs, arch)
 
@@ -900,6 +917,7 @@ def run_qemu(
     audio: bool = False,
     doom_wad: Path | None = None,
     cpu_model: str | None = None,
+    test_ssh_media: bool = False,
 ) -> int:
     cfg = ARCH_CONFIG[arch]
     esp, ovmf, disk_img = assemble_images(
@@ -919,6 +937,7 @@ def run_qemu(
         max_mem_mib=max_mem_mib,
         console_log=console_log,
         doom_wad=doom_wad,
+        test_ssh_media=test_ssh_media,
         # Automated checks rebuild the ESP and variable store from scratch.
         output_dir=ROOT / "target" / "qemu-test" / arch
         if disk_img_override is not None and (autorun_test or test_resilience)
@@ -1141,6 +1160,7 @@ def main() -> int:
     parser.add_argument("--debug-pt-protect", action="store_true", help="Enable hardware R/O page-table enforcement")
     parser.add_argument("--accel", action="store_true", help="Enable hardware acceleration")
     parser.add_argument("--build-only", action="store_true", help="Only build, do not launch QEMU")
+    parser.add_argument("--test-ssh-media", action="store_true", help=TEST_SSH_MEDIA_HELP)
     parser.add_argument("-b", "--build-all", action="store_true", help="Build for both x86_64 and aarch64")
     parser.add_argument("--test", action="store_true", help="Run automated POSIX self-test and exit")
     parser.add_argument("--timeout", type=int, default=30, help="Timeout in seconds for --test mode")
@@ -1185,11 +1205,15 @@ def main() -> int:
             build_arch(
                 a, release, args.debug_pt_protect,
                 x86_v2=(args.x86_v2 and a == "x86_64"), kernel_lto=args.kernel_lto,
+                test_ssh_media=args.test_ssh_media,
             )
         return 0
     if not args.arch:
         parser.error("Specify -a x86_64 | aarch64 or -b")
-    build_arch(args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2, kernel_lto=args.kernel_lto)
+    build_arch(
+        args.arch, release, args.debug_pt_protect, x86_v2=args.x86_v2,
+        kernel_lto=args.kernel_lto, test_ssh_media=args.test_ssh_media,
+    )
     if args.build_only:
         return 0
     eff_timeout = args.timeout if (args.test or args.test_resilience or args.rc_cmd is not None or args.stdin_cmd is not None) else None
@@ -1227,6 +1251,7 @@ def main() -> int:
         audio=args.audio,
         doom_wad=args.doom_wad,
         cpu_model=args.cpu_model,
+        test_ssh_media=args.test_ssh_media,
     )
 
 

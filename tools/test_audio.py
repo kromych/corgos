@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check ordinary-user Opus playback on the virtual sink of a disposable guest."""
+"""Check local mixer access and leased Opus playback in a disposable guest."""
 
 import argparse
 from pathlib import Path
@@ -15,6 +15,25 @@ def exercise(arch: str, program: Path):
         guest = Guest(arch, Path(work), program, left, 1)
         try:
             guest.login()
+            for command, expected in (
+                ("volume", b"Audio: driver=virtual"),
+                ("volume 9", b"volume: set to 9%"),
+                ("volume +1", b"volume: 10%"),
+                ("volume mute", b"volume: 10% (muted)"),
+                ("volume unmute", b"volume: 10%"),
+                ("volume 20 > denied; cat denied", b"session not authorized"),
+                ("volume", b"volume=10% running="),
+                ("bark --play-sec 1", b"[bark] Done:"),
+            ):
+                guest.send(command)
+                result = guest.expect(guest.prompt)
+                if expected not in result:
+                    raise RuntimeError(f"{command} failed: {result[-450:]!r}")
+            print("ordinary local mixer controls and Bark passed", flush=True)
+            # Allow the player's last queued samples to drain before the
+            # exclusive voice stream opens.
+            guest.send("sleep 1")
+            guest.expect(guest.prompt)
             # The first process exits without closing its stream. The
             # second must immediately acquire it with clean counters.
             for _ in range(2):

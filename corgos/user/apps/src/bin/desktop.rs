@@ -1081,6 +1081,8 @@ fn draw_and_commit(
     result
 }
 
+const ACTIVE_POLL_NS: u64 = 35_000_000;
+
 struct BarkAudioPlayer {
     sink: Option<AudioSink>,
     decoder: Option<Mp3StreamDecoder>,
@@ -1088,9 +1090,9 @@ struct BarkAudioPlayer {
 }
 
 impl BarkAudioPlayer {
-    fn new(enabled: bool) -> Self {
+    fn new() -> Self {
         Self {
-            sink: if enabled { AudioSink::new() } else { None },
+            sink: AudioSink::new(),
             decoder: None,
             last_ui_ns: 0,
         }
@@ -1098,16 +1100,12 @@ impl BarkAudioPlayer {
 
     fn update_audio(&mut self, shell: &mut DesktopShell) {
         let info = self.sink.as_ref().and_then(AudioSink::query_info);
-        if shell.metrics.audio_available != info.is_some() {
-            shell.mark_window_dirty(WindowKind::BarkPlayer);
+        if info.is_some() && !shell.metrics.audio_available && shell.bark.tracks.is_empty() {
+            self.scan_music_dir(shell);
         }
-        shell.metrics.audio_available = info.is_some();
-        if let Some(info) = info {
-            shell.metrics.audio_vol_pct = info.volume_pct;
-            shell.metrics.audio_muted = info.muted;
-        } else {
-            shell.bark.playing = false;
-            self.decoder = None;
+        shell.set_audio(info.map(|info| (info.volume_pct, info.muted)));
+        if info.is_none() && self.decoder.is_some() {
+            self.stop(shell, "Playback unavailable");
         }
     }
 
@@ -1115,6 +1113,19 @@ impl BarkAudioPlayer {
         if let Some(sink) = &mut self.sink {
             sink.clear_queue();
         }
+    }
+
+    fn stop(&mut self, shell: &mut DesktopShell, status: &str) {
+        self.clear_queue();
+        self.decoder = None;
+        shell.bark.playing = false;
+        shell.bark.pos_ms = 0;
+        shell.bark.bars = [0; 8];
+        shell.bark.peak_l = 0;
+        shell.bark.peak_r = 0;
+        shell.bark.status_msg = String::from(status);
+        shell.mark_window_dirty(WindowKind::BarkPlayer);
+        shell.mark_top_bar_dirty();
     }
 
     fn read_mp3_file(path: &str) -> Option<Vec<u8>> {
@@ -1217,8 +1228,7 @@ impl BarkAudioPlayer {
                 return;
             }
         }
-        shell.bark.status_msg = format!("Failed to decode {}", track.path);
-        shell.mark_window_dirty(WindowKind::BarkPlayer);
+        self.stop(shell, &format!("Failed to decode {}", track.path));
     }
 
     fn load_path(&mut self, path: String, shell: &mut DesktopShell) {
@@ -1258,18 +1268,29 @@ impl BarkAudioPlayer {
                 self.decoder = Some(dec);
                 shell.mark_window_dirty(WindowKind::BarkPlayer);
                 shell.mark_top_bar_dirty();
+                return;
             }
         }
+        self.stop(shell, "Cannot read or decode MP3");
     }
 
-    fn pump(&mut self, now_ns: u64, shell: &mut DesktopShell) {
+    /// True only if the audio service accepted PCM on this poll.
+    fn pump(&mut self, now_ns: u64, shell: &mut DesktopShell) -> bool {
         if !shell.bark.playing {
-            return;
+            return false;
         }
         let (Some(sink), Some(dec)) = (&mut self.sink, &mut self.decoder) else {
-            return;
+            self.stop(shell, "Playback unavailable");
+            return false;
         };
-        match sink.pump(dec) {
+        let feed = match sink.pump(dec) {
+            Ok(feed) => feed,
+            Err(message) => {
+                self.stop(shell, message);
+                return false;
+            }
+        };
+        match feed {
             Feed::Wait => {}
             Feed::Sent => {
                 shell.bark.pos_ms = dec.position_ms();
@@ -1299,6 +1320,7 @@ impl BarkAudioPlayer {
                 shell.mark_window_dirty(WindowKind::BarkPlayer);
             }
         }
+        feed == Feed::Sent
     }
 }
 
@@ -1494,19 +1516,13 @@ fn execute_action(
             shell.mark_window_dirty(WindowKind::FileExplorer);
         }
         DesktopAction::AudioVolumeDelta(delta) => {
-            if let Some((vol, muted)) = bark.sink.as_ref().and_then(|s| s.adjust_volume(delta)) {
-                shell.metrics.audio_vol_pct = vol;
-                shell.metrics.audio_muted = muted;
-                shell.mark_top_bar_dirty();
-                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            if let Some(level) = bark.sink.as_ref().and_then(|s| s.adjust_volume(delta)) {
+                shell.set_audio(Some(level));
             }
         }
         DesktopAction::AudioToggleMute => {
-            if let Some((vol, muted)) = bark.sink.as_ref().and_then(AudioSink::toggle_mute) {
-                shell.metrics.audio_vol_pct = vol;
-                shell.metrics.audio_muted = muted;
-                shell.mark_top_bar_dirty();
-                shell.mark_window_dirty(WindowKind::BarkPlayer);
+            if let Some(level) = bark.sink.as_ref().and_then(AudioSink::toggle_mute) {
+                shell.set_audio(Some(level));
             }
         }
         DesktopAction::BarkPlayTrack(idx) => {
@@ -1531,16 +1547,7 @@ fn execute_action(
                 shell.mark_top_bar_dirty();
             }
         }
-        DesktopAction::BarkStop => {
-            bark.clear_queue();
-            bark.decoder = None;
-            shell.bark.playing = false;
-            shell.bark.pos_ms = 0;
-            shell.bark.bars = [0; 8];
-            shell.bark.status_msg = String::from("Stopped");
-            shell.mark_window_dirty(WindowKind::BarkPlayer);
-            shell.mark_top_bar_dirty();
-        }
+        DesktopAction::BarkStop => bark.stop(shell, "Stopped"),
         DesktopAction::BarkNext => {
             if !shell.bark.tracks.is_empty() {
                 let next = shell
@@ -1570,10 +1577,7 @@ fn execute_action(
                 shell.mark_window_dirty(WindowKind::BarkPlayer);
             }
         }
-        DesktopAction::ExitToConsole => {
-            bark.clear_queue();
-            return true;
-        }
+        DesktopAction::ExitToConsole => return true,
         DesktopAction::Reboot => {
             if let Some(s) = surf.take() {
                 wl.destroy_surface(s);
@@ -1600,6 +1604,7 @@ struct SmokeOpts {
     bark_demo: bool,
     view: Option<String>,
     calendar: bool,
+    bluetooth: bool,
     browser: bool,
     mail: bool,
     snout: bool,
@@ -1622,6 +1627,9 @@ fn open_requested_windows(shell: &mut DesktopShell, opts: &SmokeOpts) {
     }
     if opts.calendar {
         shell.focus_or_open(WindowKind::Calendar);
+    }
+    if opts.bluetooth {
+        shell.open_bluetooth();
     }
     if opts.snout {
         shell.focus_or_open(WindowKind::Snout);
@@ -1730,24 +1738,11 @@ fn run_smoke_test(
     shell.explorer.set_entries(String::from("/"), root_entries);
     if opts.bark_demo {
         shell.focus_or_open(WindowKind::BarkPlayer);
-        if !shell.bark.tracks.is_empty() {
-            bark.load_track(0, shell);
-        } else {
-            shell.bark.tracks.push(BarkTrackInfo {
-                path: String::from("/usr/share/music/01_corgi_trot.mp3"),
-                title: String::from("01_corgi_trot"),
-                artist: String::from("CorgOS Synth"),
-                duration_ms: 42_000,
-                bitrate_kbps: 192,
-                sample_rate: 44_100,
-            });
-            shell.bark.current_idx = Some(0);
-            shell.bark.dur_ms = 42_000;
+        if !shell.metrics.audio_available || shell.bark.tracks.is_empty() {
+            pprintln!("[desktop-smoke] FAIL Bark audio or music unavailable");
+            return 1;
         }
-        shell.bark.playing = true;
-        shell.bark.pos_ms = (shell.bark.dur_ms * 38) / 100;
-        shell.bark.bars = [58, 82, 94, 71, 88, 64, 76, 48];
-        shell.bark.status_msg = String::from("Playing: /usr/share/music (44.1 kHz stereo)");
+        bark.start_track(0, shell);
         // Position Bark on the lower center so File Explorer, System Monitor, and Bark are all visible.
         let w = shell.width;
         let h = shell.height;
@@ -1768,6 +1763,15 @@ fn run_smoke_test(
         }
     }
     open_requested_windows(shell, opts);
+    if opts.bluetooth {
+        if !shell.bluetooth_tab_open()
+            || (!opts.snout && !opts.mail && shell.focused_window() != Some(WindowKind::Devices))
+        {
+            pprintln!("[desktop-smoke] FAIL Bluetooth tab launch");
+            return 1;
+        }
+        pprintln!("[desktop-smoke] Bluetooth tab open");
+    }
     if opts.snout {
         if (!opts.mail && shell.focused_window() != Some(WindowKind::Snout)) || shell.snout.active() {
             pprintln!("[desktop-smoke] FAIL: Snout launch");
@@ -1788,29 +1792,19 @@ fn run_smoke_test(
     }
     shell.mark_full_dirty();
     let mut last_seq = 0u64;
+    let mut bark_submitted = false;
     let total_frames = opts.frames.max(1);
     for f in 0..total_frames {
         let _ = telemetry.update(&mut shell.metrics);
         if f > 0 {
             shell.mark_telemetry_dirty();
         }
-        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.browser && !opts.snout && !opts.mail {
+        if f + 1 == total_frames && !opts.bark_demo && opts.view.is_none() && !opts.calendar && !opts.bluetooth && !opts.browser && !opts.snout && !opts.mail {
             shell.start_menu_open = true;
             shell.mark_full_dirty();
         }
         if opts.bark_demo {
-            // Animate Bark VU equalizer bars slightly per frame for live visual feedback.
-            let phase = ((f as u8) * 11) % 30;
-            shell.bark.bars = [
-                54 + (phase % 22),
-                76 + (phase % 18),
-                86 + (phase % 14),
-                64 + (phase % 25),
-                82 + (phase % 16),
-                58 + (phase % 24),
-                70 + (phase % 20),
-                44 + (phase % 19),
-            ];
+            bark_submitted |= bark.pump(sys::clock_ns(), shell);
             shell.mark_window_dirty(WindowKind::BarkPlayer);
         }
         if let Some(ref s) = surf {
@@ -1822,12 +1816,32 @@ fn run_smoke_test(
                 }
             }
         }
-        if f + 1 < total_frames {
-            sys::thread_sleep_ns(150_000_000);
+        let wait_ns = if f + 1 < total_frames { 150_000_000 } else { opts.hold_ms * 1_000_000 };
+        if opts.bark_demo {
+            // Service real playback between frames, including --hold-ms.
+            let end = sys::clock_ns().saturating_add(wait_ns);
+            while shell.bark.playing {
+                let remaining = end.saturating_sub(sys::clock_ns());
+                if remaining == 0 {
+                    break;
+                }
+                sys::thread_sleep_ns(remaining.min(ACTIVE_POLL_NS));
+                bark_submitted |= bark.pump(sys::clock_ns(), shell);
+            }
+            if !shell.bark.playing {
+                pprintln!("[desktop-smoke] FAIL Bark: {}", shell.bark.status_msg);
+                return 1;
+            }
+        } else if wait_ns > 0 {
+            sys::thread_sleep_ns(wait_ns);
         }
     }
-    if opts.hold_ms > 0 {
-        sys::thread_sleep_ns(opts.hold_ms.saturating_mul(1_000_000));
+    if opts.bark_demo {
+        if !bark_submitted {
+            pprintln!("[desktop-smoke] FAIL Bark submitted no PCM");
+            return 1;
+        }
+        pprintln!("[desktop-smoke] Bark PCM submitted");
     }
     if let Some(ref path) = opts.shot_path {
         match wl.capture_png(WL_CAPTURE_COMPOSITOR, path) {
@@ -1883,6 +1897,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         bark_demo: false,
         view: None,
         calendar: false,
+        bluetooth: false,
         browser: false,
         mail: false,
         snout: false,
@@ -1895,10 +1910,14 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         });
         match option.as_str() {
             "-h" | "--help" => {
-                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--browser] [--pawpost] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
+                pprintln!("Usage: desktop [--theme slate|amber|nord|forest|paper] [--scale 1..4] [--view FILE] [--calendar] [--bluetooth] [--browser] [--pawpost] [--snout] [--smoke [--bark-demo] [--frames N] [--hold-ms MS] [--screenshot PATH] [--vram-shot PATH]]");
                 pprintln!("  Launches the CorgOS Wayland desktop environment on gfxd.");
                 pprintln!("  Screen capture and --scale require root. Captures create new files only.");
-                pprintln!("  Keys: F1/Alt+Space=Start Menu, F2=Switch Window, F3=Cycle Theme, F4=Screenshot, Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard, Ctrl+Q=Exit");
+                pprintln!("  --smoke --bark-demo plays the first MP3 in /usr/share/music.");
+                pprintln!("  F1 or Alt+Space opens Start. Alt+Tab switches windows. Ctrl+Q exits.");
+                pprintln!("  Outside PawPost, F2 switches windows, F3 cycles themes and F4 takes a screenshot.");
+                pprintln!("  In Connected Devices, Tab switches views. Use Up/Down or the wheel to scroll Bluetooth.");
+                pprintln!("  Ctrl++/=/-/0=Scale, Alt+-/+/==Audio, Ctrl+C/X/V=Clipboard");
                 posix::exit(0);
             }
             "--theme" => {
@@ -1922,6 +1941,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             "--pawpost" | "--mail" => smoke_opts.mail = true,
             "--snout" => smoke_opts.snout = true,
             "--calendar" => smoke_opts.calendar = true,
+            "--bluetooth" => smoke_opts.bluetooth = true,
             "--smoke" => {
                 smoke = true;
             }
@@ -1984,11 +2004,8 @@ pub extern "C" fn _start(arg0: u64) -> ! {
     }
     let mut telemetry = TelemetryTracker::new(&di, root);
     let _ = telemetry.update(&mut shell.metrics);
-    let mut bark = BarkAudioPlayer::new(root);
+    let mut bark = BarkAudioPlayer::new();
     bark.update_audio(&mut shell);
-    if shell.metrics.audio_available {
-        bark.scan_music_dir(&mut shell);
-    }
     let initial_dir = if root { String::from("/") } else { shell.explorer.home.clone() };
     match try_read_dir_entries(&initial_dir) {
         Ok(entries) => shell.explorer.set_entries(initial_dir, entries),
@@ -2040,6 +2057,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
             &mut bark,
             &smoke_opts,
         );
+        if shell.bark.playing {
+            bark.clear_queue();
+        }
         if let Some(s) = surf.take() {
             wl.destroy_surface(s);
         }
@@ -2069,7 +2089,7 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let wait_ns = if camera.is_some() || shell.bark.playing || shell.browser.pending().is_some()
             || shell.mail.as_ref().is_some_and(|mail| mail.busy())
         {
-            35_000_000
+            ACTIVE_POLL_NS
         } else {
             250_000_000
         };
@@ -2124,10 +2144,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         let limit = if shell.mail.is_some() { MAX_SEAT_EVENTS } else { usize::MAX };
         for ev in core::iter::from_fn(|| wl.poll_event()).take(limit) {
             if ev.kind == INPUT_AUDIO_CHANGED {
-                shell.metrics.audio_vol_pct = (ev.code as u32).min(100);
-                shell.metrics.audio_muted = ev.flags != 0;
-                shell.mark_top_bar_dirty();
-                shell.mark_window_dirty(WindowKind::BarkPlayer);
+                if shell.metrics.audio_available {
+                    shell.set_audio(Some((u32::from(ev.code), ev.flags != 0)));
+                }
                 continue;
             }
             if ev.kind == INPUT_DISPLAY_CHANGED {
@@ -2252,6 +2271,9 @@ pub extern "C" fn _start(arg0: u64) -> ! {
         }
     }
 
+    if shell.bark.playing {
+        bark.clear_queue();
+    }
     snout::stop(&mut camera, &mut shell, "");
     snout::reap_call(&mut pending_call);
     drop(mail_loader);
